@@ -1,0 +1,49 @@
+# ITEIAnnual 持续集成与安全门禁（无需任何 Cloudflare 部署机密，支持所有 Push / Fork PR 自动执行）
+
+name: CI Quality & Security Gate
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-itei-annual-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit & Integration Tests
+        run: npm test
+
+      - name: Build Standalone & ITEINav Static Assets
+        run: |
+          npm run build
+          npm run build:iteinav
+          test ! -e dist/404.html
+          test -f dist/_headers
+          test -f dist-iteinav/_headers
+
+      - name: Production Bundle Sensitive Fixture Leak Guard
+        run: |
+          ! grep -rn "陈实\|23球管可靠性" dist/ dist-iteinav/

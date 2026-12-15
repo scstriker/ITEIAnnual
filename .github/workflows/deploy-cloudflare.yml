@@ -33,22 +33,6 @@ jobs:
       WRANGLER_SEND_METRICS: "false"
 
     steps:
-      - name: Check Cloudflare credentials & resolve Account ID
-        run: |
-          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
-            echo "::error::缺少仓库机密 CLOUDFLARE_API_TOKEN（Settings -> Secrets and variables -> Actions）"
-            exit 1
-          fi
-          if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
-            ids=$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" https://api.cloudflare.com/client/v4/accounts | jq -r '.result[].id')
-            if [ "$(printf '%s\n' "$ids" | grep -c .)" != "1" ]; then
-              echo "::error::令牌可访问账号不唯一，请在仓库 Secrets 中显式添加 CLOUDFLARE_ACCOUNT_ID"
-              exit 1
-            fi
-            echo "::add-mask::$ids"
-            echo "CLOUDFLARE_ACCOUNT_ID=$ids" >> "$GITHUB_ENV"
-          fi
-
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -70,6 +54,24 @@ jobs:
         run: |
           npm run build
           test ! -e dist/404.html
+          test -f dist/_headers
+          ! grep -rn "陈实\|23球管可靠性" dist/
+
+      - name: Check Cloudflare credentials & resolve Account ID
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::缺少仓库机密 CLOUDFLARE_API_TOKEN（Settings -> Secrets and variables -> Actions）"
+            exit 1
+          fi
+          if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            ids=$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" https://api.cloudflare.com/client/v4/accounts | jq -r '.result[].id')
+            if [ "$(printf '%s\n' "$ids" | grep -c .)" != "1" ]; then
+              echo "::error::令牌可访问账号不唯一，请在仓库 Secrets 中显式添加 CLOUDFLARE_ACCOUNT_ID"
+              exit 1
+            fi
+            echo "::add-mask::$ids"
+            echo "CLOUDFLARE_ACCOUNT_ID=$ids" >> "$GITHUB_ENV"
+          fi
 
       - name: Deploy Worker & bind annual.sensor-cloud.org custom domain
         run: npx --yes wrangler@4 deploy

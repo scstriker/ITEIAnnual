@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
-    "build:iteinav": "VITE_BASE_PATH=/annual/ vite build --outDir dist-iteinav",
+    "build:iteinav": "vite build --base=/annual/ --outDir dist-iteinav",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "generate:sample": "tsx scripts/generate-chenshi-2026-bundle.ts",

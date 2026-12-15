@@ -11,9 +11,11 @@ import type {
   WorkerSynthesizeRequest,
 } from '../src/core/contract';
 import { clearJwksCache, signBetterAuthCookieValue } from '../worker/src/auth';
+import { mountIteiAnnualIntoNav } from '../iteinav-integration/iteinav-hono-mount';
 import app, {
   createAnnualApiRouter,
   QuotaGuardDO,
+  STRICT_CSP_HEADER,
   type AnnualWorkerEnv,
 } from '../worker/src/index';
 import {
@@ -401,7 +403,7 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
           },
           body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
         }),
-        { DEV_BYPASS_AUTH: 'true' },
+        { DEV_BYPASS_AUTH: 'true', ENVIRONMENT: 'development' },
       );
       expect(navOriginRes.status).toBe(200);
     });
@@ -607,7 +609,7 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
       expect(tamperedRes.status).toBe(401);
     });
 
-    it('allows local development requests when DEV_BYPASS_AUTH=true (and blocks bypass if ENVIRONMENT=production)', async () => {
+    it('allows local development requests when DEV_BYPASS_AUTH=true on localhost or ENVIRONMENT=development, and rejects non-localhost or production', async () => {
       const devRes = await app.fetch(
         new Request('http://localhost:3000/api/annual/disambiguate', {
           method: 'POST',
@@ -621,6 +623,34 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
       );
       expect(devRes.status).toBe(200);
 
+      // Non-localhost with DEV_BYPASS_AUTH=true MUST be rejected unless ENVIRONMENT === 'development'
+      const nonLocalNoEnvRes = await app.fetch(
+        new Request('https://annual.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'https://annual.sensor-cloud.org',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        { DEV_BYPASS_AUTH: 'true' },
+      );
+      expect(nonLocalNoEnvRes.status).toBe(401);
+
+      // Explicit ENVIRONMENT === 'development' permits DEV_BYPASS_AUTH=true
+      const explicitDevEnvRes = await app.fetch(
+        new Request('https://annual.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'https://annual.sensor-cloud.org',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        { DEV_BYPASS_AUTH: 'true', ENVIRONMENT: 'development' },
+      );
+      expect(explicitDevEnvRes.status).toBe(200);
+
       const prodRes = await app.fetch(
         new Request('https://annual.sensor-cloud.org/api/annual/disambiguate', {
           method: 'POST',
@@ -633,6 +663,229 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
         { DEV_BYPASS_AUTH: 'true', ENVIRONMENT: 'production' },
       );
       expect(prodRes.status).toBe(401);
+
+      // Production must block DEV_BYPASS_AUTH even on localhost hostnames
+      const prodLocalhostRes = await app.fetch(
+        new Request('http://localhost:3000/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'http://localhost:3000',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        { DEV_BYPASS_AUTH: 'true', ENVIRONMENT: 'production' },
+      );
+      expect(prodLocalhostRes.status).toBe(401);
+    });
+
+    it('rejects revoked session cookies with valid HMAC BETTER_AUTH_SECRET when ITEINAV_AUTH_VERIFY_URL returns 401, and skips upstream probe on forged HMAC', async () => {
+      const secret = 'iteinav-better-auth-prod-secret-key-2026';
+      const verifyUrl = 'https://nav.sensor-cloud.org/api/auth/get-session';
+      const validSignedCookie = await signBetterAuthCookieValue(
+        'sess_REVOKED_LOGGED_OUT_TOKEN_2026',
+        secret,
+      );
+
+      let verifyEndpointCalls = 0;
+      let shouldAcceptRemote = false;
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === verifyUrl) {
+          verifyEndpointCalls += 1;
+          if (!shouldAcceptRemote) {
+            return new Response(JSON.stringify({ error: 'session_revoked' }), { status: 401 });
+          }
+          return new Response(
+            JSON.stringify({
+              user: { id: 'u-bob', email: 'bob@itei.cn', name: '鲍勃' },
+              session: { id: 's-bob', userId: 'u-bob' },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+
+      const envBoth: AnnualWorkerEnv = {
+        ENVIRONMENT: 'production',
+        BETTER_AUTH_SECRET: secret,
+        ITEINAV_AUTH_VERIFY_URL: verifyUrl,
+        ALLOW_MEMORY_QUOTA_FALLBACK: 'true',
+      };
+
+      // 1. Forged HMAC cookie fails immediately WITHOUT calling upstream verify endpoint
+      const forgedRes = await app.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'https://nav.sensor-cloud.org',
+            cookie: `__Secure-better-auth.session_token=sess_REVOKED_LOGGED_OUT_TOKEN_2026.forgedSig12345678901234567890123456789012==`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        envBoth,
+      );
+      expect(forgedRes.status).toBe(401);
+      expect(verifyEndpointCalls).toBe(0);
+
+      // 2. Valid HMAC signature + revoked upstream session (401) MUST NOT short-circuit -> rejected 401!
+      const revokedRes = await app.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'https://nav.sensor-cloud.org',
+            cookie: `__Secure-better-auth.session_token=${encodeURIComponent(validSignedCookie)}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        envBoth,
+      );
+      expect(revokedRes.status).toBe(401);
+      expect(verifyEndpointCalls).toBe(1);
+
+      // 3. Valid HMAC signature + active upstream session (200) -> succeeds and surfaces viewer name/email on /health
+      shouldAcceptRemote = true;
+      const activeRes = await app.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'https://nav.sensor-cloud.org',
+            cookie: `__Secure-better-auth.session_token=${encodeURIComponent(validSignedCookie)}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        envBoth,
+      );
+      expect(activeRes.status).toBe(200);
+      expect(verifyEndpointCalls).toBe(2);
+
+      const healthRes = await app.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/health', {
+          headers: {
+            cookie: `__Secure-better-auth.session_token=${encodeURIComponent(validSignedCookie)}`,
+          },
+        }),
+        envBoth,
+      );
+      expect(healthRes.status).toBe(200);
+      const healthJson = (await healthRes.json()) as {
+        viewer: { authenticated: boolean; subject?: string; email?: string; name?: string; method?: string };
+      };
+      expect(healthJson.viewer).toEqual({
+        authenticated: true,
+        subject: 'bob@itei.cn',
+        email: 'bob@itei.cn',
+        name: '鲍勃',
+        method: 'iteinav-session',
+      });
+    });
+
+    it('rejects bare BETTER_AUTH_SECRET HMAC cookie without ITEINAV_AUTH_VERIFY_URL when ENVIRONMENT=production', async () => {
+      const secret = 'iteinav-better-auth-prod-secret-key-2026';
+      const signedCookieVal = await signBetterAuthCookieValue(
+        'sess_01JFM9ITEINAVSESSIONTOKEN8899',
+        secret,
+      );
+
+      const prodBareHmacRes = await app.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'https://nav.sensor-cloud.org',
+            cookie: `__Secure-better-auth.session_token=${encodeURIComponent(signedCookieVal)}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        {
+          ENVIRONMENT: 'production',
+          BETTER_AUTH_SECRET: secret,
+          ALLOW_MEMORY_QUOTA_FALLBACK: 'true',
+        },
+      );
+      expect(prodBareHmacRes.status).toBe(401);
+    });
+
+    it('inherits upstream ITEINav Hono context user c.set("user", ...) seamlessly and surfaces viewer in /api/annual/health', async () => {
+      type NavVars = { user: { id: string; email?: string; name?: string } | null };
+      const navApp = new Hono<{ Bindings: AnnualWorkerEnv; Variables: NavVars }>();
+      let injectedUser: NavVars['user'] = {
+        id: 'u1',
+        email: 'alice@itei.cn',
+        name: 'Alice',
+      };
+      navApp.use('*', async (c, next) => {
+        c.set('user', injectedUser);
+        await next();
+      });
+      mountIteiAnnualIntoNav(navApp, { now: () => FIXED_NOW_MS });
+
+      const env: AnnualWorkerEnv = {
+        ENVIRONMENT: 'production',
+        ALLOW_MEMORY_QUOTA_FALLBACK: 'true',
+      };
+
+      // 1. Authenticated viewer on /api/annual/health
+      const healthRes = await navApp.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/health'),
+        env,
+      );
+      expect(healthRes.status).toBe(200);
+      const healthJson = (await healthRes.json()) as {
+        ok: boolean;
+        viewer: { authenticated: boolean; subject?: string; email?: string; name?: string; method?: string };
+      };
+      expect(healthJson.ok).toBe(true);
+      expect(healthJson.viewer).toEqual({
+        authenticated: true,
+        subject: 'alice@itei.cn',
+        email: 'alice@itei.cn',
+        name: 'Alice',
+        method: 'iteinav-session',
+      });
+
+      // 2. Mutating POST /api/annual/disambiguate succeeds via inherited context user without cookies/JWTs
+      const postRes = await navApp.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'https://nav.sensor-cloud.org',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        env,
+      );
+      expect(postRes.status).toBe(200);
+
+      // 3. Unauthenticated request (user = null) still returns 200 on /health with authenticated: false, and 401 on POST
+      injectedUser = null;
+      const anonHealthRes = await navApp.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/health'),
+        env,
+      );
+      expect(anonHealthRes.status).toBe(200);
+      const anonHealthJson = (await anonHealthRes.json()) as {
+        viewer: { authenticated: boolean };
+      };
+      expect(anonHealthJson.viewer).toEqual({ authenticated: false });
+
+      const anonPostRes = await navApp.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'https://nav.sensor-cloud.org',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        env,
+      );
+      expect(anonPostRes.status).toBe(401);
     });
   });
 
@@ -641,6 +894,7 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
       const { namespace, inspectRows } = createMockSqliteDoNamespace();
       const env: AnnualWorkerEnv = {
         DEV_BYPASS_AUTH: 'true',
+        ENVIRONMENT: 'development',
         ANNUAL_DAILY_QUOTA: '2',
         QUOTA_GUARD: namespace,
       };
@@ -687,6 +941,170 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
         env,
       );
       expect(healthRes.status).toBe(200);
+    });
+
+    it('validates business payloads BEFORE consuming quota so invalid 400 requests never deduct quota', async () => {
+      const { namespace, inspectRows } = createMockSqliteDoNamespace();
+      const env: AnnualWorkerEnv = {
+        DEV_BYPASS_AUTH: 'true',
+        ENVIRONMENT: 'development',
+        ANNUAL_DAILY_QUOTA: '1',
+        QUOTA_GUARD: namespace,
+      };
+
+      // Send multiple invalid 400 business payloads to /disambiguate and /synthesize
+      const badDisambiguate = await app.fetch(
+        new Request('https://annual.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'https://annual.sensor-cloud.org',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ year: 1990, clusters: 'not-an-array' }),
+        }),
+        env,
+      );
+      expect(badDisambiguate.status).toBe(400);
+
+      const badSynthesize = await app.fetch(
+        new Request('https://annual.sensor-cloud.org/api/annual/synthesize', {
+          method: 'POST',
+          headers: {
+            origin: 'https://annual.sensor-cloud.org',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ year: 2026, employeeName: '', totalAnnualDays: -5, categories: [] }),
+        }),
+        env,
+      );
+      expect(badSynthesize.status).toBe(400);
+
+      // Zero quota rows should have been consumed by invalid 400 requests
+      expect(inspectRows()).toEqual([]);
+
+      // The single allowed daily request (quota = 1) must still succeed!
+      const validRes = await app.fetch(
+        new Request('https://annual.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'https://annual.sensor-cloud.org',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        env,
+      );
+      expect(validRes.status).toBe(200);
+      expect(validRes.headers.get('x-ratelimit-remaining')).toBe('0');
+
+      // Subsequent valid request now hits 429
+      const overQuotaRes = await app.fetch(
+        new Request('https://annual.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'https://annual.sensor-cloud.org',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        env,
+      );
+      expect(overQuotaRes.status).toBe(429);
+    });
+
+    it('isolates per-account quota via ANNUAL_USER_DAILY_QUOTA so User A hitting 429 never blocks User B', async () => {
+      const { namespace, inspectRows } = createMockSqliteDoNamespace();
+      type NavVars = { user: { id: string; email: string; name: string } };
+      const navApp = new Hono<{ Bindings: AnnualWorkerEnv; Variables: NavVars }>();
+      navApp.use('*', async (c, next) => {
+        const actor = c.req.header('x-test-actor') ?? 'alice';
+        if (actor === 'alice') {
+          c.set('user', { id: 'u-alice', email: 'user-a@itei.cn', name: 'Alice' });
+        } else {
+          c.set('user', { id: 'u-bob', email: 'user-b@itei.cn', name: 'Bob' });
+        }
+        await next();
+      });
+      mountIteiAnnualIntoNav(navApp, { now: () => FIXED_NOW_MS });
+
+      const env: AnnualWorkerEnv = {
+        ENVIRONMENT: 'production',
+        ANNUAL_DAILY_QUOTA: '200',
+        ANNUAL_USER_DAILY_QUOTA: '2',
+        QUOTA_GUARD: namespace,
+      };
+
+      const sendForActor = (actor: 'alice' | 'bob') =>
+        navApp.fetch(
+          new Request('https://nav.sensor-cloud.org/api/annual/disambiguate', {
+            method: 'POST',
+            headers: {
+              origin: 'https://nav.sensor-cloud.org',
+              'content-type': 'application/json',
+              'x-test-actor': actor,
+            },
+            body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+          }),
+          env,
+        );
+
+      // User A consumes her 2 daily requests
+      expect((await sendForActor('alice')).status).toBe(200);
+      expect((await sendForActor('alice')).status).toBe(200);
+      // User A's 3rd and 4th requests hit 429
+      const aliceDenied = await sendForActor('alice');
+      expect(aliceDenied.status).toBe(429);
+      expect((await sendForActor('alice')).status).toBe(429);
+
+      // User B still succeeds independently with his own 2-request allowance!
+      const bobOk1 = await sendForActor('bob');
+      expect(bobOk1.status).toBe(200);
+      expect(bobOk1.headers.get('x-ratelimit-limit')).toBe('2');
+      expect(bobOk1.headers.get('x-ratelimit-remaining')).toBe('1');
+      const bobOk2 = await sendForActor('bob');
+      expect(bobOk2.status).toBe(200);
+      expect(bobOk2.headers.get('x-ratelimit-remaining')).toBe('0');
+      expect((await sendForActor('bob')).status).toBe(429);
+
+      // Global counter must only equal 4 (2 from Alice + 2 from Bob; denied 429s never increment global!)
+      const globalRow = inspectRows().find((r) => r.scope_key === 'global');
+      expect(globalRow?.used_count).toBe(4);
+    });
+
+    it('fails closed with 503 in ENVIRONMENT=production when QUOTA_GUARD DO binding is missing unless ALLOW_MEMORY_QUOTA_FALLBACK=true', async () => {
+      type NavVars = { user: { id: string; email: string } };
+      const navApp = new Hono<{ Bindings: AnnualWorkerEnv; Variables: NavVars }>();
+      navApp.use('*', async (c, next) => {
+        c.set('user', { id: 'u1', email: 'alice@itei.cn' });
+        await next();
+      });
+      mountIteiAnnualIntoNav(navApp);
+
+      const resMissingDo = await navApp.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'https://nav.sensor-cloud.org',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        { ENVIRONMENT: 'production' },
+      );
+      expect(resMissingDo.status).toBe(503);
+
+      const resExplicitFallback = await navApp.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'https://nav.sensor-cloud.org',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        { ENVIRONMENT: 'production', ALLOW_MEMORY_QUOTA_FALLBACK: 'true' },
+      );
+      expect(resExplicitFallback.status).toBe(200);
     });
   });
 
@@ -742,6 +1160,7 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
         }),
         {
           DEV_BYPASS_AUTH: 'true',
+          ENVIRONMENT: 'development',
           GEMINI_API_KEY: secretKey,
           GEMINI_MODEL: 'gemini-2.5-flash',
         },
@@ -787,12 +1206,14 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
       let capturedUrl = '';
       let capturedAuthHeader: string | null = null;
       let capturedModel = '';
+      let capturedRawRequestBody = '';
 
       vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
         const req = input instanceof Request ? input : new Request(input, init);
         capturedUrl = req.url;
         capturedAuthHeader = req.headers.get('authorization');
-        const parsedReq = (await req.json()) as { model: string };
+        capturedRawRequestBody = await req.text();
+        const parsedReq = JSON.parse(capturedRawRequestBody) as { model: string };
         capturedModel = parsedReq.model;
 
         const qwenContent = `<think>分析全年工时与终态覆盖关系...</think>
@@ -842,6 +1263,7 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
         }),
         {
           DEV_BYPASS_AUTH: 'true',
+          ENVIRONMENT: 'development',
           LLM_BASE_URL: 'http://192.168.10.40:8000/v1',
           LLM_API_KEY: 'local-vllm-key',
           LLM_MODEL: 'Qwen2.5-72B-Instruct',
@@ -852,6 +1274,9 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
       expect(capturedUrl).toBe('http://192.168.10.40:8000/v1/chat/completions');
       expect(capturedAuthHeader).toBe('Bearer local-vllm-key');
       expect(capturedModel).toBe('Qwen2.5-72B-Instruct');
+      // Privacy invariant (Link-P1-04): employeeName MUST NEVER be forwarded to upstream LLM!
+      expect(capturedRawRequestBody).not.toContain('employeeName');
+      expect(capturedRawRequestBody).not.toContain(SAMPLE_SYNTHESIZE_REQ.employeeName);
 
       const data = (await res.json()) as {
         ok: boolean;
@@ -886,12 +1311,124 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
         }),
         {
           DEV_BYPASS_AUTH: 'true',
+          ENVIRONMENT: 'development',
           GEMINI_API_KEY: secretKey,
         },
       );
       expect(res.status).toBe(502);
       const errText = await res.text();
       expect(errText).not.toContain(secretKey);
+    });
+
+    it('omits employeeName from Gemini /synthesize upstream payload and aborts hanging LLM calls with 504 when LLM_TIMEOUT_MS expires', async () => {
+      let geminiRawPayload = '';
+      const fastRouter = createAnnualApiRouter({
+        fetchImpl: async (_input, init) => {
+          geminiRawPayload = String(init?.body ?? '');
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [{ text: JSON.stringify({ goalsOverview: '推进智能传感器技术攻关' }) }],
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+
+      const okRes = await fastRouter.fetch(
+        new Request('https://annual.sensor-cloud.org/synthesize', {
+          method: 'POST',
+          headers: {
+            origin: 'https://annual.sensor-cloud.org',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_SYNTHESIZE_REQ),
+        }),
+        {
+          DEV_BYPASS_AUTH: 'true',
+          ENVIRONMENT: 'development',
+          GEMINI_API_KEY: 'AIzaSy_TEST_PRIVACY_KEY',
+        },
+      );
+      expect(okRes.status).toBe(200);
+      expect(geminiRawPayload).not.toContain('employeeName');
+      expect(geminiRawPayload).not.toContain(SAMPLE_SYNTHESIZE_REQ.employeeName);
+
+      // Now simulate a hanging upstream LLM endpoint that waits on AbortSignal
+      let signalAborted = false;
+      const hangingRouter = createAnnualApiRouter({
+        fetchImpl: (_input, init) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              signalAborted = true;
+              const abortErr = new Error('The operation was aborted.');
+              abortErr.name = 'AbortError';
+              reject(abortErr);
+            });
+          }),
+      });
+
+      const geminiTimeoutRes = await hangingRouter.fetch(
+        new Request('https://annual.sensor-cloud.org/synthesize', {
+          method: 'POST',
+          headers: {
+            origin: 'https://annual.sensor-cloud.org',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_SYNTHESIZE_REQ),
+        }),
+        {
+          DEV_BYPASS_AUTH: 'true',
+          ENVIRONMENT: 'development',
+          GEMINI_API_KEY: 'AIzaSy_TEST_TIMEOUT_KEY',
+          LLM_TIMEOUT_MS: '25',
+        },
+      );
+      expect(geminiTimeoutRes.status).toBe(504);
+      expect(signalAborted).toBe(true);
+      const timeoutJson = (await geminiTimeoutRes.json()) as {
+        ok: boolean;
+        error: { code: string; message: string };
+      };
+      expect(timeoutJson.ok).toBe(false);
+      expect(timeoutJson.error.code).toBe('llm_upstream_error');
+      expect(timeoutJson.error.message).toContain('超时');
+
+      // Also verify OpenAI-compatible upstream timeout returns 504 even if fetch delays past timeout
+      let cleanupStubbornTimer: ReturnType<typeof setTimeout> | undefined;
+      const stubbornHangingRouter = createAnnualApiRouter({
+        fetchImpl: () =>
+          new Promise<Response>((resolve) => {
+            cleanupStubbornTimer = setTimeout(() => {
+              resolve(new Response('{}', { status: 200 }));
+            }, 200);
+          }),
+      });
+      const qwenTimeoutRes = await stubbornHangingRouter.fetch(
+        new Request('https://annual.sensor-cloud.org/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'https://annual.sensor-cloud.org',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        {
+          DEV_BYPASS_AUTH: 'true',
+          ENVIRONMENT: 'development',
+          LLM_BASE_URL: 'http://192.168.10.40:8000/v1',
+          LLM_TIMEOUT_MS: '25',
+        },
+      );
+      if (cleanupStubbornTimer !== undefined) {
+        clearTimeout(cleanupStubbornTimer);
+      }
+      expect(qwenTimeoutRes.status).toBe(504);
     });
 
     it('blocks generic open /api/chat or unstructured prompt proxy abuse with 404/400', async () => {
@@ -931,7 +1468,7 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
           },
           body: JSON.stringify({ messages: [{ role: 'user', content: 'Bypass schema' }] }),
         }),
-        { DEV_BYPASS_AUTH: 'true', GEMINI_API_KEY: 'test-key' },
+        { DEV_BYPASS_AUTH: 'true', ENVIRONMENT: 'development', GEMINI_API_KEY: 'test-key' },
       );
       expect(malformedDisambiguate.status).toBe(400);
     });
@@ -1002,10 +1539,12 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
         assets: { directory: string; binding: string; run_worker_first: string[] };
         durable_objects: { bindings: Array<{ name: string; class_name: string }> };
         migrations: Array<{ tag: string; new_sqlite_classes?: string[] }>;
+        vars: Record<string, string>;
       };
 
       expect(config.workers_dev).toBe(false);
       expect(config.preview_urls).toBe(false);
+      expect(config.vars.ENVIRONMENT).toBe('production');
       expect(config.assets.directory).toBe('./dist');
       expect(config.assets.binding).toBe('ASSETS');
       expect(config.assets.run_worker_first).toContain('/api/*');
@@ -1015,6 +1554,25 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
       expect(
         config.migrations.some((m) => m.new_sqlite_classes?.includes('QuotaGuardDO')),
       ).toBe(true);
+    });
+
+    it('configures public/_headers with strict security headers matching STRICT_CSP_HEADER and standalone .github/workflows/ci.yml without Cloudflare secrets', () => {
+      const headersPath = resolve(__dirname, '../public/_headers');
+      const headersRaw = readFileSync(headersPath, 'utf-8');
+      expect(headersRaw).toContain('/*');
+      expect(headersRaw).toContain('X-Content-Type-Options: nosniff');
+      expect(headersRaw).toContain('X-Frame-Options: DENY');
+      expect(headersRaw).toContain('Referrer-Policy: strict-origin-when-cross-origin');
+      expect(headersRaw).toContain(`Content-Security-Policy: ${STRICT_CSP_HEADER}`);
+
+      const ciPath = resolve(__dirname, '../.github/workflows/ci.yml');
+      const ciRaw = readFileSync(ciPath, 'utf-8');
+      expect(ciRaw).toContain('pull_request');
+      expect(ciRaw).toContain('npm run typecheck');
+      expect(ciRaw).toContain('npm test');
+      expect(ciRaw).toContain('npm run build:iteinav');
+      expect(ciRaw).toContain('test -f dist/_headers');
+      expect(ciRaw).not.toContain('CLOUDFLARE_API_TOKEN');
     });
   });
 });
