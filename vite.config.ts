@@ -8,5 +8,15 @@ export default defineConfig({
     outDir: 'dist',
     sourcemap: false,
     target: 'es2022',
+    chunkSizeWarningLimit: 1200,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'vendor-react': ['react', 'react-dom', '@tabler/icons-react'],
+          'vendor-excel': ['exceljs'],
+          'vendor-ppt-zip': ['pptxgenjs', 'jszip'],
+        },
+      },
+    },
   },
 });

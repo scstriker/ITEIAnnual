@@ -1,0 +1,55 @@
+// Cloudflare Worker configuration for ITEIAnnual (`annual.sensor-cloud.org`).
+// Secrets (`GEMINI_API_KEY`, `LLM_API_KEY`, `BETTER_AUTH_SECRET`) are NEVER stored here;
+// provision them via `npx wrangler secret put <SECRET_NAME>`.
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "itei-annual",
+  "main": "worker/src/index.ts",
+  "compatibility_date": "2026-10-20",
+
+  // Zero-Trust edge enforcement: disable *.workers.dev and preview URLs so traffic
+  // cannot bypass Cloudflare Access on annual.sensor-cloud.org.
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    {
+      "pattern": "annual.sensor-cloud.org",
+      "custom_domain": true
+    }
+  ],
+
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "QUOTA_GUARD",
+        "class_name": "QuotaGuardDO"
+      }
+    ]
+  },
+
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["QuotaGuardDO"]
+    }
+  ],
+
+  "vars": {
+    "CF_ACCESS_TEAM_DOMAIN": "",
+    "CF_ACCESS_AUD": "",
+    "GEMINI_MODEL": "gemini-2.5-flash",
+    "LLM_MODEL": "Qwen2.5-72B-Instruct",
+    "ANNUAL_DAILY_QUOTA": "200"
+  },
+
+  "observability": {
+    "enabled": true
+  }
+}

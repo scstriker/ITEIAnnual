@@ -1,0 +1,583 @@
+/**
+ * Zero-Trust Authentication & Origin Verification for ITEIAnnual Worker.
+ *
+ * Supported authentication pathways (fail-closed):
+ * 1. Cloudflare Access JWT (`Cf-Access-Jwt-Assertion`) RS256 / JWKS verification.
+ * 2. `ITEINav` Better Auth HMAC-SHA256 signed session cookie (or upstream session endpoint).
+ * 3. Local development explicit flag (`DEV_BYPASS_AUTH === 'true'`, disabled when `ENVIRONMENT === 'production'`).
+ */
+
+export interface AuthEnv {
+  CF_ACCESS_TEAM_DOMAIN?: string;
+  ACCESS_TEAM_DOMAIN?: string;
+  CF_ACCESS_AUD?: string;
+  ACCESS_AUD?: string;
+  BETTER_AUTH_SECRET?: string;
+  ITEINAV_AUTH_VERIFY_URL?: string;
+  DEV_BYPASS_AUTH?: string;
+  ENVIRONMENT?: string;
+  ALLOWED_ORIGINS?: string;
+}
+
+export type AuthMethod = 'cf-access-jwt' | 'iteinav-session' | 'dev-bypass';
+
+export type AuthResult =
+  | {
+      ok: true;
+      method: AuthMethod;
+      subject: string;
+      email?: string;
+    }
+  | {
+      ok: false;
+      status: 401 | 503;
+      code: string;
+      message: string;
+    };
+
+export interface AuthVerifyOptions {
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+}
+
+interface JwkRecord {
+  kid?: string;
+  kty?: string;
+  n?: string;
+  e?: string;
+  alg?: string;
+}
+
+interface CachedTeamKeys {
+  fetchedAt: number;
+  keys: Map<string, CryptoKey>;
+}
+
+const JWKS_CACHE_TTL_MS = 10 * 60 * 1000;
+const JWT_CLOCK_SKEW_SEC = 60;
+
+const BETTER_AUTH_COOKIE_NAMES = [
+  '__Secure-better-auth.session_token',
+  'better-auth.session_token',
+  '__Secure-iteinav.session_token',
+  'iteinav.session_token',
+] as const;
+
+const TRUSTED_ITEI_ORIGINS = new Set([
+  'https://annual.sensor-cloud.org',
+  'https://nav.sensor-cloud.org',
+]);
+
+const LOCAL_DEV_ORIGINS = new Set([
+  'http://localhost:3000',
+  'http://localhost:5173',
+  'http://localhost:8787',
+  'http://127.0.0.1:3000',
+  'http://127.0.0.1:5173',
+  'http://127.0.0.1:8787',
+]);
+
+const jwksCache = new Map<string, CachedTeamKeys>();
+
+async function getSubtleCrypto(): Promise<SubtleCrypto> {
+  if (typeof globalThis.crypto !== 'undefined' && globalThis.crypto?.subtle) {
+    return globalThis.crypto.subtle;
+  }
+  const nodeCrypto = await import('node:crypto');
+  return nodeCrypto.webcrypto.subtle as unknown as SubtleCrypto;
+}
+
+export function clearJwksCache(): void {
+  jwksCache.clear();
+}
+
+export function normalizeTeamDomain(value: string): string {
+  const trimmed = value.trim().replace(/\/+$/, '');
+  return /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+}
+
+function base64OrUrlToBytes(input: string): Uint8Array<ArrayBuffer> | null {
+  try {
+    const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
+    const binary = atob(padded);
+    const bytes = new Uint8Array(new ArrayBuffer(binary.length));
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+function decodeJwtJsonSegment(segment: string): Record<string, unknown> | null {
+  const bytes = base64OrUrlToBytes(segment);
+  if (!bytes) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveSigningKey(
+  teamDomain: string,
+  kid: string,
+  fetchImpl: typeof fetch,
+  nowMs: number,
+): Promise<CryptoKey | undefined> {
+  const cached = jwksCache.get(teamDomain);
+  if (cached && nowMs - cached.fetchedAt <= JWKS_CACHE_TTL_MS && cached.keys.has(kid)) {
+    return cached.keys.get(kid);
+  }
+
+  const response = await fetchImpl(`${teamDomain}/cdn-cgi/access/certs`);
+  if (!response.ok) {
+    throw new Error(`jwks_unavailable:${response.status}`);
+  }
+
+  const subtle = await getSubtleCrypto();
+  const body = (await response.json()) as { keys?: JwkRecord[] };
+  const nextKeys = new Map<string, CryptoKey>();
+  for (const jwk of body.keys ?? []) {
+    if (!jwk.kid || jwk.kty !== 'RSA' || !jwk.n || !jwk.e) {
+      continue;
+    }
+    const cryptoKey = await subtle.importKey(
+      'jwk',
+      { kty: 'RSA', n: jwk.n, e: jwk.e, alg: 'RS256', ext: true },
+      { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+      false,
+      ['verify'],
+    );
+    nextKeys.set(jwk.kid, cryptoKey);
+  }
+
+  jwksCache.set(teamDomain, {
+    fetchedAt: nowMs,
+    keys: nextKeys,
+  });
+
+  return nextKeys.get(kid);
+}
+
+async function verifyCloudflareAccessToken(
+  token: string,
+  rawTeamDomain: string,
+  rawAudience: string,
+  options: AuthVerifyOptions,
+): Promise<AuthResult> {
+  const teamDomain = normalizeTeamDomain(rawTeamDomain);
+  const audience = rawAudience.trim();
+  const fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+  const nowMs = options.now ? options.now() : Date.now();
+
+  const parts = token.split('.');
+  if (parts.length !== 3) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'invalid_access_token',
+      message: 'Cloudflare Access 令牌格式非法。',
+    };
+  }
+
+  const header = decodeJwtJsonSegment(parts[0]);
+  const payload = decodeJwtJsonSegment(parts[1]);
+  const signatureBytes = base64OrUrlToBytes(parts[2]);
+
+  if (
+    !header ||
+    !payload ||
+    !signatureBytes ||
+    signatureBytes.byteLength === 0 ||
+    header.alg !== 'RS256' ||
+    typeof header.kid !== 'string' ||
+    header.kid.trim().length === 0
+  ) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'invalid_access_token',
+      message: 'Cloudflare Access 令牌算法或签名头非法。',
+    };
+  }
+
+  let verifyKey: CryptoKey | undefined;
+  try {
+    verifyKey = await resolveSigningKey(teamDomain, header.kid, fetchImpl, nowMs);
+  } catch {
+    return {
+      ok: false,
+      status: 503,
+      code: 'access_unavailable',
+      message: '无法加载 Cloudflare Access 公钥证书，请稍后重试。',
+    };
+  }
+
+  if (!verifyKey) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'unknown_access_key',
+      message: 'Cloudflare Access 令牌由未知密钥签发。',
+    };
+  }
+
+  const subtle = await getSubtleCrypto();
+  const signingData = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
+  const signatureValid = await subtle.verify(
+    'RSASSA-PKCS1-v1_5',
+    verifyKey,
+    signatureBytes,
+    signingData,
+  );
+  if (!signatureValid) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'invalid_access_signature',
+      message: 'Cloudflare Access 令牌签名校验失败。',
+    };
+  }
+
+  const audiences = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+  if (!audiences.includes(audience)) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'invalid_access_audience',
+      message: 'Cloudflare Access 令牌受众（AUD）不匹配。',
+    };
+  }
+
+  if (typeof payload.iss !== 'string' || normalizeTeamDomain(payload.iss) !== teamDomain) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'invalid_access_issuer',
+      message: 'Cloudflare Access 令牌签发方（ISS）不匹配。',
+    };
+  }
+
+  const nowSec = nowMs / 1000;
+  if (typeof payload.exp !== 'number' || payload.exp + JWT_CLOCK_SKEW_SEC < nowSec) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'expired_access_token',
+      message: 'Cloudflare Access 令牌已过期。',
+    };
+  }
+
+  if (typeof payload.nbf === 'number' && payload.nbf - JWT_CLOCK_SKEW_SEC > nowSec) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'premature_access_token',
+      message: 'Cloudflare Access 令牌尚未生效。',
+    };
+  }
+
+  const email = typeof payload.email === 'string' && payload.email.trim() ? payload.email.trim() : undefined;
+  const sub = typeof payload.sub === 'string' && payload.sub.trim() ? payload.sub.trim() : undefined;
+
+  return {
+    ok: true,
+    method: 'cf-access-jwt',
+    subject: email ?? sub ?? 'cf-access-authenticated',
+    email,
+  };
+}
+
+function parseCookies(cookieHeader: string | null): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!cookieHeader) {
+    return map;
+  }
+  for (const rawPair of cookieHeader.split(';')) {
+    const eqIndex = rawPair.indexOf('=');
+    if (eqIndex <= 0) {
+      continue;
+    }
+    const key = rawPair.slice(0, eqIndex).trim();
+    const rawVal = rawPair.slice(eqIndex + 1).trim();
+    if (!key) {
+      continue;
+    }
+    try {
+      map.set(key, decodeURIComponent(rawVal));
+    } catch {
+      map.set(key, rawVal);
+    }
+  }
+  return map;
+}
+
+/**
+ * Signs a session token value using Better Auth's HMAC-SHA256 `<token>.<base64Sig>` convention.
+ */
+export async function signBetterAuthCookieValue(token: string, secret: string): Promise<string> {
+  const subtle = await getSubtleCrypto();
+  const hmacKey = await subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sigBuffer = await subtle.sign('HMAC', hmacKey, new TextEncoder().encode(token));
+  return `${token}.${bytesToBase64(new Uint8Array(sigBuffer))}`;
+}
+
+/**
+ * Verifies an ITEINav Better Auth HMAC-SHA256 signed session cookie in constant time via Web Crypto.
+ */
+export async function verifyBetterAuthCookie(
+  cookieHeader: string | null,
+  secret: string,
+): Promise<{ ok: true; tokenId: string } | { ok: false }> {
+  const cookies = parseCookies(cookieHeader);
+  let signedCookie: string | undefined;
+  for (const cookieName of BETTER_AUTH_COOKIE_NAMES) {
+    const candidate = cookies.get(cookieName);
+    if (candidate) {
+      signedCookie = candidate;
+      break;
+    }
+  }
+
+  if (!signedCookie) {
+    return { ok: false };
+  }
+
+  const lastDot = signedCookie.lastIndexOf('.');
+  if (lastDot <= 0 || lastDot === signedCookie.length - 1) {
+    return { ok: false };
+  }
+
+  const tokenValue = signedCookie.slice(0, lastDot);
+  const signatureSegment = signedCookie.slice(lastDot + 1);
+  if (tokenValue.length < 8) {
+    return { ok: false };
+  }
+
+  const signatureBytes = base64OrUrlToBytes(signatureSegment);
+  if (!signatureBytes || signatureBytes.byteLength !== 32) {
+    return { ok: false };
+  }
+
+  const subtle = await getSubtleCrypto();
+  const hmacKey = await subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['verify'],
+  );
+
+  const valid = await subtle.verify(
+    'HMAC',
+    hmacKey,
+    signatureBytes,
+    new TextEncoder().encode(tokenValue),
+  );
+
+  if (!valid) {
+    return { ok: false };
+  }
+
+  return { ok: true, tokenId: tokenValue.slice(0, 24) };
+}
+
+async function verifyBetterAuthViaEndpoint(
+  cookieHeader: string | null,
+  verifyUrl: string,
+  fetchImpl: typeof fetch,
+): Promise<{ ok: true; subject: string; email?: string } | { ok: false }> {
+  if (!cookieHeader) {
+    return { ok: false };
+  }
+  const cookies = parseCookies(cookieHeader);
+  const hasSessionCookie = BETTER_AUTH_COOKIE_NAMES.some((name) => cookies.has(name));
+  if (!hasSessionCookie) {
+    return { ok: false };
+  }
+
+  try {
+    const res = await fetchImpl(verifyUrl, {
+      method: 'GET',
+      headers: {
+        accept: 'application/json',
+        cookie: cookieHeader,
+      },
+    });
+    if (!res.ok) {
+      return { ok: false };
+    }
+    const payload = (await res.json()) as {
+      user?: { id?: string; email?: string };
+      session?: { userId?: string; id?: string };
+    } | null;
+    const userId = payload?.user?.id ?? payload?.session?.userId;
+    const email = payload?.user?.email;
+    if (!userId && !email) {
+      return { ok: false };
+    }
+    return {
+      ok: true,
+      subject: email ?? userId ?? 'iteinav-user',
+      email,
+    };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function verifyZeroTrustRequest(
+  request: Request,
+  env: AuthEnv,
+  options: AuthVerifyOptions = {},
+): Promise<AuthResult> {
+  // 1. Local dev explicit bypass (strictly disabled in production environment)
+  if (env.DEV_BYPASS_AUTH === 'true' && env.ENVIRONMENT !== 'production') {
+    return {
+      ok: true,
+      method: 'dev-bypass',
+      subject: 'dev-local-user',
+    };
+  }
+
+  // 2. Cloudflare Access JWT (Cf-Access-Jwt-Assertion)
+  const cfJwt = request.headers.get('cf-access-jwt-assertion')?.trim();
+  const teamDomain = (env.CF_ACCESS_TEAM_DOMAIN ?? env.ACCESS_TEAM_DOMAIN ?? '').trim();
+  const audience = (env.CF_ACCESS_AUD ?? env.ACCESS_AUD ?? '').trim();
+
+  if (cfJwt && teamDomain && audience) {
+    const cfResult = await verifyCloudflareAccessToken(cfJwt, teamDomain, audience, options);
+    if (cfResult.ok || cfResult.status === 503) {
+      return cfResult;
+    }
+    if (!request.headers.get('cookie')) {
+      return cfResult;
+    }
+  }
+
+  // 3. ITEINav Better Auth session cookie verification
+  const cookieHeader = request.headers.get('cookie');
+  const betterAuthSecret = env.BETTER_AUTH_SECRET?.trim();
+  if (cookieHeader && betterAuthSecret) {
+    const cookieCheck = await verifyBetterAuthCookie(cookieHeader, betterAuthSecret);
+    if (cookieCheck.ok) {
+      return {
+        ok: true,
+        method: 'iteinav-session',
+        subject: `iteinav:${cookieCheck.tokenId}`,
+      };
+    }
+  }
+
+  const verifyUrl = env.ITEINAV_AUTH_VERIFY_URL?.trim();
+  if (cookieHeader && verifyUrl) {
+    const fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+    const remoteCheck = await verifyBetterAuthViaEndpoint(cookieHeader, verifyUrl, fetchImpl);
+    if (remoteCheck.ok) {
+      return {
+        ok: true,
+        method: 'iteinav-session',
+        subject: remoteCheck.subject,
+        email: remoteCheck.email,
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    status: 401,
+    code: 'unauthorized',
+    message: '未通过零信任身份认证（需携带合法的 Cloudflare Access 凭证或 ITEINav 会话 Cookie）。',
+  };
+}
+
+/**
+ * Validates `Origin` / `Sec-Fetch-Site` / `Referer` against allowed ITEI origins for mutating requests.
+ */
+export function verifyRequestOrigin(
+  request: Request,
+  env: Pick<AuthEnv, 'ALLOWED_ORIGINS' | 'DEV_BYPASS_AUTH' | 'ENVIRONMENT'>,
+): { ok: true; matchedOrigin?: string } | { ok: false; message: string } {
+  const reqUrl = new URL(request.url);
+  const allowed = new Set<string>(TRUSTED_ITEI_ORIGINS);
+  allowed.add(reqUrl.origin);
+
+  const isLocalHostTarget =
+    reqUrl.hostname === 'localhost' || reqUrl.hostname === '127.0.0.1';
+  if (isLocalHostTarget || (env.DEV_BYPASS_AUTH === 'true' && env.ENVIRONMENT !== 'production')) {
+    for (const devOrigin of LOCAL_DEV_ORIGINS) {
+      allowed.add(devOrigin);
+    }
+  }
+
+  if (env.ALLOWED_ORIGINS) {
+    for (const item of env.ALLOWED_ORIGINS.split(',')) {
+      const trimmed = item.trim().replace(/\/+$/, '');
+      if (trimmed) {
+        allowed.add(trimmed);
+      }
+    }
+  }
+
+  const originHeader = request.headers.get('origin');
+  if (originHeader !== null) {
+    const normalizedOrigin = originHeader.trim().replace(/\/+$/, '');
+    if (!normalizedOrigin || normalizedOrigin === 'null' || !allowed.has(normalizedOrigin)) {
+      return {
+        ok: false,
+        message: '拒绝非法跨域请求（Origin 不在仪综所受信任域名白名单内）。',
+      };
+    }
+    return { ok: true, matchedOrigin: normalizedOrigin };
+  }
+
+  const secFetchSite = request.headers.get('sec-fetch-site')?.trim().toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    return {
+      ok: false,
+      message: '拒绝跨站请求（Sec-Fetch-Site: cross-site）。',
+    };
+  }
+
+  const refererHeader = request.headers.get('referer');
+  if (refererHeader) {
+    try {
+      const refererOrigin = new URL(refererHeader).origin;
+      if (!allowed.has(refererOrigin)) {
+        return {
+          ok: false,
+          message: '拒绝非法来源请求（Referer 不在受信任域名白名单内）。',
+        };
+      }
+    } catch {
+      return {
+        ok: false,
+        message: '请求 Referer 格式非法。',
+      };
+    }
+  }
+
+  return { ok: true };
+}

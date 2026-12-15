@@ -1,0 +1,472 @@
+/**
+ * ITEIAnnual Cloudflare Worker Entry & Composable Hono Sub-Router (`worker/src/index.ts`).
+ *
+ * Dual deployment modes:
+ * 1. Standalone Worker (`annual.sensor-cloud.org`): handles `/api/annual/*`, rejects unknown `/api/*`,
+ *    and delegates SPA assets to `env.ASSETS.fetch(request)` with strict security headers.
+ * 2. Embedded inside `scstriker/ITEINav` (`nav.sensor-cloud.org/annual`):
+ *    mounts directly via `iteiNavApp.route('/api/annual', createAnnualApiRouter())`.
+ */
+
+import { Hono, type Context } from 'hono';
+
+import {
+  verifyRequestOrigin,
+  verifyZeroTrustRequest,
+  type AuthEnv,
+} from './auth';
+import {
+  detectProviderAvailability,
+  LlmInputValidationError,
+  LlmUpstreamError,
+  proxyDisambiguate,
+  proxySynthesize,
+  redactSecrets,
+  validateDisambiguateRequest,
+  validateSynthesizeRequest,
+  type LlmEnv,
+} from './llmProxy';
+import {
+  checkAndConsumeQuota,
+  QuotaGuardDO,
+  type DurableObjectNamespaceLike,
+  type QuotaEnv,
+} from './quota';
+
+export { QuotaGuardDO } from './quota';
+
+export interface AnnualWorkerEnv extends AuthEnv, LlmEnv, QuotaEnv {
+  QUOTA_GUARD?: DurableObjectNamespaceLike;
+  ASSETS?: {
+    fetch(request: Request): Promise<Response>;
+  };
+}
+
+export interface AnnualRouterOptions {
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+}
+
+export const MAX_JSON_PAYLOAD_BYTES = 512 * 1024; // 512 KB strict ceiling
+
+export const STRICT_CSP_HEADER =
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
+
+function applySecurityHeaders(headers: Headers, isApiJson = false): void {
+  headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('X-Frame-Options', 'DENY');
+  headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+  headers.set('Content-Security-Policy', STRICT_CSP_HEADER);
+  if (isApiJson) {
+    headers.set('Cache-Control', 'no-store');
+  }
+}
+
+function cloneResponseWithSecurityHeaders(response: Response, isApiJson = false): Response {
+  const headers = new Headers(response.headers);
+  applySecurityHeaders(headers, isApiJson);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+async function readBoundedJsonBody(
+  request: Request,
+  maxBytes = MAX_JSON_PAYLOAD_BYTES,
+): Promise<
+  | { ok: true; data: unknown }
+  | { ok: false; status: 400 | 413; code: string; message: string }
+> {
+  const contentLengthHeader = request.headers.get('content-length');
+  if (contentLengthHeader !== null) {
+    const declaredBytes = Number.parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+      return {
+        ok: false,
+        status: 413,
+        code: 'payload_too_large',
+        message: `请求体大小超出上限（最大允许 ${maxBytes} 字节 / 512 KB）。`,
+      };
+    }
+  }
+
+  let rawBytes: Uint8Array;
+  if (request.body) {
+    const reader = request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore stream cancellation errors
+          }
+          return {
+            ok: false,
+            status: 413,
+            code: 'payload_too_large',
+            message: `请求体实际字节数超出 512 KB 门禁上限。`,
+          };
+        }
+        chunks.push(value);
+      }
+    }
+    rawBytes = new Uint8Array(new ArrayBuffer(total));
+    let offset = 0;
+    for (const chunk of chunks) {
+      rawBytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+  } else {
+    const rawText = await request.text();
+    rawBytes = new TextEncoder().encode(rawText);
+    if (rawBytes.byteLength > maxBytes) {
+      return {
+        ok: false,
+        status: 413,
+        code: 'payload_too_large',
+        message: `请求体实际字节数超出 512 KB 门禁上限。`,
+      };
+    }
+  }
+
+  try {
+    const decoded = new TextDecoder().decode(rawBytes);
+    return { ok: true, data: JSON.parse(decoded) as unknown };
+  } catch {
+    return {
+      ok: false,
+      status: 400,
+      code: 'invalid_json',
+      message: '请求体必须为合法的 UTF-8 JSON。',
+    };
+  }
+}
+
+/**
+ * Creates the `/api/annual` Hono router so `scstriker/ITEINav` can mount it directly via:
+ * `app.route('/api/annual', createAnnualApiRouter())`
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function createAnnualApiRouter(options: AnnualRouterOptions = {}): Hono<any> {
+  const router = new Hono<{ Bindings: AnnualWorkerEnv }>();
+
+  router.use('*', async (c, next) => {
+    await next();
+    applySecurityHeaders(c.res.headers, true);
+  });
+
+  router.get('/health', (c) => {
+    const env = (c.env ?? {}) as AnnualWorkerEnv;
+    const { activeProvider, providers } = detectProviderAvailability(env);
+    const cfAccessConfigured = Boolean(
+      (env.CF_ACCESS_TEAM_DOMAIN ?? env.ACCESS_TEAM_DOMAIN)?.trim() &&
+        (env.CF_ACCESS_AUD ?? env.ACCESS_AUD)?.trim(),
+    );
+    const iteiNavSessionConfigured = Boolean(
+      env.BETTER_AUTH_SECRET?.trim() || env.ITEINAV_AUTH_VERIFY_URL?.trim(),
+    );
+    const devBypass = env.DEV_BYPASS_AUTH === 'true' && env.ENVIRONMENT !== 'production';
+
+    return c.json(
+      {
+        ok: true,
+        service: 'itei-annual-worker',
+        provider: activeProvider,
+        activeProvider,
+        providers,
+        auth: {
+          cloudflareAccessConfigured: cfAccessConfigured,
+          iteiNavSessionConfigured,
+          devBypass,
+        },
+      },
+      200,
+    );
+  });
+
+  async function guardAndReadMutatingRequest(
+    c: Context<{ Bindings: AnnualWorkerEnv }>,
+  ): Promise<{ ok: true; body: unknown; env: AnnualWorkerEnv } | { ok: false; response: Response }> {
+    const env = (c.env ?? {}) as AnnualWorkerEnv;
+
+    // 1. Strict Origin Gate (403)
+    const originCheck = verifyRequestOrigin(c.req.raw, env);
+    if (!originCheck.ok) {
+      return {
+        ok: false,
+        response: c.json(
+          {
+            ok: false,
+            error: {
+              code: 'forbidden_origin',
+              message: originCheck.message,
+            },
+          },
+          403,
+        ),
+      };
+    }
+
+    // 2. Strict 512 KB Payload Size & JSON Gate (413 / 400)
+    const bodyResult = await readBoundedJsonBody(c.req.raw, MAX_JSON_PAYLOAD_BYTES);
+    if (!bodyResult.ok) {
+      return {
+        ok: false,
+        response: c.json(
+          {
+            ok: false,
+            error: {
+              code: bodyResult.code,
+              message: bodyResult.message,
+            },
+          },
+          bodyResult.status,
+        ),
+      };
+    }
+
+    // 3. Zero-Trust Auth Verification (401 / 503)
+    const authResult = await verifyZeroTrustRequest(c.req.raw, env, {
+      fetchImpl: options.fetchImpl,
+      now: options.now,
+    });
+    if (!authResult.ok) {
+      return {
+        ok: false,
+        response: c.json(
+          {
+            ok: false,
+            error: {
+              code: authResult.code,
+              message: authResult.message,
+            },
+          },
+          authResult.status,
+        ),
+      };
+    }
+
+    // 4. Daily Quota Circuit Breaker (429 with clear Chinese error JSON)
+    const nowMs = options.now ? options.now() : Date.now();
+    const quotaCheck = await checkAndConsumeQuota(env, 'global', nowMs);
+    c.header('X-RateLimit-Limit', String(quotaCheck.limit));
+    c.header('X-RateLimit-Remaining', String(quotaCheck.remaining));
+
+    if (!quotaCheck.allowed) {
+      c.header('Retry-After', String(quotaCheck.retryAfterSeconds));
+      return {
+        ok: false,
+        response: c.json(
+          {
+            ok: false,
+            error: {
+              code: 'quota_exceeded',
+              message:
+                '今日智能辅助配额已达上限（熔断保护已触发），系统已自动切换至本地确定性归并引擎，所有核心导出功能不受影响。',
+            },
+            quota: {
+              day: quotaCheck.day,
+              limit: quotaCheck.limit,
+              used: quotaCheck.used,
+              remaining: quotaCheck.remaining,
+            },
+          },
+          429,
+        ),
+      };
+    }
+
+    return { ok: true, body: bodyResult.data, env };
+  }
+
+  router.post('/disambiguate', async (c) => {
+    const guarded = await guardAndReadMutatingRequest(c);
+    if (!guarded.ok) {
+      return guarded.response;
+    }
+
+    try {
+      const validatedReq = validateDisambiguateRequest(guarded.body);
+      const fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+      const result = await proxyDisambiguate(validatedReq, guarded.env, fetchImpl);
+      return c.json(
+        {
+          ok: true,
+          provider: result.provider,
+          model: result.model,
+          patch: result.patch,
+          ...result.patch,
+        },
+        200,
+      );
+    } catch (err) {
+      if (err instanceof LlmInputValidationError) {
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: 'invalid_disambiguate_request',
+              message: err.message,
+            },
+          },
+          400,
+        );
+      }
+      if (err instanceof LlmUpstreamError) {
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: 'llm_upstream_error',
+              message: redactSecrets(err.message, guarded.env),
+            },
+          },
+          err.status as 502 | 503,
+        );
+      }
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: 'internal_error',
+            message: '跨月语义消歧服务处理异常，请降级使用离线确定性引擎。',
+          },
+        },
+        500,
+      );
+    }
+  });
+
+  router.post('/synthesize', async (c) => {
+    const guarded = await guardAndReadMutatingRequest(c);
+    if (!guarded.ok) {
+      return guarded.response;
+    }
+
+    try {
+      const validatedReq = validateSynthesizeRequest(guarded.body);
+      const fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+      const result = await proxySynthesize(validatedReq, guarded.env, fetchImpl);
+      return c.json(
+        {
+          ok: true,
+          provider: result.provider,
+          model: result.model,
+          patch: result.patch,
+          ...result.patch,
+        },
+        200,
+      );
+    } catch (err) {
+      if (err instanceof LlmInputValidationError) {
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: 'invalid_synthesize_request',
+              message: err.message,
+            },
+          },
+          400,
+        );
+      }
+      if (err instanceof LlmUpstreamError) {
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: 'llm_upstream_error',
+              message: redactSecrets(err.message, guarded.env),
+            },
+          },
+          err.status as 502 | 503,
+        );
+      }
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: 'internal_error',
+            message: '年度考核表公文合成服务处理异常，请降级使用离线确定性引擎。',
+          },
+        },
+        500,
+      );
+    }
+  });
+
+  router.all('*', (c) => {
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: 'not_found',
+          message: '未找到对应的年度总结 API 路由，严禁开放式通用对话代理调用。',
+        },
+      },
+      404,
+    );
+  });
+
+  return router;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function createStandaloneWorkerApp(options: AnnualRouterOptions = {}): Hono<any> {
+  const standalone = new Hono<{ Bindings: AnnualWorkerEnv }>();
+
+  standalone.use('*', async (c, next) => {
+    await next();
+    const isApi = c.req.path === '/api' || c.req.path.startsWith('/api/');
+    applySecurityHeaders(c.res.headers, isApi);
+  });
+
+  standalone.route('/api/annual', createAnnualApiRouter(options));
+
+  standalone.all('/api/*', (c) => {
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: 'not_found',
+          message: '未开放的 API 路径（仅允许 /api/annual/* 结构化契约接口）。',
+        },
+      },
+      404,
+    );
+  });
+
+  standalone.all('*', async (c) => {
+    const env = (c.env ?? {}) as AnnualWorkerEnv;
+    if (env.ASSETS && typeof env.ASSETS.fetch === 'function') {
+      const assetRes = await env.ASSETS.fetch(c.req.raw);
+      return cloneResponseWithSecurityHeaders(assetRes, false);
+    }
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: 'assets_not_configured',
+          message: '静态资源绑定（ASSETS）未配置。',
+        },
+      },
+      404,
+    );
+  });
+
+  return standalone;
+}
+
+const app = createStandaloneWorkerApp();
+
+export default app;

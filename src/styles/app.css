@@ -1,0 +1,579 @@
+@import '../../design/itei/tokens.css';
+
+/* ==========================================================================
+   ITEIAnnual 机构级样式表（严格遵守 design/itei/AGENTS.md 与 style-src 'self' CSP）
+   - 底色 --surface 白，分层靠 1px --border，零阴影，0px/2px 直角
+   - 主品牌色 --brand-navy (#044470)，全屏焦点强调至多一处 --brand-red (#b81c27)
+   - 页眉唯一允许水平渐变 + 24px 45° 斜切角
+   ========================================================================== */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-subtle, #f4f7fa);
+  color: var(--text-primary, #14202b);
+  font-family: var(--font-sans, 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif);
+  font-size: 14px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+
+.itei-app-shell {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+/* 页眉与 45° 品牌斜切 */
+.itei-header {
+  background: linear-gradient(90deg, var(--gradient-start, #0070b0), var(--gradient-end, #004070));
+  color: var(--on-brand, #ffffff);
+  border-bottom: 2px solid var(--brand-navy, #044470);
+}
+
+.itei-header-inner {
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 0 24px;
+  min-height: 60px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.itei-brand-block,
+.itei-slash-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background-color: var(--brand-navy, #044470);
+  color: var(--on-brand, #ffffff);
+  padding: 10px 36px 10px 16px;
+  clip-path: polygon(0 0, 100% 0, calc(100% - var(--slash, 24px)) 100%, 0 100%);
+}
+
+.itei-brand-title {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  margin: 0;
+}
+
+.itei-brand-subtitle {
+  font-size: 12px;
+  opacity: 0.88;
+}
+
+/* 编号步骤导航 (01 / 02 / 03) */
+.itei-step-bar,
+.itei-step-nav {
+  background-color: var(--surface, #ffffff);
+  border-bottom: 1px solid var(--border, #d5dde5);
+}
+
+.itei-step-nav-inner {
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 0 24px;
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+}
+
+.itei-step-tab,
+.itei-step-item {
+  appearance: none;
+  background: transparent;
+  border: none;
+  border-right: 1px solid var(--border, #d5dde5);
+  border-bottom: 3px solid transparent;
+  padding: 12px 24px;
+  font-family: inherit;
+  font-size: 14px;
+  color: var(--text-secondary, #4a5a6a);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  transition: opacity 150ms ease;
+}
+
+.itei-step-tab:first-child,
+.itei-step-item:first-child {
+  border-left: 1px solid var(--border, #d5dde5);
+}
+
+.itei-step-tab:disabled,
+.itei-step-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.itei-step-tab.is-active,
+.itei-step-item.is-active,
+.itei-step-tab[aria-current='step'],
+.itei-step-item[aria-current='step'] {
+  color: var(--brand-navy, #044470);
+  font-weight: 700;
+  border-bottom-color: var(--brand-red, #b81c27);
+  background-color: var(--surface, #ffffff);
+}
+
+.itei-step-num {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--brand-navy, #044470);
+}
+
+/* 主内容容器与通用卡片 */
+.itei-main {
+  max-width: 1440px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 20px 24px 48px;
+  flex: 1;
+}
+
+.itei-grid-2col {
+  display: grid;
+  grid-template-columns: 1fr 380px;
+  gap: 20px;
+  align-items: start;
+}
+
+.itei-preview-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 390px;
+  gap: 20px;
+  align-items: start;
+}
+
+@media (max-width: 1120px) {
+  .itei-grid-2col,
+  .itei-preview-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+.itei-card,
+.itei-panel {
+  background-color: var(--surface, #ffffff);
+  border: 1px solid var(--border, #d5dde5);
+  border-radius: 0;
+  padding: 18px 20px;
+  margin-bottom: 16px;
+}
+
+.itei-section-header,
+.itei-section-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-left: 4px solid var(--brand-navy, #044470);
+  padding-left: 12px;
+  margin: 0 0 14px 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--brand-navy, #044470);
+}
+
+/* 按钮体系（至多 2px 圆角，无阴影） */
+.itei-btn,
+.itei-btn-primary,
+.itei-btn-secondary,
+.itei-btn-accent,
+.itei-btn-ghost {
+  appearance: none;
+  border-radius: 2px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 8px 16px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid var(--border, #d5dde5);
+  background-color: var(--surface, #ffffff);
+  color: var(--text-primary, #14202b);
+  transition: opacity 140ms ease;
+}
+
+.itei-btn-primary {
+  background-color: var(--brand-navy, #044470);
+  border-color: var(--brand-navy, #044470);
+  color: var(--on-brand, #ffffff);
+}
+
+.itei-btn-accent {
+  background-color: var(--brand-red, #b81c27);
+  border-color: var(--brand-red, #b81c27);
+  color: var(--on-brand, #ffffff);
+}
+
+.itei-btn-secondary {
+  background-color: var(--surface, #ffffff);
+  border-color: var(--brand-navy, #044470);
+  color: var(--brand-navy, #044470);
+}
+
+.itei-btn:disabled,
+.itei-btn-primary:disabled,
+.itei-btn-secondary:disabled,
+.itei-btn-accent:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.itei-btn:focus-visible,
+.itei-btn-primary:focus-visible,
+.itei-btn-secondary:focus-visible,
+.itei-input:focus-visible,
+.itei-textarea:focus-visible {
+  outline: 2px solid var(--focus, #0070b0);
+  outline-offset: 2px;
+}
+
+/* 表单与上传区 */
+.itei-dropzone {
+  border: 1px dashed var(--brand-navy, #044470);
+  background-color: #f8fafc;
+  padding: 24px;
+  text-align: center;
+  margin-bottom: 14px;
+}
+
+.itei-form-group,
+.itei-field {
+  margin-bottom: 12px;
+}
+
+.itei-label {
+  display: block;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-secondary, #4a5a6a);
+  margin-bottom: 4px;
+}
+
+.itei-input,
+.itei-textarea,
+.itei-select {
+  width: 100%;
+  border: 1px solid var(--border, #d5dde5);
+  border-radius: 2px;
+  padding: 7px 10px;
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--text-primary, #14202b);
+  background-color: var(--surface, #ffffff);
+}
+
+.itei-textarea {
+  min-height: 76px;
+  resize: vertical;
+}
+
+/* 月份覆盖矩阵 (1~12月) */
+.itei-month-grid {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 6px;
+  margin: 12px 0;
+}
+
+.itei-month-cell {
+  border: 1px solid var(--border, #d5dde5);
+  padding: 6px 8px;
+  font-size: 12px;
+  text-align: center;
+  background-color: var(--surface, #ffffff);
+}
+
+.itei-month-cell.is-covered {
+  border-color: var(--brand-navy, #044470);
+  background-color: #ebf2f8;
+  color: var(--brand-navy, #044470);
+  font-weight: 700;
+}
+
+.itei-month-cell.is-missing {
+  color: #7b8a97;
+  background-color: #f9fbfd;
+}
+
+/* KPI 指标砖与数据表格 */
+.itei-kpi-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.itei-kpi-tile {
+  background-color: var(--surface, #ffffff);
+  border: 1px solid var(--border, #d5dde5);
+  border-top: 3px solid var(--brand-navy, #044470);
+  padding: 12px 16px;
+}
+
+.itei-kpi-label {
+  font-size: 12px;
+  color: var(--text-secondary, #4a5a6a);
+}
+
+.itei-kpi-value {
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--brand-navy, #044470);
+  font-variant-numeric: tabular-nums;
+}
+
+.itei-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.itei-table th,
+.itei-table td {
+  border: 1px solid var(--border, #d5dde5);
+  padding: 8px 10px;
+  text-align: left;
+  vertical-align: middle;
+}
+
+.itei-table th {
+  background-color: #edf2f7;
+  color: var(--brand-navy, #044470);
+  font-weight: 700;
+}
+
+/* 标签与徽章 */
+.itei-tag,
+.itei-badge,
+.itei-prov-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  font-size: 12px;
+  border: 1px solid var(--border, #d5dde5);
+  background-color: #f4f7fa;
+  color: var(--text-primary, #14202b);
+  margin-right: 6px;
+  margin-bottom: 4px;
+}
+
+.itei-badge-warn {
+  border-color: #c77c02;
+  background-color: #fff9eb;
+  color: #7c4d00;
+}
+
+.itei-badge-info {
+  border-color: var(--brand-navy, #044470);
+  background-color: #ebf2f8;
+  color: var(--brand-navy, #044470);
+}
+
+/* 仲裁工作台卡片 */
+.itei-arb-item {
+  border: 1px solid var(--border, #d5dde5);
+  background-color: var(--surface, #ffffff);
+  padding: 14px 16px;
+  margin-bottom: 12px;
+}
+
+.itei-arb-options {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.itei-arb-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  border: 1px solid var(--border, #d5dde5);
+  padding: 8px 12px;
+  cursor: pointer;
+}
+
+.itei-arb-option.is-selected {
+  border-color: var(--brand-navy, #044470);
+  background-color: #f0f6fb;
+}
+
+/* ==========================================================================
+   类 Word 修订模式 A4《仪综所年度考核表》仿真纸张与右侧溯源批注轨
+   ========================================================================== */
+
+.itei-export-bar,
+.itei-toolbar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background-color: var(--surface, #ffffff);
+  border: 1px solid var(--border, #d5dde5);
+  padding: 12px 16px;
+  margin-bottom: 16px;
+}
+
+.itei-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.itei-a4-sheet {
+  background-color: #ffffff;
+  border: 1px solid #b8c4d0;
+  padding: 40px 48px;
+  font-family: '仿宋_GB2312', '仿宋', 'FangSong', 'STFangsong', serif;
+  font-size: 16px;
+  line-height: 1.75;
+  color: #000000;
+}
+
+.itei-cover-preview {
+  text-align: center;
+  padding: 24px 0 32px;
+  border-bottom: 1px dashed #c8d2dc;
+  margin-bottom: 28px;
+}
+
+.itei-cover-org {
+  font-size: 22px;
+  margin: 0;
+}
+
+.itei-cover-main {
+  font-size: 30px;
+  font-weight: 700;
+  margin: 6px 0 20px;
+}
+
+.itei-cover-meta {
+  display: inline-block;
+  text-align: left;
+  font-size: 18px;
+  line-height: 2;
+}
+
+.itei-assessment-table {
+  width: 100%;
+  border-collapse: collapse;
+  border: 1.5px solid #000000;
+}
+
+.itei-assessment-table td,
+.itei-assessment-table th {
+  border: 1px solid #000000;
+  padding: 10px 14px;
+  vertical-align: top;
+}
+
+.itei-doc-sec-h1 {
+  font-weight: 700;
+  font-size: 17px;
+  background-color: #f7f9fb;
+}
+
+.itei-doc-sec-h2 {
+  font-weight: 700;
+  margin: 6px 0;
+}
+
+.itei-doc-sec-h3 {
+  font-weight: 700;
+  margin: 12px 0 6px;
+}
+
+.itei-doc-cat-title {
+  font-weight: 700;
+  margin: 10px 0 4px;
+}
+
+.itei-doc-para {
+  text-indent: 2em;
+  margin: 4px 0;
+}
+
+.itei-rev-segment {
+  text-indent: 2em;
+  margin: 4px 0;
+  padding: 4px 6px;
+  border-left: 3px solid transparent;
+  cursor: pointer;
+}
+
+.itei-rev-segment:hover,
+.itei-rev-segment.is-focused {
+  background-color: #f2f7fc;
+  border-left-color: var(--brand-navy, #044470);
+}
+
+/* Word 修订模式删除线与插入下划线视觉 */
+.itei-rev-del,
+del.itei-rev-del {
+  color: #9e2a2b;
+  text-decoration: line-through;
+  background-color: #fdf0f0;
+  padding: 0 3px;
+  margin-right: 6px;
+}
+
+.itei-rev-ins,
+ins.itei-rev-ins {
+  color: #044470;
+  text-decoration: underline;
+  text-decoration-color: #044470;
+  background-color: #eef5fc;
+  padding: 0 2px;
+}
+
+/* 右侧 Word 风格批注与跨月溯源轨 */
+.itei-rev-rail {
+  position: sticky;
+  top: 16px;
+  background-color: var(--surface, #ffffff);
+  border: 1px solid var(--border, #d5dde5);
+  padding: 16px;
+  max-height: calc(100vh - 36px);
+  overflow-y: auto;
+}
+
+.itei-rev-card {
+  border: 1px solid var(--border, #d5dde5);
+  border-left: 3px solid var(--brand-navy, #044470);
+  padding: 12px;
+  margin-bottom: 12px;
+  background-color: #fbfcfe;
+}
+
+.itei-rev-card.is-active {
+  border-left-color: var(--brand-red, #b81c27);
+  background-color: #ffffff;
+}
+
+.itei-footer {
+  border-top: 1px solid var(--border, #d5dde5);
+  background-color: var(--surface, #ffffff);
+  padding: 14px 24px;
+  font-size: 12px;
+  color: var(--text-secondary, #4a5a6a);
+  text-align: center;
+}
