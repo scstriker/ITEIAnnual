@@ -14,6 +14,32 @@ import {
 
 const DEFAULT_TARGET_YEAR = 2026;
 
+const PLACEHOLDER_EMPLOYEE_NAMES = new Set([
+  '未知姓名',
+  '考核人',
+  '待填姓名',
+  '未填姓名',
+  '员工',
+]);
+
+export interface IngestMonthlyOptions {
+  seedReports?: MonthlyReportParsed[];
+  strictIsolation?: boolean;
+}
+
+export interface ReportTenantPartition {
+  key: string; // `${employeeName}::${year}`
+  employeeName: string;
+  year: number;
+  reports: MonthlyReportParsed[];
+}
+
+export function isPlaceholderEmployeeName(name?: string | null): boolean {
+  if (name === null || name === undefined) return true;
+  const trimmed = name.replace(/[\u3000\s]+/g, '').trim();
+  return trimmed.length === 0 || PLACEHOLDER_EMPLOYEE_NAMES.has(trimmed);
+}
+
 const GENERIC_SHEET_NAMES = new Set([
   'sheet1',
   'sheet2',
@@ -201,6 +227,17 @@ function parsePeriodFromText(raw: string): ParsedPeriod {
       year: Number(mSingle[1]),
       month: Number(mSingle[2]),
       matchedPeriodText: mSingle[0].trim(),
+    };
+  }
+
+  // 3b. Numeric year & month: "2026-07" / "2026.7" / "2026/07"
+  const numericYmRe = /(20\d{2})\s*[./-]\s*(1[0-2]|0?[1-9])(?=\D|$)/;
+  const mNumeric = normalized.match(numericYmRe);
+  if (mNumeric) {
+    return {
+      year: Number(mNumeric[1]),
+      month: Number(mNumeric[2]),
+      matchedPeriodText: mNumeric[0].trim(),
     };
   }
 
@@ -730,9 +767,12 @@ export async function parseMonthlyWorkbook(
   const fnParsed = parseMonthYearFromFilename(input.filename);
 
   const month = periodParsed.month ?? fnParsed.month ?? 1;
+  const hasExplicitYear = periodParsed.year !== null || fnParsed.year !== null;
   const yearHint = periodParsed.year ?? fnParsed.year ?? DEFAULT_TARGET_YEAR;
   const periodText =
-    periodParsed.matchedPeriodText || a1Raw.replace(/\u3000/g, ' ').trim() || `${yearHint}年${month}月`;
+    periodParsed.matchedPeriodText ||
+    a1Raw.replace(/\u3000/g, ' ').trim() ||
+    (hasExplicitYear ? `${yearHint}年${month}月` : `${month}月`);
 
   // 2. Detect employeeName from A2 with Sheet1 tab & filename fallback
   const a2Raw = getCellText(sheet1.getCell('A2'));
@@ -947,58 +987,272 @@ export async function parseMonthlyWorkbook(
   };
 }
 
-/**
- * Ingest 1..N out-of-order monthly `.xlsx` workbooks into a sorted, deduplicated annual IngestionBundle.
- */
-export async function ingestMonthlyFiles(
-  inputs: MonthlyFileInput[],
-  targetYear?: number
-): Promise<IngestionBundle> {
-  const byMonth = new Map<number, MonthlyReportParsed>();
-  const duplicateAnomalies: IngestionAnomaly[] = [];
+function normalizeEmployeeName(name?: string | null): string {
+  return (name ?? '').replace(/[\u3000\s]+/g, '').trim();
+}
 
-  for (const input of inputs) {
-    const parsed = await parseMonthlyWorkbook(input);
-    const existing = byMonth.get(parsed.month);
+function hasExplicitReportYear(report: MonthlyReportParsed): boolean {
+  return /(20\d{2})/.test(report.periodText ?? '') || /(20\d{2})/.test(report.filename ?? '');
+}
+
+/**
+ * Partition an arbitrary list of parsed monthly reports into isolated `(employeeName × year)` buckets
+ * without throwing, deduplicating each bucket by parsed `month` (later wins) and sorting ascending.
+ */
+export function partitionReportsByEmployeeYear(
+  reports: MonthlyReportParsed[],
+  hints?: { fallbackEmployeeName?: string; fallbackYear?: number }
+): ReportTenantPartition[] {
+  if (reports.length === 0) return [];
+
+  const realNamesInBatch = new Set<string>();
+  for (const r of reports) {
+    const cleaned = normalizeEmployeeName(r.employeeName);
+    if (!isPlaceholderEmployeeName(cleaned)) {
+      realNamesInBatch.add(cleaned);
+    }
+  }
+
+  const hintNameCleaned = normalizeEmployeeName(hints?.fallbackEmployeeName);
+  const validHintName = !isPlaceholderEmployeeName(hintNameCleaned) ? hintNameCleaned : undefined;
+
+  const placeholderTargetName =
+    realNamesInBatch.size === 1
+      ? Array.from(realNamesInBatch)[0]
+      : (validHintName ?? '未填姓名');
+
+  const resolvedNames = reports.map((r) => {
+    const cleaned = normalizeEmployeeName(r.employeeName);
+    return !isPlaceholderEmployeeName(cleaned) ? cleaned : placeholderTargetName;
+  });
+
+  const explicitYearsByEmployee = new Map<string, Set<number>>();
+  const allExplicitYears = new Set<number>();
+  reports.forEach((r, idx) => {
+    if (hasExplicitReportYear(r) && Number.isFinite(r.yearHint) && r.yearHint > 0) {
+      const emp = resolvedNames[idx];
+      let set = explicitYearsByEmployee.get(emp);
+      if (!set) {
+        set = new Set<number>();
+        explicitYearsByEmployee.set(emp, set);
+      }
+      set.add(r.yearHint);
+      allExplicitYears.add(r.yearHint);
+    }
+  });
+
+  const validFallbackYear =
+    typeof hints?.fallbackYear === 'number' &&
+    Number.isFinite(hints.fallbackYear) &&
+    hints.fallbackYear > 0
+      ? hints.fallbackYear
+      : undefined;
+
+  const buckets = new Map<
+    string,
+    {
+      key: string;
+      employeeName: string;
+      year: number;
+      byMonth: Map<number, MonthlyReportParsed>;
+    }
+  >();
+
+  reports.forEach((r, idx) => {
+    const employeeName = resolvedNames[idx];
+    let year: number;
+    if (hasExplicitReportYear(r) && Number.isFinite(r.yearHint) && r.yearHint > 0) {
+      year = r.yearHint;
+    } else {
+      const empYears = explicitYearsByEmployee.get(employeeName);
+      if (empYears && empYears.size === 1) {
+        year = Array.from(empYears)[0];
+      } else if (validFallbackYear !== undefined) {
+        year = validFallbackYear;
+      } else if (allExplicitYears.size === 1) {
+        year = Array.from(allExplicitYears)[0];
+      } else {
+        year = DEFAULT_TARGET_YEAR;
+      }
+    }
+
+    const key = `${employeeName}::${year}`;
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = {
+        key,
+        employeeName,
+        year,
+        byMonth: new Map<number, MonthlyReportParsed>(),
+      };
+      buckets.set(key, bucket);
+    }
+
+    const cloned: MonthlyReportParsed = {
+      ...r,
+      employeeName:
+        !isPlaceholderEmployeeName(employeeName) && isPlaceholderEmployeeName(r.employeeName)
+          ? employeeName
+          : r.employeeName,
+      yearHint: year,
+      anomalies: [...r.anomalies],
+    };
+    bucket.byMonth.set(cloned.month, cloned);
+  });
+
+  return Array.from(buckets.values()).map((bucket) => ({
+    key: bucket.key,
+    employeeName: bucket.employeeName,
+    year: bucket.year,
+    reports: Array.from(bucket.byMonth.values()).sort((a, b) => a.month - b.month),
+  }));
+}
+
+/**
+ * Assemble an annual `IngestionBundle` from parsed monthly reports, enforcing `(employee × year)`
+ * strict content isolation by default and deduplicating by parsed report `month` (later wins).
+ */
+export function assembleIngestionBundleFromReports(
+  inputReports: MonthlyReportParsed[],
+  options?: {
+    targetYear?: number;
+    strictIsolation?: boolean;
+    initialAnomalies?: IngestionAnomaly[];
+  }
+): IngestionBundle {
+  const strictIsolation = options?.strictIsolation !== false;
+  const normalizedTargetYear =
+    typeof options?.targetYear === 'number' &&
+    Number.isFinite(options.targetYear) &&
+    options.targetYear > 0
+      ? options.targetYear
+      : undefined;
+
+  if (strictIsolation) {
+    const preDedupRealNames = new Set<string>();
+    const preDedupExplicitYears = new Set<number>();
+    for (const r of inputReports) {
+      const cleanedName = normalizeEmployeeName(r.employeeName);
+      if (!isPlaceholderEmployeeName(cleanedName)) {
+        preDedupRealNames.add(cleanedName);
+      }
+      if (hasExplicitReportYear(r) && Number.isFinite(r.yearHint) && r.yearHint > 0) {
+        preDedupExplicitYears.add(r.yearHint);
+      }
+    }
+    if (preDedupRealNames.size >= 2) {
+      throw new Error(
+        `检测到不同人员的月报混入（${Array.from(preDedupRealNames).join('、')}），请按人员分开处理以保证内容隔离`
+      );
+    }
+    if (preDedupExplicitYears.size >= 2) {
+      const yearsText = Array.from(preDedupExplicitYears)
+        .sort((a, b) => a - b)
+        .map((y) => `${y}年`)
+        .join('、');
+      throw new Error(`检测到不同年度的月报混入（${yearsText}），请按年度分开处理`);
+    }
+    if (
+      normalizedTargetYear !== undefined &&
+      preDedupExplicitYears.size === 1 &&
+      !preDedupExplicitYears.has(normalizedTargetYear)
+    ) {
+      const actualYear = Array.from(preDedupExplicitYears)[0];
+      throw new Error(
+        `检测到月报所属年度（${actualYear}年）与目标年度（${normalizedTargetYear}年）不一致，请按年度分开处理`
+      );
+    }
+  }
+
+  const byMonth = new Map<number, MonthlyReportParsed>();
+  const duplicateAnomalies: IngestionAnomaly[] = [...(options?.initialAnomalies ?? [])];
+
+  for (const rep of inputReports) {
+    const cloned: MonthlyReportParsed = {
+      ...rep,
+      anomalies: [...rep.anomalies],
+    };
+    const existing = byMonth.get(cloned.month);
     if (existing) {
       duplicateAnomalies.push({
-        id: `BUNDLE-DUPLICATE_MONTH_OVERRIDDEN-M${pad2(parsed.month)}-${duplicateAnomalies.length + 1}`,
+        id: `BUNDLE-DUPLICATE_MONTH_OVERRIDDEN-M${pad2(cloned.month)}-${duplicateAnomalies.length + 1}`,
         type: 'DUPLICATE_MONTH_OVERRIDDEN',
         severity: 'warning',
-        month: parsed.month,
-        message: `${parsed.month}月存在重复上传，已用后上传的“${parsed.filename}”覆盖“${existing.filename}”`,
+        month: cloned.month,
+        message: `${cloned.month}月存在重复上传，已用后上传的“${cloned.filename}”覆盖“${existing.filename}”`,
       });
     }
-    byMonth.set(parsed.month, parsed);
+    byMonth.set(cloned.month, cloned);
   }
 
   const reports = Array.from(byMonth.values()).sort((a, b) => a.month - b.month);
 
-  let year = targetYear ?? DEFAULT_TARGET_YEAR;
-  if (targetYear === undefined && reports.length > 0) {
-    const yearCounts = new Map<number, number>();
-    for (const r of reports) {
-      yearCounts.set(r.yearHint, (yearCounts.get(r.yearHint) ?? 0) + 1);
+  const distinctRealNames = new Set<string>();
+  const nameCounts = new Map<string, number>();
+  const distinctExplicitYears = new Set<number>();
+  const explicitYearCounts = new Map<number, number>();
+
+  for (const r of reports) {
+    const cleanedName = normalizeEmployeeName(r.employeeName);
+    if (!isPlaceholderEmployeeName(cleanedName)) {
+      distinctRealNames.add(cleanedName);
+      nameCounts.set(cleanedName, (nameCounts.get(cleanedName) ?? 0) + 1);
     }
-    year = Array.from(yearCounts.entries()).sort((a, b) => b[1] - a[1])[0][0];
+    if (hasExplicitReportYear(r) && Number.isFinite(r.yearHint) && r.yearHint > 0) {
+      distinctExplicitYears.add(r.yearHint);
+      explicitYearCounts.set(r.yearHint, (explicitYearCounts.get(r.yearHint) ?? 0) + 1);
+    }
   }
 
-  const nameCounts = new Map<string, number>();
-  for (const r of reports) {
-    if (r.employeeName && r.employeeName !== '未知姓名') {
-      nameCounts.set(r.employeeName, (nameCounts.get(r.employeeName) ?? 0) + 1);
+  if (strictIsolation) {
+    if (distinctRealNames.size >= 2) {
+      throw new Error(
+        `检测到不同人员的月报混入（${Array.from(distinctRealNames).join('、')}），请按人员分开处理以保证内容隔离`
+      );
+    }
+    if (distinctExplicitYears.size >= 2) {
+      const yearsText = Array.from(distinctExplicitYears)
+        .sort((a, b) => a - b)
+        .map((y) => `${y}年`)
+        .join('、');
+      throw new Error(`检测到不同年度的月报混入（${yearsText}），请按年度分开处理`);
+    }
+    if (
+      normalizedTargetYear !== undefined &&
+      distinctExplicitYears.size === 1 &&
+      !distinctExplicitYears.has(normalizedTargetYear)
+    ) {
+      const actualYear = Array.from(distinctExplicitYears)[0];
+      throw new Error(
+        `检测到月报所属年度（${actualYear}年）与目标年度（${normalizedTargetYear}年）不一致，请按年度分开处理`
+      );
     }
   }
+
+  let year = normalizedTargetYear ?? DEFAULT_TARGET_YEAR;
+  if (normalizedTargetYear === undefined && reports.length > 0) {
+    if (explicitYearCounts.size > 0) {
+      year = Array.from(explicitYearCounts.entries()).sort((a, b) => b[1] - a[1])[0][0];
+    } else {
+      const yearCounts = new Map<number, number>();
+      for (const r of reports) {
+        yearCounts.set(r.yearHint, (yearCounts.get(r.yearHint) ?? 0) + 1);
+      }
+      year = Array.from(yearCounts.entries()).sort((a, b) => b[1] - a[1])[0][0];
+    }
+  }
+
   const employeeName =
     nameCounts.size > 0
       ? Array.from(nameCounts.entries()).sort((a, b) => b[1] - a[1])[0][0]
       : '未知姓名';
 
-  if (employeeName !== '未知姓名') {
-    for (const r of reports) {
-      if (!r.employeeName || r.employeeName === '未知姓名') {
-        r.employeeName = employeeName;
-      }
+  for (const r of reports) {
+    if (!isPlaceholderEmployeeName(employeeName) && isPlaceholderEmployeeName(r.employeeName)) {
+      r.employeeName = employeeName;
+    }
+    if (!hasExplicitReportYear(r)) {
+      r.yearHint = year;
     }
   }
 
@@ -1033,4 +1287,53 @@ export async function ingestMonthlyFiles(
     reports,
     allAnomalies,
   };
+}
+
+/**
+ * Ingest 1..N out-of-order monthly `.xlsx` workbooks (plus optional snapshot-restored `seedReports`)
+ * into a sorted, post-parse deduplicated annual IngestionBundle.
+ */
+export async function ingestMonthlyFiles(
+  inputs: MonthlyFileInput[],
+  targetYear?: number,
+  options?: IngestMonthlyOptions
+): Promise<IngestionBundle> {
+  const byMonth = new Map<number, MonthlyReportParsed>();
+  const duplicateAnomalies: IngestionAnomaly[] = [];
+  const allObservedReports: MonthlyReportParsed[] = [];
+
+  for (const seed of options?.seedReports ?? []) {
+    allObservedReports.push(seed);
+    byMonth.set(seed.month, seed);
+  }
+
+  for (const input of inputs) {
+    const parsed = await parseMonthlyWorkbook(input);
+    allObservedReports.push(parsed);
+    const existing = byMonth.get(parsed.month);
+    if (existing) {
+      duplicateAnomalies.push({
+        id: `BUNDLE-DUPLICATE_MONTH_OVERRIDDEN-M${pad2(parsed.month)}-${duplicateAnomalies.length + 1}`,
+        type: 'DUPLICATE_MONTH_OVERRIDDEN',
+        severity: 'warning',
+        month: parsed.month,
+        message: `${parsed.month}月存在重复上传，已用后上传的“${parsed.filename}”覆盖“${existing.filename}”`,
+      });
+    }
+    byMonth.set(parsed.month, parsed);
+  }
+
+  if (options?.strictIsolation !== false) {
+    // Run isolation pre-check across all observed reports so same-month cross-person or cross-year collisions are never masked by month overwrite
+    assembleIngestionBundleFromReports(allObservedReports, {
+      targetYear,
+      strictIsolation: true,
+    });
+  }
+
+  return assembleIngestionBundleFromReports(Array.from(byMonth.values()), {
+    targetYear,
+    strictIsolation: options?.strictIsolation,
+    initialAnomalies: duplicateAnomalies,
+  });
 }

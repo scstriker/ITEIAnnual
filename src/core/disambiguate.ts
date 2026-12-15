@@ -118,27 +118,10 @@ const DOMAIN_SYNONYM_REPLACEMENTS: Array<[RegExp, string]> = [
   [/技术就绪度/g, 'TRL'],
   [/制造成熟度/g, 'MRL'],
   [/主动健康/g, '医养康一体化'],
-  [/23球管(?!可靠性)/g, '23球管可靠性'],
   [/网页|门户|官网/g, '网站'],
 ];
 
 const DOMAIN_FAMILY_RULES: readonly DomainFamilyRule[] = [
-  {
-    familyKey: 'FAM_22_ULTRASOUND',
-    canonicalName: '22超声',
-    shortCode: '22超声',
-    confidence: 0.98,
-    matches: ({ leadTitle, normalizedBody }) =>
-      leadTitle.includes('22超声') || normalizedBody.includes('22超声'),
-  },
-  {
-    familyKey: 'FAM_23_TUBE',
-    canonicalName: '23球管可靠性',
-    shortCode: '23球管可靠性',
-    confidence: 0.98,
-    matches: ({ leadTitle, normalizedBody }) =>
-      leadTitle.includes('23球管') || normalizedBody.includes('23球管可靠性'),
-  },
   {
     familyKey: 'FAM_YIYANGKANG',
     canonicalName: '医养康一体化',
@@ -465,8 +448,130 @@ function stripActionAndNoise(title: string): string {
     .trim();
 }
 
-function applyDomainSynonyms(text: string): string {
+interface DynamicYearCodeContext {
+  expansionMap: Map<string, string>;
+  extraSynonyms: Array<[RegExp, string]>;
+  familyRules: readonly DomainFamilyRule[];
+}
+
+function escapeRegExpLiteral(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractDelimitedYearCode(raw?: string | null): string | null {
+  if (!raw) return null;
+  const cleaned = stripActionAndNoise(raw.trim());
+  const m = cleaned.match(/^(2[0-9])([\u4e00-\u9fa5]{2,10})$/u);
+  if (!m) return null;
+  if (MEASURE_OR_DATE_CHAR_RE.test(m[2])) return null;
+  return `${m[1]}${m[2]}`;
+}
+
+function buildDynamicYearCodeContext(
+  bundle: IngestionBundle,
+  priorBaseline: PriorDocxBaseline | null | undefined,
+  validActualItems: RawWorkItem[],
+): DynamicYearCodeContext {
+  const rawObservedCodes = new Set<string>();
+
+  for (const rep of bundle.reports) {
+    for (const row of rep.projectRows ?? []) {
+      const c = extractDelimitedYearCode(row.name);
+      if (c) rawObservedCodes.add(c);
+    }
+  }
+  for (const known of priorBaseline?.knownProjectAliases ?? []) {
+    const c = extractDelimitedYearCode(known.canonicalCode);
+    if (c) rawObservedCodes.add(c);
+  }
+  for (const item of validActualItems) {
+    const fromHint = extractDelimitedYearCode(item.extractedTitleHint);
+    if (fromHint) rawObservedCodes.add(fromHint);
+    const text = item.cleanedText || '';
+    for (const m of text.matchAll(/【([^】]{2,24})】/gu)) {
+      const c = extractDelimitedYearCode(m[1]);
+      if (c) rawObservedCodes.add(c);
+    }
+    const colonHead = text.match(/^([^：:\n，,。；;]{2,14})\s*[：:]/u);
+    if (colonHead) {
+      const c = extractDelimitedYearCode(colonHead[1]);
+      if (c) rawObservedCodes.add(c);
+    }
+  }
+
+  const sortedDesc = Array.from(rawObservedCodes).sort(
+    (a, b) => b.length - a.length || a.localeCompare(b),
+  );
+  const canonicalCodes: string[] = [];
+  const expansionMap = new Map<string, string>();
+
+  for (const code of sortedDesc) {
+    const longerMatches =
+      code.length >= 4 ? canonicalCodes.filter((c) => c.startsWith(code)) : [];
+    if (longerMatches.length === 1) {
+      expansionMap.set(code, longerMatches[0]);
+    } else if (longerMatches.length === 0) {
+      canonicalCodes.push(code);
+    }
+  }
+
+  for (const canonical of canonicalCodes) {
+    const strippedStem = canonical.replace(/(?:可靠性|专项|课题|项目|研究|技术)$/u, '');
+    if (strippedStem !== canonical && strippedStem.length >= 4) {
+      const matchingCanonicals = canonicalCodes.filter((c) => c.startsWith(strippedStem));
+      if (matchingCanonicals.length === 1 && !expansionMap.has(strippedStem)) {
+        expansionMap.set(strippedStem, canonical);
+      }
+    }
+  }
+
+  const extraSynonyms: Array<[RegExp, string]> = [];
+  for (const [stem, target] of expansionMap.entries()) {
+    const suffix = target.slice(stem.length);
+    if (suffix.length > 0) {
+      extraSynonyms.push([
+        new RegExp(`${escapeRegExpLiteral(stem)}(?!${escapeRegExpLiteral(suffix)})`, 'g'),
+        target,
+      ]);
+    }
+  }
+
+  const dynamicRules: DomainFamilyRule[] = [...canonicalCodes]
+    .sort((a, b) => a.localeCompare(b))
+    .map((canonical) => {
+      const stems = [
+        canonical,
+        ...Array.from(expansionMap.entries())
+          .filter(([, target]) => target === canonical)
+          .map(([stem]) => stem),
+      ];
+      return {
+        familyKey: `FAM_YEAR_CODE_${canonical}`,
+        canonicalName: canonical,
+        shortCode: canonical,
+        confidence: 0.98,
+        matches: ({ leadTitle, normalizedBody }) =>
+          stems.some((s) => leadTitle.includes(s)) || normalizedBody.includes(canonical),
+      };
+    });
+
+  return {
+    expansionMap,
+    extraSynonyms,
+    familyRules: [...dynamicRules, ...DOMAIN_FAMILY_RULES],
+  };
+}
+
+function applyDomainSynonyms(
+  text: string,
+  extraSynonyms?: ReadonlyArray<[RegExp, string]>,
+): string {
   let out = text;
+  if (extraSynonyms) {
+    for (const [pattern, replacement] of extraSynonyms) {
+      out = out.replace(pattern, replacement);
+    }
+  }
   for (const [pattern, replacement] of DOMAIN_SYNONYM_REPLACEMENTS) {
     out = out.replace(pattern, replacement);
   }
@@ -476,6 +581,7 @@ function applyDomainSynonyms(text: string): string {
 function extractExplicitCodes(
   item: RawWorkItem,
   leadTitle: string,
+  yearCodeExpansionMap?: ReadonlyMap<string, string>,
 ): {
   explicitCodes: string[];
   guillemetTitles: string[];
@@ -487,7 +593,8 @@ function extractExplicitCodes(
   const english = new Set<string>();
 
   for (const m of fullText.matchAll(/【([^】]{2,24})】/gu)) {
-    codes.add(m[1].trim());
+    const rawBracket = m[1].trim();
+    codes.add(yearCodeExpansionMap?.get(rawBracket) ?? rawBracket);
   }
   for (const m of fullText.matchAll(/《([^》]{2,40})》/gu)) {
     const title = m[1].trim();
@@ -495,13 +602,21 @@ function extractExplicitCodes(
     codes.add(`STD:${title}`);
   }
 
-  // 年份前缀纵向课题简称（如 22超声、23球管可靠性）：要求出现在去动作前缀后的标题起始处，且非量词/英文后缀（排除 SWG26、22个产品）
+  // 年份前缀纵向课题简称：要求出现在去动作前缀后的标题起始处，且非量词/英文后缀（排除 SWG26、22个产品）
   const yearPrefixMatch = leadTitle.match(/^(2[0-9])([\u4e00-\u9fa5]{2,10})/u);
   if (yearPrefixMatch) {
     const tail = yearPrefixMatch[2];
     if (!MEASURE_OR_DATE_CHAR_RE.test(tail)) {
       const rawCode = `${yearPrefixMatch[1]}${tail}`;
-      const normalizedCode = rawCode.startsWith('23球管') ? '23球管可靠性' : rawCode;
+      let normalizedCode = yearCodeExpansionMap?.get(rawCode) ?? rawCode;
+      if (yearCodeExpansionMap && normalizedCode === rawCode) {
+        for (const [stem, target] of yearCodeExpansionMap.entries()) {
+          if (rawCode.startsWith(stem)) {
+            normalizedCode = target;
+            break;
+          }
+        }
+      }
       codes.add(normalizedCode);
     }
   }
@@ -555,8 +670,11 @@ function extractExplicitCodes(
   };
 }
 
-function extractCjkBigramsAndTokens(text: string): string[] {
-  const normalized = applyDomainSynonyms(text.toLowerCase());
+function extractCjkBigramsAndTokens(
+  text: string,
+  extraSynonyms?: ReadonlyArray<[RegExp, string]>,
+): string[] {
+  const normalized = applyDomainSynonyms(text.toLowerCase(), extraSynonyms);
   const grams: string[] = [];
 
   for (const m of normalized.matchAll(/[a-z][a-z0-9_-]{1,24}|(?:^|[^a-z0-9])\d{2}[\u4e00-\u9fa5]{2,6}/gu)) {
@@ -581,17 +699,24 @@ function extractCjkBigramsAndTokens(text: string): string[] {
   return grams;
 }
 
-function extractFeatures(item: RawWorkItem): ExtractedItemFeatures {
+function extractFeatures(
+  item: RawWorkItem,
+  yearCtx?: DynamicYearCodeContext,
+): ExtractedItemFeatures {
   const rawLead = extractLeadTitle(item);
   const strippedLead = stripActionAndNoise(rawLead) || rawLead;
-  const normalizedLead = applyDomainSynonyms(strippedLead);
-  const normalizedBody = applyDomainSynonyms(cleanSurfaceText(item.cleanedText || item.rawText));
+  const normalizedLead = applyDomainSynonyms(strippedLead, yearCtx?.extraSynonyms);
+  const normalizedBody = applyDomainSynonyms(
+    cleanSurfaceText(item.cleanedText || item.rawText),
+    yearCtx?.extraSynonyms,
+  );
   const { explicitCodes, guillemetTitles, englishTokens } = extractExplicitCodes(
     item,
     strippedLead,
+    yearCtx?.expansionMap,
   );
-  const titleGrams = extractCjkBigramsAndTokens(normalizedLead);
-  const bodyGrams = extractCjkBigramsAndTokens(normalizedBody);
+  const titleGrams = extractCjkBigramsAndTokens(normalizedLead, yearCtx?.extraSynonyms);
+  const bodyGrams = extractCjkBigramsAndTokens(normalizedBody, yearCtx?.extraSynonyms);
 
   return {
     item,
@@ -937,8 +1062,11 @@ function chooseRepresentativeName(
   };
 }
 
-function matchDomainFamily(feat: ExtractedItemFeatures): DomainFamilyRule | undefined {
-  for (const rule of DOMAIN_FAMILY_RULES) {
+function matchDomainFamily(
+  feat: ExtractedItemFeatures,
+  rules: readonly DomainFamilyRule[] = DOMAIN_FAMILY_RULES,
+): DomainFamilyRule | undefined {
+  for (const rule of rules) {
     if (rule.matches(feat)) {
       return rule;
     }
@@ -950,10 +1078,11 @@ function clusterMaxAffinityToPlan(
   cluster: WorkingCluster,
   planFeat: ExtractedItemFeatures,
   idf: Map<string, number>,
+  familyRules: readonly DomainFamilyRule[] = DOMAIN_FAMILY_RULES,
 ): number {
   if (
     cluster.familyRule &&
-    matchDomainFamily(planFeat)?.familyKey === cluster.familyRule.familyKey
+    matchDomainFamily(planFeat, familyRules)?.familyKey === cluster.familyRule.familyKey
   ) {
     return 0.95;
   }
@@ -1368,8 +1497,9 @@ export function disambiguateProjects(
     }
   }
 
-  const actualFeatures = validActualItems.map(extractFeatures);
-  const planFeatures = validPlanItems.map(extractFeatures);
+  const yearCtx = buildDynamicYearCodeContext(bundle, priorBaseline, validActualItems);
+  const actualFeatures = validActualItems.map((item) => extractFeatures(item, yearCtx));
+  const planFeatures = validPlanItems.map((item) => extractFeatures(item, yearCtx));
   const idf = buildIdfMap([...actualFeatures, ...planFeatures]);
 
   // Phase 1: 基于领域词干族（Domain Stem Family）与 Signal A / Signal B 的跨类别全局聚类
@@ -1378,7 +1508,7 @@ export function disambiguateProjects(
   const SIMILARITY_MERGE_THRESHOLD = 0.42;
 
   for (const feat of actualFeatures) {
-    const matchedRule = matchDomainFamily(feat);
+    const matchedRule = matchDomainFamily(feat, yearCtx.familyRules);
     if (matchedRule) {
       let existing = familyClusterMap.get(matchedRule.familyKey);
       if (!existing) {
@@ -1476,7 +1606,7 @@ export function disambiguateProjects(
         const months = wc.actualFeatures.map((f) => f.item.month);
         const minM = Math.min(...months);
         const maxM = Math.max(...months);
-        const affinity = clusterMaxAffinityToPlan(wc, pFeat, idf);
+        const affinity = clusterMaxAffinityToPlan(wc, pFeat, idf, yearCtx.familyRules);
         if (affinity < 0.36) continue;
 
         if (minM <= planMonth) {
@@ -1536,7 +1666,7 @@ export function disambiguateProjects(
     let secondAffinity = 0;
 
     for (const wc of workingClusters) {
-      const affinity = clusterMaxAffinityToPlan(wc, pFeat, idf);
+      const affinity = clusterMaxAffinityToPlan(wc, pFeat, idf, yearCtx.familyRules);
       if (affinity > topAffinity) {
         secondAffinity = topAffinity;
         topAffinity = affinity;

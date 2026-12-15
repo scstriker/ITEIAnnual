@@ -5,10 +5,11 @@ import type {
   LlmDisambiguationPatch,
   LlmSynthesisPatch,
   MonthlyFileInput,
+  MonthlyReportParsed,
   PriorDocxBaseline,
   UserMetaSupplement,
 } from './contract';
-import { ingestMonthlyFiles } from './ingest';
+import { ingestMonthlyFiles, isPlaceholderEmployeeName } from './ingest';
 import { parsePriorAnnualDocx } from './priorDocxParser';
 import { applyLlmDisambiguationPatch, disambiguateProjects } from './disambiguate';
 import { reconcileAnnualLedger } from './reconcile';
@@ -16,6 +17,7 @@ import { assembleCanonicalLedger } from './synthesize';
 
 export interface PipelineBuildOptions {
   monthlyFiles: MonthlyFileInput[];
+  seedReports?: MonthlyReportParsed[];
   priorDocxBuffer?: ArrayBuffer | Uint8Array | null;
   metaOverrides?: Partial<UserMetaSupplement>;
   selectedArbitrationOptions?: Record<string, string>;
@@ -41,7 +43,16 @@ export async function runAnnualSynthesisPipeline(
     ? await parsePriorAnnualDocx(options.priorDocxBuffer)
     : null;
 
-  const bundle = await ingestMonthlyFiles(options.monthlyFiles, options.metaOverrides?.year);
+  const targetYear =
+    typeof options.metaOverrides?.year === 'number' &&
+    Number.isFinite(options.metaOverrides.year) &&
+    options.metaOverrides.year > 0
+      ? options.metaOverrides.year
+      : undefined;
+
+  const bundle = await ingestMonthlyFiles(options.monthlyFiles, targetYear, {
+    seedReports: options.seedReports,
+  });
 
   let disambiguation = disambiguateProjects(bundle, priorBaseline);
   if (options.llmDisambiguationPatch) {
@@ -49,11 +60,13 @@ export async function runAnnualSynthesisPipeline(
   }
 
   const resolvedMeta: UserMetaSupplement = {
-    year: options.metaOverrides?.year || bundle.year || 2026,
+    year: targetYear || bundle.year || 2026,
     employeeName:
-      options.metaOverrides?.employeeName?.trim() ||
-      bundle.employeeName ||
-      priorBaseline?.employeeName ||
+      (!isPlaceholderEmployeeName(options.metaOverrides?.employeeName)
+        ? options.metaOverrides?.employeeName?.trim()
+        : '') ||
+      (!isPlaceholderEmployeeName(bundle.employeeName) ? bundle.employeeName : '') ||
+      (!isPlaceholderEmployeeName(priorBaseline?.employeeName) ? priorBaseline?.employeeName : '') ||
       '待填姓名',
     department:
       options.metaOverrides?.department?.trim() ||
