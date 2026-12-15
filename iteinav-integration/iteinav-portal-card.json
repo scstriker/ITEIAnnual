@@ -1,0 +1,10 @@
+{
+  "id": "itei-annual",
+  "title": "年度总结自动归并系统",
+  "subtitle": "月度考评表语义消歧 · 类Word修订溯源预览 · XLSX/DOCX/PPTX三端同源生成",
+  "category": "公文与科研管理",
+  "href": "/annual/",
+  "standaloneHref": "https://annual.sensor-cloud.org",
+  "authMode": "better-auth-session",
+  "version": "1.0.0"
+}

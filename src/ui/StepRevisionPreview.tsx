@@ -5,9 +5,10 @@ import {
   IconChecks,
   IconEdit,
   IconEye,
+  IconFileSpreadsheet,
   IconGitMerge,
   IconHistory,
-  IconTable,
+  IconPresentation,
 } from '@tabler/icons-react';
 import {
   ITEI_CATEGORIES,
@@ -16,6 +17,7 @@ import {
   type CanonicalAnnualLedger,
   type RevisionSegment,
 } from '../core/contract';
+import { ExcelLedgerInlinePreview, PptxDeckInlinePreview } from './SlideAndLedgerPreview';
 
 export type EditableDocField =
   | 'goalsOverview'
@@ -39,7 +41,7 @@ export interface StepRevisionPreviewProps {
   toolbarSlot: React.ReactNode;
 }
 
-type PreviewMode = 'track-changes' | 'clean-final' | 'matrix';
+type PreviewMode = 'track-changes' | 'clean-final' | 'matrix' | 'pptx-deck';
 
 export function StepRevisionPreview(props: StepRevisionPreviewProps): JSX.Element {
   const {
@@ -144,8 +146,17 @@ export function StepRevisionPreview(props: StepRevisionPreviewProps): JSX.Elemen
             className={viewMode === 'matrix' ? 'itei-btn-primary' : 'itei-btn'}
             onClick={() => setViewMode('matrix')}
           >
-            <IconTable size={15} stroke={2} />
-            <span>跨月演进矩阵视图</span>
+            <IconFileSpreadsheet size={15} stroke={2} />
+            <span>Excel 四表台账预览</span>
+          </button>
+
+          <button
+            type="button"
+            className={viewMode === 'pptx-deck' ? 'itei-btn-primary' : 'itei-btn'}
+            onClick={() => setViewMode('pptx-deck')}
+          >
+            <IconPresentation size={15} stroke={2} />
+            <span>PPT 16:9 画布预览</span>
           </button>
         </div>
 
@@ -163,42 +174,11 @@ export function StepRevisionPreview(props: StepRevisionPreviewProps): JSX.Elemen
       </div>
 
       {viewMode === 'matrix' ? (
-        <div className="itei-card">
-          <h2 className="itei-section-title">项目全周期跨月演进矩阵（与 年度总结.xlsx Sheet2 同源）</h2>
-          <table className="itei-table">
-            <thead>
-              <tr>
-                <th>所属类别</th>
-                <th>规范项目名称</th>
-                <th>曾用名 / 裂变来源</th>
-                <th>阶段演进</th>
-                <th>活跃月份</th>
-                <th>累计天数</th>
-                <th>年度终态摘要</th>
-              </tr>
-            </thead>
-            <tbody>
-              {ledger.projects.map((proj) => (
-                <tr key={proj.projectId}>
-                  <td>{ITEI_CATEGORY_MAP[proj.categoryId].name}</td>
-                  <td>
-                    <strong>{proj.canonicalName}</strong>
-                  </td>
-                  <td>{proj.aliases.join(' / ')}</td>
-                  <td>
-                    {proj.startPhase} → {proj.currentPhase}
-                  </td>
-                  <td>{proj.activeMonths.map((m) => `${m}月`).join(', ')}</td>
-                  <td>{proj.totalDays}</td>
-                  <td>{proj.finalMilestoneSummary}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <ExcelLedgerInlinePreview ledger={ledger} />
+      ) : viewMode === 'pptx-deck' ? (
+        <PptxDeckInlinePreview ledger={ledger} />
       ) : (
         <div className="itei-preview-layout">
-          {/* 左侧：1:1 还原《仪综所年度考核表》封面 + 32×10 网格仿真 A4 纸张 */}
           <article className="itei-a4-sheet" aria-label="仪综所年度考核表仿真纸张预览">
             <header className="itei-cover-preview">
               <p className="itei-cover-org">仪综所{doc.coverYear}年度</p>
@@ -282,7 +262,6 @@ export function StepRevisionPreview(props: StepRevisionPreviewProps): JSX.Elemen
                       const segments = doc.categorySegments[cat.id] ?? [];
                       const intro = doc.categoryExecutionIntro[cat.id];
 
-                      // 严格遵循《陈实2025年度年终总结.docx》版式：0天类别仅保留加粗空标题行，不标（0天），不写“无”
                       if (days <= 0 && segments.length === 0) {
                         return (
                           <div key={`exec-${cat.id}`}>
@@ -370,7 +349,6 @@ export function StepRevisionPreview(props: StepRevisionPreviewProps): JSX.Elemen
             </table>
           </article>
 
-          {/* 右侧：类 Word 批注与跨月溯源审阅轨（无需富文本编辑器即可一键裁决或单框微调） */}
           <aside className="itei-rev-rail" aria-label="修订与跨月溯源批注栏">
             <h2 className="itei-section-title">修订与跨月溯源批注栏</h2>
 

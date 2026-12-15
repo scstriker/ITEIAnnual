@@ -1,3 +1,5 @@
+import JSZip from 'jszip';
+(globalThis as unknown as { JSZip?: unknown }).JSZip = JSZip;
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import './styles/app.css';

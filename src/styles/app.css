@@ -577,3 +577,217 @@ ins.itei-rev-ins {
   color: var(--text-secondary, #4a5a6a);
   text-align: center;
 }
+
+
+/* ==========================================================================
+   Web App 交互增强样式：在线月报补录、项目图谱工作台、Excel热力表与 16:9 PPT 画布
+   ========================================================================== */
+
+.itei-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.itei-toast {
+  background-color: #ebf2f8;
+  border: 1px solid var(--brand-navy, #044470);
+  border-left: 4px solid var(--brand-navy, #044470);
+  color: var(--brand-navy, #044470);
+  padding: 10px 16px;
+  margin-bottom: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.itei-online-drawer {
+  border-top: 1px solid var(--border, #d5dde5);
+  margin-top: 12px;
+  padding-top: 14px;
+}
+
+.itei-grid-form-4 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.itei-w-search {
+  width: 240px;
+}
+
+.itei-w-cat {
+  width: 200px;
+}
+
+.itei-w-merge {
+  width: 240px;
+}
+
+.itei-inline-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.itei-scroll-x {
+  overflow-x: auto;
+}
+
+.itei-heat-active {
+  background-color: #e4eff9;
+  color: var(--brand-navy, #044470);
+  font-weight: 600;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.itei-heat-empty {
+  color: #9aa7b4;
+  text-align: center;
+}
+
+/* 16:9 仪综所 PPT 在线画布 */
+.itei-ppt-stage {
+  width: 100%;
+  max-width: 1080px;
+  aspect-ratio: 16 / 9;
+  margin: 12px auto 16px;
+  border: 1px solid #9ab0c5;
+  background-color: #ffffff;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  overflow: hidden;
+  position: relative;
+}
+
+.itei-ppt-stage-cover {
+  background: linear-gradient(180deg, #ffffff 0%, #f1f6fb 82%, #044470 82%, #044470 100%);
+  align-items: center;
+  justify-content: center;
+}
+
+.itei-ppt-cover-center {
+  text-align: center;
+  padding: 32px;
+}
+
+.itei-ppt-red-bar {
+  width: 72px;
+  height: 4px;
+  background-color: var(--brand-red, #b81c27);
+  margin: 0 auto 18px;
+}
+
+.itei-ppt-cover-title {
+  font-size: 32px;
+  color: var(--brand-navy, #044470);
+  margin: 0 0 14px;
+}
+
+.itei-ppt-cover-sub {
+  font-size: 16px;
+  color: #36495c;
+  margin: 0;
+}
+
+.itei-ppt-body {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  height: 100%;
+  padding: 0;
+}
+
+.itei-ppt-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: linear-gradient(90deg, #ffffff 0%, #ffffff 24%, #044470 24%, #0070b0 100%);
+  padding: 12px 24px;
+  border-bottom: 2px solid var(--brand-navy, #044470);
+}
+
+.itei-ppt-logo-text {
+  font-weight: 800;
+  color: var(--brand-navy, #044470);
+  font-size: 16px;
+}
+
+.itei-ppt-sec-heading {
+  color: #ffffff;
+  font-weight: 700;
+  font-size: 17px;
+}
+
+.itei-ppt-lead {
+  margin: 12px 24px 8px;
+  padding: 8px 12px;
+  background-color: #f0f5fa;
+  border-left: 4px solid var(--brand-navy, #044470);
+  font-size: 13px;
+}
+
+.itei-ppt-2col {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  padding: 8px 24px;
+  flex: 1;
+}
+
+.itei-ppt-panel {
+  border: 1px solid var(--border, #d5dde5);
+  border-top: 3px solid var(--brand-navy, #044470);
+  padding: 14px;
+  background-color: #fbfdff;
+  overflow-y: auto;
+}
+
+.itei-ppt-panel-accent {
+  border-top-color: var(--brand-red, #b81c27);
+}
+
+.itei-ppt-panel-head {
+  font-weight: 700;
+  color: var(--brand-navy, #044470);
+  margin-bottom: 8px;
+  font-size: 15px;
+}
+
+.itei-ppt-panel-text {
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  margin: 0;
+}
+
+.itei-ppt-body > .itei-table {
+  width: calc(100% - 48px);
+  margin: 8px 24px auto;
+  font-size: 12px;
+}
+
+.itei-ppt-footer {
+  background-color: var(--brand-navy, #044470);
+  color: #ffffff;
+  font-size: 11px;
+  padding: 6px 24px;
+  display: flex;
+  justify-content: space-between;
+}
+
+.itei-ppt-thumbs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
