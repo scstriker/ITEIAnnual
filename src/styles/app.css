@@ -677,6 +677,8 @@ textarea {
   position: sticky;
   top: calc(var(--header-height) + 2px);
   overflow-y: auto;
+  overflow-x: hidden;
+  min-width: 0;
 }
 
 .itei-side-tabs {
@@ -902,8 +904,12 @@ textarea {
 /* 元数据折叠细节区 */
 .itei-meta-grid-2 {
   display: grid;
-  grid-template-columns: 92px minmax(0, 1fr);
+  grid-template-columns: 84px minmax(0, 1fr);
   gap: var(--space-2);
+}
+
+.itei-meta-grid-2 > * {
+  min-width: 0;
 }
 
 .itei-details {
@@ -1273,7 +1279,7 @@ textarea {
 }
 
 .itei-a4-cover-label {
-  width: 5.5em;
+  width: 4em;
   flex-shrink: 0;
   text-align: justify;
   text-align-last: justify;
@@ -1599,6 +1605,13 @@ textarea {
 
 .itei-subview-body {
   padding: var(--space-5);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.itei-scroll-x {
+  overflow-x: auto;
+  max-width: 100%;
 }
 
 .itei-subtabs {
@@ -1692,6 +1705,13 @@ textarea {
 .itei-ppt-cover-center {
   text-align: center;
   padding: var(--space-6);
+}
+
+.itei-ppt-cover-logo {
+  height: 36px;
+  width: auto;
+  display: block;
+  margin: 0 auto var(--space-4);
 }
 
 .itei-ppt-red-bar {

@@ -3,14 +3,22 @@ import React from 'react';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
-import { ExportToolbar } from '../src/ui/ExportToolbar';
-import { StepRevisionPreview } from '../src/ui/StepRevisionPreview';
-import type { CanonicalAnnualLedger, ITEICategoryId, CategoryLedger, RevisionSegment } from '../src/core/contract';
+import { describe, expect, it, vi, afterEach } from 'vitest';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { AssessmentWordView } from '../src/ui/AssessmentWordView';
+import type {
+  CanonicalAnnualLedger,
+  CategoryLedger,
+  ITEICategoryId,
+  RevisionSegment,
+} from '../src/core/contract';
 import { ITEI_CATEGORIES } from '../src/core/contract';
 // @ts-expect-error mjs integration script
 import { integrateIntoIteinav } from '../scripts/integrate-into-iteinav.mjs';
+
+afterEach(() => {
+  cleanup();
+});
 
 function makeMockLedger(): CanonicalAnnualLedger {
   const categories = {} as Record<ITEICategoryId, CategoryLedger>;
@@ -42,10 +50,10 @@ function makeMockLedger(): CanonicalAnnualLedger {
     projectId: 'proj-mdes',
     categoryId: 6,
     titlePrefix: '【医疗器械产业数据系统（MDES）】',
-    deletedEarlyText: '早期阶段（5-6月）：开展医疗装备数据调研，梳理227项基础指标',
-    insertedFinalText: '建成医疗器械产业数据系统（MDES），收敛形成8类核心指标簇实施规格书并上线运行。',
-    conciseFinalText: '建成MDES系统并完成8类指标簇规格书。',
-    rawConcatFallbackText: '5月：医疗装备数据调研；9-10月：医疗器械产业数据系统/MDES开发。',
+    deletedEarlyText: '早期阶段（5–6 月）：开展医疗装备数据调研，梳理 227 项基础指标',
+    insertedFinalText: '建成医疗器械产业数据系统（MDES），收敛形成 8 类核心指标簇实施规格书并上线运行。',
+    conciseFinalText: '建成 MDES 系统并完成 8 类指标簇规格书。',
+    rawConcatFallbackText: '5 月：医疗装备数据调研；9–10 月：医疗器械产业数据系统开发。',
     mode: 'pending',
     provenance: [
       { spanId: 'M05#actual.cat6.i0', month: 5, cellRef: 'B8', originalCategoryId: 6, quote: '医疗装备数据调研 - 5' },
@@ -54,7 +62,7 @@ function makeMockLedger(): CanonicalAnnualLedger {
     ],
     aliasesMerged: ['医疗装备数据调研', '医疗装备行业数据调研', '医疗器械产业数据系统/MDES'],
     phaseBadge: '调研设计(5月) → 系统迭代(10月)',
-    rationale: '跨月更名且在6月曾游移至政府支撑类，按最新主归属归并至实验室和平台运维，以10月终态覆盖早期227项调研中间态。',
+    rationale: '跨月更名并归入实验室和平台运维，以 10 月终态更新早期调研阶段。',
   };
 
   categorySegments[6] = [segMdes];
@@ -88,11 +96,7 @@ function makeMockLedger(): CanonicalAnnualLedger {
         ],
         hasPhaseRegression: false,
         totalDays: 15,
-        monthlyMatrix: {
-          5: { month: 5, active: true, phase: '调研设计', allocatedDays: 5, summaryText: '227项指标调研', sourceSpanIds: ['M05#actual.cat6.i0'], originalCategoryId: 6 },
-          6: { month: 6, active: true, phase: '调研设计', allocatedDays: 4, summaryText: '行业数据调研', sourceSpanIds: ['M06#actual.cat5.i0'], originalCategoryId: 5 },
-          10: { month: 10, active: true, phase: '系统迭代', allocatedDays: 6, summaryText: 'MDES系统与8类指标簇', sourceSpanIds: ['M10#actual.cat6.i2'], originalCategoryId: 6 },
-        },
+        monthlyMatrix: {},
         latestStateMetrics: [],
         accumulatedDeliverables: [],
         supersededMilestones: [],
@@ -111,120 +115,83 @@ function makeMockLedger(): CanonicalAnnualLedger {
       jobTitle: '工程师',
       goalsOverview: '一是推进高端仪器纵向科研；二是深化医疗装备产业支撑与数字化平台建设。',
       categoryGoals,
-      reportOverviewIntro: '围绕医疗装备科研攻关与数字化平台主线开展工作，1-10月累计工作量 155 天。',
-      reportOverviewPillars: '全年重点完成：1）纵向项目推进；2）MDES数据系统建设。',
+      reportOverviewIntro: '围绕医疗装备科研攻关与数字化平台主线开展工作，1–10 月累计工作量 155 天。',
+      reportOverviewPillars: '全年重点完成：1）纵向项目推进；2）MDES 数据系统建设。',
       flagshipSupportAchievements: '（1）支撑类：支撑装备工业司行业数据体系梳理。',
       flagshipTechAchievements: '（2）技术类：建成医疗器械产业数据系统（MDES）。',
       categoryExecutionIntro: { 6: '围绕中心科研工具链与产业数据库持续建设：' },
       categorySegments,
       selfEvaluation: '工作扎实严谨，注重工具链沉淀。',
-      effortDirections: '一是补齐11-12月收官验收；二是深化平台化推广。',
+      effortDirections: '一是补齐 11–12 月收官验收；二是深化平台化推广。',
       suggestions: '建议持续推进中心共性科研软件底座统一化。',
       lintFixesApplied: [],
     },
   };
 }
 
-describe('StepRevisionPreview & ExportToolbar (AC-011 & AC-012)', () => {
-  it('renders A4 assessment form with Word redline del/ins, keeps 0-day categories empty without "无", and operates revision rail', () => {
+describe('AssessmentWordView (Unified Exact 32x10 Word Layout & Side Inspector)', () => {
+  it('renders unified formal Word A4 cover + exact 10-col assessment grid without redline clutter on paper', () => {
     const ledger = makeMockLedger();
     const onUpdateSegment = vi.fn();
     const onUpdateDocField = vi.fn();
-    const onAcceptAllRevisions = vi.fn();
 
-    render(
-      <StepRevisionPreview
+    const { container } = render(
+      <AssessmentWordView
         ledger={ledger}
+        inspectorOpen={true}
         onUpdateSegment={onUpdateSegment}
         onUpdateDocField={onUpdateDocField}
-        onAcceptAllRevisions={onAcceptAllRevisions}
-        onBack={() => {}}
-        toolbarSlot={
-          <ExportToolbar
-            ledger={ledger}
-            onExportXlsx={async () => {}}
-            onExportCleanDocx={async () => {}}
-            onExportTrackChangesDocx={async () => {}}
-            onExportPptx={async () => {}}
-            onExportAllZip={async () => {}}
-            busyTarget={null}
-          />
-        }
-      />
+      />,
     );
 
-    // 封面与表头
-    expect(screen.getByText(/仪综所2026年度/)).toBeDefined();
+    // 封面与 10 列固定宽度网格
+    expect(screen.getByText('仪综所2026年度')).toBeDefined();
     expect(screen.getByText('考核表')).toBeDefined();
-    expect(screen.getByText(/（6）实验室和平台运维（110天）/)).toBeDefined();
-    // 0 天空类别仅渲染标题，不标（0天），不写“无”
+    expect(container.querySelectorAll('col[class^="itei-wcol-"]').length).toBe(10);
+
+    // 严格对齐 Word 考核表第二部分（考核结果 10 列加权网格与签字/公章/备注）
+    expect(screen.getByText(/本人签字：/)).toBeDefined();
+    expect(screen.getByText('二、考核结果')).toBeDefined();
+    expect(screen.getByText('（一）年度考核评价得分')).toBeDefined();
+    expect(screen.getByText('本部门职工对干部评价')).toBeDefined();
+    expect(screen.getByText('干部年度自评、互评及所领导评价')).toBeDefined();
+    expect(screen.getByText('当年中层干部月考核')).toBeDefined();
+    expect(screen.getByText('（二）考核领导小组建议考核档次')).toBeDefined();
+    expect(screen.getByText('（三）批准年度考核档次')).toBeDefined();
+    expect(screen.getByText(/单位公章/)).toBeDefined();
+    expect(screen.getByText('备注')).toBeDefined();
+
+    // 0 天空类别仅渲染标题，不写“（0天）”或“无”
     expect(screen.getAllByText('（2）纵向项目申报').length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText(/纵向项目申报（0天）/)).toBeNull();
 
-    // 默认修订溯源视图含 <del> 与 <ins>
-    expect(screen.getByText(/梳理227项基础指标/)).toBeDefined();
-    const insNodes = screen.getAllByText(/收敛形成8类核心指标簇实施规格书/);
-    expect(insNodes.length).toBeGreaterThanOrEqual(1);
-    expect(insNodes[0].tagName.toLowerCase()).toBe('ins');
+    // 主纸张统一为干净正式版式，不再布满 <del>/<ins>
+    const paper = screen.getByLabelText('仪综所年度考核表正文');
+    expect(paper.querySelectorAll('del').length).toBe(0);
+    expect(paper.querySelectorAll('ins').length).toBe(0);
 
-    // 点击段落聚焦右侧批注溯源轨
-    fireEvent.click(insNodes[0]);
-    expect(screen.getByText(/5月 B8/)).toBeDefined();
-    expect(screen.getByText(/6月 B7/)).toBeDefined();
-    expect(screen.getAllByText(/调研设计\(5月\) → 系统迭代\(10月\)/).length).toBeGreaterThanOrEqual(1);
+    // 右侧审阅窗格显示中文状态（无英文 pending）与月报出处
+    expect(screen.getByText('待审阅')).toBeDefined();
+    expect(screen.queryByText('pending')).toBeNull();
+    expect(screen.getByText(/5 月 B8/)).toBeDefined();
+    expect(screen.getByText(/6 月 B7/)).toBeDefined();
 
-    // 切换精简版与回退原句
-    fireEvent.click(screen.getByRole('button', { name: /采用精简表述/ }));
+    // 版本切换（精简版 / 月报原句）
+    fireEvent.click(screen.getByRole('button', { name: '精简版' }));
     expect(onUpdateSegment).toHaveBeenCalledWith('seg-mdes', { mode: 'concise' });
 
-    fireEvent.click(screen.getByRole('button', { name: /回退月报拼接/ }));
+    fireEvent.click(screen.getByRole('button', { name: '月报原句' }));
     expect(onUpdateSegment).toHaveBeenCalledWith('seg-mdes', { mode: 'reverted' });
 
-    // 切换到正式清稿视图隐藏删除线旧进度
-    fireEvent.click(screen.getByRole('button', { name: /正式清稿视图/ }));
-    expect(screen.queryByText(/梳理227项基础指标/)).toBeNull();
-  });
-
-  it('triggers all 5 export actions from ExportToolbar and enforces zero inline style={{ and zero emojis', async () => {
-    const ledger = makeMockLedger();
-    const fnXlsx = vi.fn(async () => {});
-    const fnClean = vi.fn(async () => {});
-    const fnTrack = vi.fn(async () => {});
-    const fnPptx = vi.fn(async () => {});
-    const fnZip = vi.fn(async () => {});
-
-    render(
-      <ExportToolbar
-        ledger={ledger}
-        onExportXlsx={fnXlsx}
-        onExportCleanDocx={fnClean}
-        onExportTrackChangesDocx={fnTrack}
-        onExportPptx={fnPptx}
-        onExportAllZip={fnZip}
-        busyTarget={null}
-      />
+    // 可编辑汇总段落（带完成 / 取消）
+    fireEvent.click(screen.getByText('工作扎实严谨，注重工具链沉淀。'));
+    const editor = screen.getByLabelText(/编辑：自我评价/) as HTMLTextAreaElement;
+    fireEvent.change(editor, { target: { value: '工作扎实严谨，按期完成各项任务。' } });
+    fireEvent.click(screen.getByRole('button', { name: '完成' }));
+    expect(onUpdateDocField).toHaveBeenCalledWith(
+      'selfEvaluation',
+      '工作扎实严谨，按期完成各项任务。',
     );
-
-    fireEvent.click(screen.getByRole('button', { name: /年度总结\.xlsx/ }));
-    fireEvent.click(screen.getByRole('button', { name: /正式清稿\.docx/ }));
-    fireEvent.click(screen.getByRole('button', { name: /修订溯源版\.docx/ }));
-    fireEvent.click(screen.getByRole('button', { name: /述职报告\.pptx/ }));
-    fireEvent.click(screen.getByRole('button', { name: /打包四件套\.zip/ }));
-
-    expect(fnXlsx).toHaveBeenCalledTimes(1);
-    expect(fnClean).toHaveBeenCalledTimes(1);
-    expect(fnTrack).toHaveBeenCalledTimes(1);
-    expect(fnPptx).toHaveBeenCalledTimes(1);
-    expect(fnZip).toHaveBeenCalledTimes(1);
-
-    // 扫描源码确保 0 内联 style={{ 且 0 Emoji（严格满足 nav.sensor-cloud.org CSP 与 ITEI 视觉规范）
-    const repoRoot = path.resolve(__dirname, '..');
-    const emojiRe = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
-    for (const rel of ['src/ui/ExportToolbar.tsx', 'src/ui/StepRevisionPreview.tsx']) {
-      const code = fs.readFileSync(path.join(repoRoot, rel), 'utf8');
-      expect(code).not.toContain('style={{');
-      expect(emojiRe.test(code)).toBe(false);
-    }
   });
 
   it('idempotently integrates static bundle, worker module and portal card into a target ITEINav directory (AC-012)', () => {

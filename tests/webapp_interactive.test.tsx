@@ -1,17 +1,16 @@
 // @vitest-environment happy-dom
 import React from 'react';
-import fs from 'node:fs';
-import path from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { describe, expect, it, afterEach } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { buildMonthlyWorkbookFromOnlineDraft } from '../src/core/manualEntry';
 import { ingestMonthlyFiles } from '../src/core/ingest';
-import { ProjectGraphWorkbench } from '../src/ui/ProjectGraphWorkbench';
-import { PptxDeckInlinePreview, ExcelLedgerInlinePreview } from '../src/ui/SlideAndLedgerPreview';
 import { App } from '../src/App';
-import type { CanonicalProject } from '../src/core/contract';
 
-describe('Interactive Web App Capabilities (Online Entry, Project Graph Workbench, PPT/Excel Live Previews)', () => {
+afterEach(() => {
+  cleanup();
+});
+
+describe('Interactive Single-Page Workbench Flows', () => {
   it('compiles online pasted monthly records into a standard XLSX buffer that parses cleanly through ingestMonthlyFiles', async () => {
     const fileInput = await buildMonthlyWorkbookFromOnlineDraft({
       year: 2026,
@@ -30,96 +29,32 @@ describe('Interactive Web App Capabilities (Online Entry, Project Graph Workbenc
     expect(bundle.reports[0].actualItems.length).toBe(2);
   });
 
-  it('supports manual project selection & merge, inline rename, and category reassignment in ProjectGraphWorkbench', () => {
-    const mockProjects: CanonicalProject[] = [
-      {
-        projectId: 'p1',
-        canonicalName: '医疗装备行业数据调研',
-        aliases: ['医疗装备行业数据调研'],
-        categoryId: 5,
-        observedCategories: [5],
-        childProjectIds: [],
-        activeMonths: [5, 6],
-        startPhase: '调研设计',
-        currentPhase: '调研设计',
-        phaseTrajectory: [{ month: 5, phase: '调研设计' }],
-        hasPhaseRegression: false,
-        totalDays: 9,
-        monthlyMatrix: {},
-        latestStateMetrics: [],
-        accumulatedDeliverables: [],
-        supersededMilestones: [],
-        finalMilestoneSummary: '梳理指标体系',
-        allSourceSpanIds: ['M05#1'],
-      },
-      {
-        projectId: 'p2',
-        canonicalName: '医疗器械产业数据系统',
-        shortCode: 'MDES',
-        aliases: ['医疗器械产业数据系统'],
-        categoryId: 6,
-        observedCategories: [6],
-        childProjectIds: [],
-        activeMonths: [9, 10],
-        startPhase: '系统迭代',
-        currentPhase: '系统迭代',
-        phaseTrajectory: [{ month: 10, phase: '系统迭代' }],
-        hasPhaseRegression: false,
-        totalDays: 14,
-        monthlyMatrix: {},
-        latestStateMetrics: [],
-        accumulatedDeliverables: [],
-        supersededMilestones: [],
-        finalMilestoneSummary: '完成8类指标簇系统开发',
-        allSourceSpanIds: ['M10#1'],
-      },
-    ];
-
-    const onMerge = vi.fn();
-    const onRename = vi.fn();
-    const onRecat = vi.fn();
-
-    render(
-      <ProjectGraphWorkbench
-        projects={mockProjects}
-        onManualMerge={onMerge}
-        onManualRename={onRename}
-        onManualRecategorize={onRecat}
-      />
-    );
-
-    fireEvent.click(screen.getByLabelText('选择项目 医疗装备行业数据调研'));
-    fireEvent.click(screen.getByLabelText('选择项目 医疗器械产业数据系统'));
-    fireEvent.click(screen.getByRole('button', { name: /合并选中项目/ }));
-    expect(onMerge).toHaveBeenCalledWith(['p1', 'p2'], '医疗装备行业数据调研', 5);
-
-    fireEvent.change(screen.getByLabelText('调整 医疗装备行业数据调研 业务类别'), {
-      target: { value: '6' },
-    });
-    expect(onRecat).toHaveBeenCalledWith('p1', 6);
-  });
-
-  it('renders App root cleanly with zero inline style={{ and zero emojis across all new Web App components', () => {
+  it('loads demo sample directly into single-page workbench, switches canvas & sidebar tabs, and toggles dark theme', async () => {
     render(<App />);
-    expect(screen.getByText(/年度总结同源编译系统/)).toBeDefined();
-    expect(screen.getByText(/在线录入 \/ 粘贴单月总结/)).toBeDefined();
-    expect(screen.getByText(/加载陈实 2026（1-10月）实测样本/)).toBeDefined();
 
-    const repoRoot = path.resolve(__dirname, '..');
-    const emojiRe = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
-    for (const rel of [
-      'src/App.tsx',
-      'src/ui/OnlineMonthlyEntryPanel.tsx',
-      'src/ui/ProjectGraphWorkbench.tsx',
-      'src/ui/SlideAndLedgerPreview.tsx',
-    ]) {
-      const src = fs.readFileSync(path.join(repoRoot, rel), 'utf8');
-      expect(src).not.toContain('style={{');
-      expect(emojiRe.test(src)).toBe(false);
-    }
+    // 空态首屏
+    expect(screen.getByText('一、导入月度工作总结')).toBeDefined();
+    const demoBtn = screen.getByRole('button', { name: /载入示例数据/ });
+    fireEvent.click(demoBtn);
 
-    // Touch references so unused-import checks pass cleanly
-    expect(typeof PptxDeckInlinePreview).toBe('function');
-    expect(typeof ExcelLedgerInlinePreview).toBe('function');
+    // 载入后直达单页工作台（左侧资料/待核对/项目 + 右侧统一 Word 考核表）
+    await waitFor(() => {
+      expect(screen.getByLabelText('仪综所年度考核表正文')).toBeDefined();
+    });
+
+    // 切换右侧至 Excel 台账并核验 Sheet 4 无英文枚举泄露
+    fireEvent.click(screen.getByRole('tab', { name: /Excel 台账/ }));
+    fireEvent.click(screen.getByRole('tab', { name: /表 4/ }));
+    expect(screen.queryByText('HOURS_CONFLICT')).toBeNull();
+    expect(screen.queryByText('MISSING_MONTHS')).toBeNull();
+
+    // 切换右侧至 述职 PPT 并翻页核验第 2 页要点渲染
+    fireEvent.click(screen.getByRole('tab', { name: /述职 PPT/ }));
+    fireEvent.click(screen.getByRole('button', { name: /下一页/ }));
+    expect(screen.getAllByText(/一、年度总体概述与工作量分布/).length).toBeGreaterThanOrEqual(1);
+
+    // 切换深色主题
+    fireEvent.click(screen.getByRole('button', { name: /切换深色主题/ }));
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
   });
 });

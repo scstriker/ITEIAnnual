@@ -679,17 +679,22 @@ export function AssessmentWordView(props: AssessmentWordViewProps): JSX.Element 
                     <textarea
                       id="seg-custom-override"
                       className="itei-textarea"
-                      value={
+                      value={(
                         activeSegment.mode === 'custom'
                           ? activeSegment.customText ?? activeSegment.insertedFinalText
                           : resolveActiveSegmentText(activeSegment)
-                      }
-                      onChange={(e) =>
+                      ).replace(/^[，,]/, '')}
+                      onChange={(e) => {
+                        const rawVal = e.target.value;
+                        const needsLeadingComma =
+                          activeSegment.titlePrefix.startsWith('【') &&
+                          rawVal.trim().length > 0 &&
+                          !/^[，,：:]/.test(rawVal);
                         onUpdateSegment(activeSegment.segmentId, {
                           mode: 'custom',
-                          customText: e.target.value,
-                        })
-                      }
+                          customText: needsLeadingComma ? `，${rawVal}` : rawVal,
+                        });
+                      }}
                     />
                   </div>
                 </div>

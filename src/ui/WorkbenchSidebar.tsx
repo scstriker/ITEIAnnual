@@ -918,7 +918,7 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
                             <div>
                               <span className="itei-arb-opt-label">
                                 {opt.label}
-                                {isRecommended ? '（推荐）' : ''}
+                                {isRecommended && !opt.label.includes('推荐') ? '（推荐）' : ''}
                               </span>
                               <span className="itei-arb-opt-desc">{opt.description}</span>
                             </div>

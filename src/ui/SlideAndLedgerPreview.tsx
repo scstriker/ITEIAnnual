@@ -256,6 +256,7 @@ interface VirtualSlide {
   id: string;
   kind: 'cover' | 'overview' | 'flagship' | 'category' | 'ending';
   title: string;
+  shortLabel: string;
   subtitle?: string;
   bullets?: string[];
   tableRows?: Array<{ col1: string; col2: string; col3: string; col4: string }>;
@@ -273,12 +274,14 @@ export function PptxDeckInlinePreview(props: { ledger: CanonicalAnnualLedger }):
         id: 'cover',
         kind: 'cover',
         title: `${doc.coverYear} 年度工作总结述职报告`,
+        shortLabel: '封面',
         subtitle: `机械工业仪器仪表综合技术经济研究所（ITEI） · ${doc.department} · ${doc.employeeName}（${doc.jobTitle}）`,
       },
       {
         id: 'overview',
         kind: 'overview',
         title: '一、年度总体概述与工作量分布',
+        shortLabel: '总体概述',
         subtitle: doc.reportOverviewIntro,
         bullets: doc.reportOverviewPillars ? [doc.reportOverviewPillars] : [],
         tableRows: ITEI_CATEGORIES.map((c) => {
@@ -299,6 +302,7 @@ export function PptxDeckInlinePreview(props: { ledger: CanonicalAnnualLedger }):
         id: 'flagship',
         kind: 'flagship',
         title: '二、年度标志性工作成果',
+        shortLabel: '标志性成果',
         leftCard: { heading: '01 支撑类标志性成果', body: doc.flagshipSupportAchievements },
         rightCard: { heading: '02 技术类标志性成果', body: doc.flagshipTechAchievements },
       },
@@ -317,6 +321,7 @@ export function PptxDeckInlinePreview(props: { ledger: CanonicalAnnualLedger }):
           id: `cat-${cat.id}-${pIdx}`,
           kind: 'category',
           title: `三、重点工作执行情况 — ${cat.fullLabel}${pageSuffix}`,
+          shortLabel: `${cat.name}${pageSuffix}`,
           subtitle: `${doc.categoryExecutionIntro[cat.id] ?? ''}（类别核定工时：${formatDaysValue(cl.reconciledDays)} 天）`,
           tableRows: chunk.map((proj) => {
             const matchSeg = segs.find((s) => s.projectId === proj.projectId);
@@ -338,6 +343,7 @@ export function PptxDeckInlinePreview(props: { ledger: CanonicalAnnualLedger }):
       id: 'self-eval',
       kind: 'flagship',
       title: '四、自我评价与下一年工作规划',
+      shortLabel: '自评与规划',
       leftCard: { heading: '01 自我评价', body: doc.selfEvaluation },
       rightCard: {
         heading: '02 下一年努力方向与工作建议',
@@ -349,6 +355,7 @@ export function PptxDeckInlinePreview(props: { ledger: CanonicalAnnualLedger }):
       id: 'ending',
       kind: 'ending',
       title: '敬请各位领导专家批评指正',
+      shortLabel: '致谢',
       subtitle: `${doc.department} · ${doc.employeeName} · ${doc.coverYear} 年 12 月`,
     });
 
@@ -405,6 +412,9 @@ export function PptxDeckInlinePreview(props: { ledger: CanonicalAnnualLedger }):
       >
         {current.kind === 'cover' || current.kind === 'ending' ? (
           <div className="itei-ppt-cover-center">
+            {current.kind === 'cover' ? (
+              <img src={iteiLogoUrl} alt="ITEI" className="itei-ppt-cover-logo" />
+            ) : null}
             <div className="itei-ppt-red-bar" />
             <h2 className="itei-ppt-cover-title">{current.title}</h2>
             <p className="itei-ppt-cover-sub">{current.subtitle}</p>
@@ -489,7 +499,7 @@ export function PptxDeckInlinePreview(props: { ledger: CanonicalAnnualLedger }):
             className={`itei-ppt-thumb ${sIdx === safeIdx ? 'is-active' : ''}`.trim()}
             onClick={() => setIdx(sIdx)}
           >
-            {String(sIdx + 1).padStart(2, '0')}. {s.title.slice(0, 14)}
+            {String(sIdx + 1).padStart(2, '0')}. {s.shortLabel}
           </button>
         ))}
       </div>
