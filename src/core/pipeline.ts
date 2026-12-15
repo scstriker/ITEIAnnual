@@ -11,7 +11,11 @@ import type {
 } from './contract';
 import { ingestMonthlyFiles, isPlaceholderEmployeeName } from './ingest';
 import { parsePriorAnnualDocx } from './priorDocxParser';
-import { applyLlmDisambiguationPatch, disambiguateProjects } from './disambiguate';
+import {
+  applyLlmDisambiguationPatch,
+  disambiguateProjects,
+  type DisambiguationPatchInput,
+} from './disambiguate';
 import { reconcileAnnualLedger } from './reconcile';
 import { assembleCanonicalLedger } from './synthesize';
 
@@ -19,9 +23,10 @@ export interface PipelineBuildOptions {
   monthlyFiles: MonthlyFileInput[];
   seedReports?: MonthlyReportParsed[];
   priorDocxBuffer?: ArrayBuffer | Uint8Array | null;
+  priorBaseline?: PriorDocxBaseline | null;
   metaOverrides?: Partial<UserMetaSupplement>;
   selectedArbitrationOptions?: Record<string, string>;
-  llmDisambiguationPatch?: LlmDisambiguationPatch | null;
+  llmDisambiguationPatch?: DisambiguationPatchInput | LlmDisambiguationPatch | null;
   llmSynthesisPatch?: LlmSynthesisPatch | null;
 }
 
@@ -41,7 +46,7 @@ export async function runAnnualSynthesisPipeline(
 ): Promise<PipelineStageState> {
   const priorBaseline = options.priorDocxBuffer
     ? await parsePriorAnnualDocx(options.priorDocxBuffer)
-    : null;
+    : (options.priorBaseline ?? null);
 
   const targetYear =
     typeof options.metaOverrides?.year === 'number' &&

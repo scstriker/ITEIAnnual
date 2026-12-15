@@ -1457,6 +1457,91 @@ function buildClusterArbitrations(clusters: DisambiguatedCluster[]): Arbitration
   return arbitrations;
 }
 
+function fnv1aHash6(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0').slice(0, 6);
+}
+
+export interface DisambiguationPatchInput extends LlmDisambiguationPatch {
+  merges?: Array<
+    NonNullable<LlmDisambiguationPatch['merges']>[number] & {
+      anchorSpanIds?: string[];
+      sourceAnchorSpanIds?: Record<string, string[]> | string[][];
+      canonicalName?: string;
+    }
+  >;
+  renames?: Array<
+    NonNullable<LlmDisambiguationPatch['renames']>[number] & {
+      anchorSpanIds?: string[];
+      previousCanonicalName?: string;
+    }
+  >;
+  fissions?: Array<
+    NonNullable<LlmDisambiguationPatch['fissions']>[number] & {
+      anchorSpanIds?: string[];
+      parentAnchorSpanIds?: string[];
+      childAnchorSpanIds?: Record<string, string[]> | string[][];
+      parentCanonicalName?: string;
+    }
+  >;
+}
+
+export function resolveClusterProjectId(
+  clusters: ReadonlyArray<{
+    projectId: string;
+    canonicalName: string;
+    shortCode?: string;
+    aliases: string[];
+    actualSpans: ReadonlyArray<{ spanId: string }>;
+  }>,
+  lookup: {
+    projectId?: string;
+    anchorSpanIds?: string[];
+    canonicalName?: string;
+  },
+): string | null {
+  if (lookup.projectId) {
+    const exact = clusters.find((c) => c.projectId === lookup.projectId);
+    if (exact) return exact.projectId;
+  }
+
+  if (lookup.anchorSpanIds && lookup.anchorSpanIds.length > 0) {
+    const anchorSet = new Set(lookup.anchorSpanIds.filter(Boolean));
+    if (anchorSet.size > 0) {
+      let bestId: string | null = null;
+      let bestOverlap = 0;
+      for (const c of clusters) {
+        let overlap = 0;
+        for (const s of c.actualSpans) {
+          if (anchorSet.has(s.spanId)) {
+            overlap += 1;
+          }
+        }
+        if (overlap > bestOverlap) {
+          bestOverlap = overlap;
+          bestId = c.projectId;
+        }
+      }
+      if (bestOverlap > 0 && bestId !== null) {
+        return bestId;
+      }
+    }
+  }
+
+  if (lookup.canonicalName) {
+    const byCanonical = clusters.find((c) => c.canonicalName === lookup.canonicalName);
+    if (byCanonical) return byCanonical.projectId;
+    const byAlias = clusters.find((c) => c.aliases.includes(lookup.canonicalName!));
+    if (byAlias) return byAlias.projectId;
+  }
+
+  return null;
+}
+
 // ============================================================================
 // 5. 主流程：确定性跨月实体消歧、下月计划桥接与原型裂变 DAG 构建
 // ============================================================================
@@ -1710,10 +1795,29 @@ export function disambiguateProjects(
       .replace(/[^\u4e00-\u9fa5A-Za-z0-9]+/gu, '_')
       .replace(/^_+|_+$/g, '')
       .slice(0, 20);
-    let candidateId = `proj_${String(i + 1).padStart(2, '0')}_${slugBase || 'item'}`;
+    const nonBroadShortCode =
+      wc.shortCode && !/^(?:swg26|nqi)$/i.test(wc.shortCode) ? wc.shortCode : '';
+    const primaryIdentity = (
+      wc.familyRule?.familyKey ||
+      nonBroadShortCode ||
+      (wc.canonicalName && wc.canonicalName !== '未命名工作项' ? wc.canonicalName : '')
+    )
+      .trim()
+      .replace(/\s+/g, ' ')
+      .toLowerCase();
+    const sortedActualForKey = sortSpansDeterministically(wc.actualFeatures.map((f) => f.item));
+    const firstActual = sortedActualForKey[0];
+    const fallbackIdentity = `${(firstActual?.cleanedText ?? '')
+      .trim()
+      .replace(/\s+/g, ' ')
+      .toLowerCase()}:${firstActual?.categoryId ?? 8}`;
+    const hash6 = fnv1aHash6(primaryIdentity || fallbackIdentity);
+
+    const baseId = `proj_${slugBase || 'item'}_${hash6}`;
+    let candidateId = baseId;
     let suffix = 2;
     while (usedIds.has(candidateId)) {
-      candidateId = `${candidateId}_${suffix++}`;
+      candidateId = `${baseId}_${suffix++}`;
     }
     usedIds.add(candidateId);
     wc.id = candidateId;
@@ -1898,15 +2002,74 @@ function wouldIntroduceCycle(
 
 export function applyLlmDisambiguationPatch(
   base: DisambiguationResult,
-  patch: LlmDisambiguationPatch,
+  patch: DisambiguationPatchInput,
 ): DisambiguationResult {
   let clusters = base.clusters.map(cloneCluster);
   const redirectMap = new Map<string, string>();
 
   if (patch.merges && patch.merges.length > 0) {
     for (const merge of patch.merges) {
+      const mergeExtra = merge as {
+        anchorSpanIds?: string[];
+        sourceAnchorSpanIds?: Record<string, string[]> | string[][];
+        canonicalName?: string;
+      };
+      const resolvedByIndex: Array<string | null> = new Array(
+        merge.sourceProjectIds.length,
+      ).fill(null);
+      const claimedIds = new Set<string>();
+      const pendingSlots: Array<{ rawId: string; redirectedId: string; index: number }> = [];
+
+      for (let idx = 0; idx < merge.sourceProjectIds.length; idx++) {
+        const rawId = merge.sourceProjectIds[idx];
+        const redirectedId = resolveRedirectId(rawId, redirectMap);
+        if (clusters.some((c) => c.projectId === redirectedId)) {
+          claimedIds.add(redirectedId);
+          resolvedByIndex[idx] = redirectedId;
+        } else {
+          pendingSlots.push({ rawId, redirectedId, index: idx });
+        }
+      }
+
+      for (const slot of pendingSlots) {
+        let perSourceSpans: string[] | undefined;
+        if (Array.isArray(mergeExtra.sourceAnchorSpanIds)) {
+          perSourceSpans = mergeExtra.sourceAnchorSpanIds[slot.index];
+        } else if (
+          mergeExtra.sourceAnchorSpanIds &&
+          typeof mergeExtra.sourceAnchorSpanIds === 'object'
+        ) {
+          perSourceSpans = mergeExtra.sourceAnchorSpanIds[slot.rawId];
+        }
+        const candidateAnchorSpans = perSourceSpans ?? mergeExtra.anchorSpanIds;
+        const candidateCanonicalName =
+          merge.sourceProjectIds.length === 1 ? mergeExtra.canonicalName : undefined;
+
+        if (
+          (candidateAnchorSpans && candidateAnchorSpans.length > 0) ||
+          candidateCanonicalName
+        ) {
+          const unclaimedClusters = clusters.filter((c) => !claimedIds.has(c.projectId));
+          const fallbackResolved = resolveClusterProjectId(unclaimedClusters, {
+            projectId: slot.redirectedId,
+            anchorSpanIds: candidateAnchorSpans,
+            canonicalName: candidateCanonicalName,
+          });
+          if (fallbackResolved) {
+            const finalId = resolveRedirectId(fallbackResolved, redirectMap);
+            if (clusters.some((c) => c.projectId === finalId)) {
+              if (slot.rawId !== finalId) {
+                redirectMap.set(slot.rawId, finalId);
+              }
+              claimedIds.add(finalId);
+              resolvedByIndex[slot.index] = finalId;
+            }
+          }
+        }
+      }
+
       const resolvedSourceIds = Array.from(
-        new Set(merge.sourceProjectIds.map((id) => resolveRedirectId(id, redirectMap))),
+        new Set(resolvedByIndex.filter((id): id is string => id !== null)),
       );
       const sourceClusters = resolvedSourceIds
         .map((id) => clusters.find((c) => c.projectId === id))
@@ -2014,8 +2177,30 @@ export function applyLlmDisambiguationPatch(
 
   if (patch.renames && patch.renames.length > 0) {
     for (const ren of patch.renames) {
-      const targetId = resolveRedirectId(ren.projectId, redirectMap);
-      const target = clusters.find((c) => c.projectId === targetId);
+      const renExtra = ren as {
+        anchorSpanIds?: string[];
+        previousCanonicalName?: string;
+      };
+      let targetId = resolveRedirectId(ren.projectId, redirectMap);
+      let target = clusters.find((c) => c.projectId === targetId);
+      if (
+        !target &&
+        ((renExtra.anchorSpanIds && renExtra.anchorSpanIds.length > 0) ||
+          renExtra.previousCanonicalName)
+      ) {
+        const fallbackResolved = resolveClusterProjectId(clusters, {
+          projectId: targetId,
+          anchorSpanIds: renExtra.anchorSpanIds,
+          canonicalName: renExtra.previousCanonicalName,
+        });
+        if (fallbackResolved) {
+          targetId = resolveRedirectId(fallbackResolved, redirectMap);
+          target = clusters.find((c) => c.projectId === targetId);
+          if (target && ren.projectId !== target.projectId) {
+            redirectMap.set(ren.projectId, target.projectId);
+          }
+        }
+      }
       if (!target) continue;
       if (
         target.canonicalName !== ren.canonicalName &&
@@ -2033,12 +2218,82 @@ export function applyLlmDisambiguationPatch(
   if (patch.fissions && patch.fissions.length > 0) {
     const clusterMap = new Map(clusters.map((c) => [c.projectId, c]));
     for (const fis of patch.fissions) {
-      const parentId = resolveRedirectId(fis.parentProjectId, redirectMap);
-      const parent = clusterMap.get(parentId);
+      const fisExtra = fis as {
+        anchorSpanIds?: string[];
+        parentAnchorSpanIds?: string[];
+        childAnchorSpanIds?: Record<string, string[]> | string[][];
+        parentCanonicalName?: string;
+      };
+      let parentId = resolveRedirectId(fis.parentProjectId, redirectMap);
+      let parent = clusterMap.get(parentId);
+      if (!parent) {
+        const parentSpans = fisExtra.parentAnchorSpanIds ?? fisExtra.anchorSpanIds;
+        if ((parentSpans && parentSpans.length > 0) || fisExtra.parentCanonicalName) {
+          const fallbackParent = resolveClusterProjectId(clusters, {
+            projectId: parentId,
+            anchorSpanIds: parentSpans,
+            canonicalName: fisExtra.parentCanonicalName,
+          });
+          if (fallbackParent) {
+            parentId = resolveRedirectId(fallbackParent, redirectMap);
+            parent = clusterMap.get(parentId);
+          }
+        }
+      }
       if (!parent) continue;
 
-      for (const rawChildId of fis.childProjectIds) {
-        const childId = resolveRedirectId(rawChildId, redirectMap);
+      const claimedFissionIds = new Set<string>([parent.projectId]);
+      const resolvedChildByIndex: Array<string | null> = new Array(
+        fis.childProjectIds.length,
+      ).fill(null);
+      const pendingChildren: Array<{
+        rawChildId: string;
+        redirectedChildId: string;
+        index: number;
+      }> = [];
+
+      for (let idx = 0; idx < fis.childProjectIds.length; idx++) {
+        const rawChildId = fis.childProjectIds[idx];
+        const redirectedChildId = resolveRedirectId(rawChildId, redirectMap);
+        if (clusterMap.has(redirectedChildId)) {
+          claimedFissionIds.add(redirectedChildId);
+          resolvedChildByIndex[idx] = redirectedChildId;
+        } else {
+          pendingChildren.push({ rawChildId, redirectedChildId, index: idx });
+        }
+      }
+
+      for (const slot of pendingChildren) {
+        let perChildSpans: string[] | undefined;
+        if (Array.isArray(fisExtra.childAnchorSpanIds)) {
+          perChildSpans = fisExtra.childAnchorSpanIds[slot.index];
+        } else if (
+          fisExtra.childAnchorSpanIds &&
+          typeof fisExtra.childAnchorSpanIds === 'object'
+        ) {
+          perChildSpans = fisExtra.childAnchorSpanIds[slot.rawChildId];
+        }
+        const candidateChildSpans = perChildSpans ?? fisExtra.anchorSpanIds;
+        if (candidateChildSpans && candidateChildSpans.length > 0) {
+          const unclaimed = clusters.filter((c) => !claimedFissionIds.has(c.projectId));
+          const fallbackChild = resolveClusterProjectId(unclaimed, {
+            projectId: slot.redirectedChildId,
+            anchorSpanIds: candidateChildSpans,
+          });
+          if (fallbackChild) {
+            const finalChildId = resolveRedirectId(fallbackChild, redirectMap);
+            if (clusterMap.has(finalChildId) && !claimedFissionIds.has(finalChildId)) {
+              claimedFissionIds.add(finalChildId);
+              resolvedChildByIndex[slot.index] = finalChildId;
+            }
+          }
+        }
+      }
+
+      const resolvedChildIds = Array.from(
+        new Set(resolvedChildByIndex.filter((id): id is string => id !== null)),
+      );
+      for (const childId of resolvedChildIds) {
         const child = clusterMap.get(childId);
         if (!child || wouldIntroduceCycle(parent.projectId, child.projectId, clusterMap)) {
           continue;
