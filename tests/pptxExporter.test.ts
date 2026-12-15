@@ -1,6 +1,8 @@
-import { execSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import JSZip from 'jszip';
 import { describe, expect, it } from 'vitest';
 import {
@@ -545,22 +547,42 @@ describe('AC-009: exportAnnualPptx (ITEI 16:9 Brand Presentation Exporter)', () 
     expect(listSlideXmlPaths(phantomZip)).toHaveLength(13);
   });
 
-  it('passes Headless LibreOffice Smoke Gate converting .pptx to a valid multi-page 16:9 PDF with exit code 0', async () => {
+  const hasLibreOfficeAndPdfInfo =
+    spawnSync('libreoffice', ['--version'], { stdio: 'ignore' }).status === 0 &&
+    spawnSync('pdfinfo', ['-v'], { stdio: 'ignore' }).status === 0;
+
+  it.skipIf(!hasLibreOfficeAndPdfInfo)(
+    'passes Headless LibreOffice Smoke Gate converting .pptx to a valid multi-page 16:9 PDF with exit code 0',
+    async () => {
     const ledger = buildFixtureLedger();
     const bytes = await exportAnnualPptx(ledger);
 
     const uniqueId = `${process.pid}_${Date.now()}`;
-    const outDir = `/tmp/itei_pptx_test_out_${uniqueId}`;
-    const loProfileDir = `/tmp/lo_pptx_test_${uniqueId}`;
+    const baseTmp = tmpdir();
+    const outDir = path.join(baseTmp, `itei_pptx_test_out_${uniqueId}`);
+    const loProfileDir = path.join(baseTmp, `lo_pptx_test_${uniqueId}`);
     const pptxPath = path.join(outDir, 'annual_report.pptx');
     const pdfPath = path.join(outDir, 'annual_report.pdf');
 
     await fs.mkdir(outDir, { recursive: true });
     try {
       await fs.writeFile(pptxPath, bytes);
-      execSync(
-        `HOME=/tmp TMPDIR=/tmp timeout 45 libreoffice -env:UserInstallation=file://${loProfileDir} --headless --convert-to pdf --outdir ${outDir} ${pptxPath}`,
-        { stdio: 'pipe' },
+      execFileSync(
+        'libreoffice',
+        [
+          `-env:UserInstallation=${pathToFileURL(loProfileDir).href}`,
+          '--headless',
+          '--convert-to',
+          'pdf',
+          '--outdir',
+          outDir,
+          pptxPath,
+        ],
+        {
+          stdio: 'pipe',
+          timeout: 45_000,
+          env: { ...process.env, HOME: baseTmp, TMPDIR: baseTmp },
+        },
       );
 
       const pdfBytes = await fs.readFile(pdfPath);
@@ -568,7 +590,7 @@ describe('AC-009: exportAnnualPptx (ITEI 16:9 Brand Presentation Exporter)', () 
       const header = new TextDecoder().decode(pdfBytes.slice(0, 5));
       expect(header).toBe('%PDF-');
 
-      const infoOut = execSync(`pdfinfo ${pdfPath}`).toString();
+      const infoOut = execFileSync('pdfinfo', [pdfPath]).toString();
       const pagesMatch = infoOut.match(/Pages:\s+(\d+)/);
       expect(pagesMatch).not.toBeNull();
       expect(Number(pagesMatch![1])).toBe(12);

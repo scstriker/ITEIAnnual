@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import JSZip from 'jszip';
 import { Window } from 'happy-dom';
-import { execSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   ITEI_CATEGORIES,
   type AttachmentImage,
@@ -459,16 +461,32 @@ function buildSampleLedger(options?: {
   };
 }
 
+const hasLibreOffice = spawnSync('libreoffice', ['--version'], { stdio: 'ignore' }).status === 0;
+
 function convertDocxToPdfWithLibreOffice(docxBytes: Uint8Array, label: string): Uint8Array {
-  const tmpDir = mkdtempSync(`/tmp/itei_docx_${label}_`);
-  const loProfileDir = `/tmp/lo_docx_test_${process.pid}_${label}_${Date.now()}`;
+  const baseTmp = tmpdir();
+  const tmpDir = mkdtempSync(join(baseTmp, `itei_docx_${label}_`));
+  const loProfileDir = join(baseTmp, `lo_docx_test_${process.pid}_${label}_${Date.now()}`);
   const docxPath = join(tmpDir, `${label}.docx`);
   const pdfPath = join(tmpDir, `${label}.pdf`);
   try {
     writeFileSync(docxPath, docxBytes);
-    execSync(
-      `HOME=/tmp TMPDIR=/tmp timeout 45 libreoffice -env:UserInstallation=file://${loProfileDir} --headless --convert-to pdf --outdir "${tmpDir}" "${docxPath}"`,
-      { stdio: 'pipe' }
+    execFileSync(
+      'libreoffice',
+      [
+        `-env:UserInstallation=${pathToFileURL(loProfileDir).href}`,
+        '--headless',
+        '--convert-to',
+        'pdf',
+        '--outdir',
+        tmpDir,
+        docxPath,
+      ],
+      {
+        stdio: 'pipe',
+        timeout: 45_000,
+        env: { ...process.env, HOME: baseTmp, TMPDIR: baseTmp },
+      }
     );
     expect(existsSync(pdfPath)).toBe(true);
     const pdfBytes = readFileSync(pdfPath);
@@ -889,7 +907,9 @@ describe('AC-008: docxExporter — 《仪综所年度考核表》清稿版与原
     }
   });
 
-  it('passes Headless LibreOffice PDF conversion smoke gate for BOTH clean .docx and track-changes .docx', async () => {
+  it.skipIf(!hasLibreOffice)(
+    'passes Headless LibreOffice PDF conversion smoke gate for BOTH clean .docx and track-changes .docx',
+    async () => {
     const ledger = buildSampleLedger({ withAttachments: true, withXmlEdgeChars: true });
 
     const cleanDocx = await exportAnnualDocx(ledger, { trackChangesMode: false });
