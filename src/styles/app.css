@@ -136,6 +136,37 @@ textarea {
   white-space: nowrap;
 }
 
+.itei-header-viewer {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(255, 255, 255, 0.38);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--on-gradient);
+  white-space: nowrap;
+}
+
+.itei-header-select {
+  height: 32px;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(255, 255, 255, 0.7);
+  background-color: var(--brand-navy-deep);
+  color: var(--on-gradient);
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.itei-header-select option {
+  background-color: var(--surface);
+  color: var(--ink);
+}
+
 .itei-header-btn {
   appearance: none;
   height: 32px;

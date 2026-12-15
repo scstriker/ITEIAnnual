@@ -17,6 +17,18 @@ import iteiLogoUrl from '../../design/itei/assets/Logo/itei-logo.png';
 import type { CanonicalAnnualLedger } from '../core/contract';
 import { formatDaysValue } from './labels';
 
+export interface PartitionOptionItem {
+  key: string;
+  label: string;
+}
+
+export interface AppHeaderViewer {
+  authenticated?: boolean;
+  subject?: string;
+  name?: string;
+  email?: string;
+}
+
 export interface AppHeaderProps {
   ledger: CanonicalAnnualLedger | null;
   theme: 'light' | 'dark';
@@ -32,6 +44,10 @@ export interface AppHeaderProps {
   onExportPptx: () => Promise<void>;
   onExportAllZip: () => Promise<void>;
   busyExport: string | null;
+  partitions?: PartitionOptionItem[];
+  activePartitionKey?: string | null;
+  onSelectPartition?: (key: string) => void;
+  viewer?: AppHeaderViewer | null;
 }
 
 export function AppHeader(props: AppHeaderProps): JSX.Element {
@@ -50,9 +66,17 @@ export function AppHeader(props: AppHeaderProps): JSX.Element {
     onExportPptx,
     onExportAllZip,
     busyExport,
+    partitions,
+    activePartitionKey,
+    onSelectPartition,
+    viewer,
   } = props;
 
   const isBusy = busyExport !== null;
+  const viewerDisplayName =
+    viewer?.authenticated && (viewer.name || viewer.email)
+      ? viewer.name || viewer.email
+      : null;
 
   return (
     <div className="itei-header-shell">
@@ -72,6 +96,31 @@ export function AppHeader(props: AppHeaderProps): JSX.Element {
         <div className="itei-header-spacer" />
 
         <div className="itei-header-actions">
+          {viewerDisplayName ? (
+            <span
+              className="itei-header-viewer"
+              aria-label="当前已登录账号"
+              title={viewer?.email || viewer?.subject || viewerDisplayName}
+            >
+              {viewerDisplayName}
+            </span>
+          ) : null}
+
+          {partitions && partitions.length > 1 && onSelectPartition ? (
+            <select
+              aria-label="切换人员与年度工作区"
+              className="itei-header-select"
+              value={activePartitionKey ?? partitions[0].key}
+              onChange={(e) => onSelectPartition(e.target.value)}
+            >
+              {partitions.map((p) => (
+                <option key={p.key} value={p.key}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+          ) : null}
+
           {ledger ? (
             <span className="itei-header-summary">
               {ledger.meta.employeeName || '未填姓名'} · {ledger.meta.year} 年度 ·{' '}

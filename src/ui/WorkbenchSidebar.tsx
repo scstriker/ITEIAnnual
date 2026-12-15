@@ -60,9 +60,29 @@ export interface WorkbenchSidebarProps {
   onUndoProjectPatch: () => void;
   onImportWorkspaceJson: (jsonText: string) => void;
   onResetWorkspace: () => void;
+  onUploadError?: (message: string) => void;
 }
 
 const ALL_MONTHS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] as const;
+const MAX_OFFICE_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_SNAPSHOT_JSON_BYTES = 15 * 1024 * 1024;
+const MAX_ATTACHMENT_IMAGE_BYTES = 10 * 1024 * 1024;
+
+interface MonthInlineDraft {
+  catId: ITEICategoryId;
+  days: string;
+  content: string;
+  stagedEntries: Partial<Record<ITEICategoryId, { content: string; days: number }>>;
+}
+
+function createEmptyMonthDraft(): MonthInlineDraft {
+  return {
+    catId: 6,
+    days: '10',
+    content: '',
+    stagedEntries: {},
+  };
+}
 
 export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
   const {
@@ -87,17 +107,22 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
     onUndoProjectPatch,
     onImportWorkspaceJson,
     onResetWorkspace,
+    onUploadError,
   } = props;
 
-  // Data tab: inline month entry state
+  // Data tab: inline month entry state (strictly isolated per month)
   const [entryMonth, setEntryMonth] = useState<number | null>(null);
-  const [entryCatId, setEntryCatId] = useState<ITEICategoryId>(6);
-  const [entryDays, setEntryDays] = useState<string>('10');
-  const [entryContent, setEntryContent] = useState<string>('');
-  const [stagedEntries, setStagedEntries] = useState<
-    Partial<Record<ITEICategoryId, { content: string; days: number }>>
-  >({});
+  const [draftsByMonth, setDraftsByMonth] = useState<Record<number, MonthInlineDraft>>({});
   const [isBuildingMonth, setIsBuildingMonth] = useState(false);
+
+  const getDraft = (m: number): MonthInlineDraft => draftsByMonth[m] ?? createEmptyMonthDraft();
+
+  const updateDraft = (m: number, updater: (cur: MonthInlineDraft) => MonthInlineDraft): void => {
+    setDraftsByMonth((prev) => {
+      const cur = prev[m] ?? createEmptyMonthDraft();
+      return { ...prev, [m]: updater(cur) };
+    });
+  };
 
   // Meta year local text to allow clearing while retyping
   const [yearDraft, setYearDraft] = useState<string | null>(null);
@@ -161,6 +186,11 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
     if (!fileList || fileList.length === 0) return;
     const selected = Array.from(fileList).filter((f) => /\.xlsx$/i.test(f.name));
     if (selected.length === 0) return;
+    const oversized = selected.find((f) => f.size > MAX_OFFICE_FILE_BYTES);
+    if (oversized) {
+      onUploadError?.(`文件「${oversized.name}」超过 20 MB 大小上限，请检查后重新选择。`);
+      return;
+    }
     const loaded: MonthlyFileInput[] = await Promise.all(
       selected.map(async (f) => ({ filename: f.name, buffer: await readFileBytes(f) })),
     );
@@ -168,33 +198,40 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
   };
 
   const handleStageCategory = (): void => {
-    const numDays = Number(entryDays) || 0;
-    if (!entryContent.trim() && numDays <= 0) return;
-    setStagedEntries((prev) => {
-      const existing = prev[entryCatId];
+    if (entryMonth === null) return;
+    const cur = getDraft(entryMonth);
+    const trimmed = cur.content.trim();
+    const numDays = Number(cur.days) || 0;
+    if (!trimmed) return;
+    updateDraft(entryMonth, (draft) => {
+      const existing = draft.stagedEntries[draft.catId];
       return {
-        ...prev,
-        [entryCatId]: {
-          content: existing?.content
-            ? `${existing.content}\n${entryContent.trim()}`
-            : entryContent.trim(),
-          days: (existing?.days ?? 0) + numDays,
+        ...draft,
+        content: '',
+        stagedEntries: {
+          ...draft.stagedEntries,
+          [draft.catId]: {
+            content: existing?.content ? `${existing.content}\n${trimmed}` : trimmed,
+            days: (existing?.days ?? 0) + numDays,
+          },
         },
       };
     });
-    setEntryContent('');
   };
 
   const handleCommitInlineMonth = async (): Promise<void> => {
     if (entryMonth === null) return;
-    const finalEntries = { ...stagedEntries };
-    const numDays = Number(entryDays) || 0;
-    if (entryContent.trim() || (Object.keys(finalEntries).length === 0 && numDays > 0)) {
-      const existing = finalEntries[entryCatId];
-      finalEntries[entryCatId] = {
-        content: existing?.content
-          ? `${existing.content}\n${entryContent.trim()}`
-          : entryContent.trim(),
+    const targetMonth = entryMonth;
+    const cur = getDraft(targetMonth);
+    const finalEntries: Partial<Record<ITEICategoryId, { content: string; days: number }>> = {
+      ...cur.stagedEntries,
+    };
+    const trimmed = cur.content.trim();
+    const numDays = Number(cur.days) || 0;
+    if (trimmed) {
+      const existing = finalEntries[cur.catId];
+      finalEntries[cur.catId] = {
+        content: existing?.content ? `${existing.content}\n${trimmed}` : trimmed,
         days: (existing?.days ?? 0) + numDays,
       };
     }
@@ -204,14 +241,17 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
     try {
       const file = await buildMonthlyWorkbookFromOnlineDraft({
         year: meta.year || 2026,
-        month: entryMonth,
-        employeeName: meta.employeeName.trim() || '考核人',
+        month: targetMonth,
+        employeeName: meta.employeeName.trim() || '未知姓名',
         entries: finalEntries,
       });
       onUploadMonthly([file]);
-      setStagedEntries({});
-      setEntryContent('');
-      setEntryMonth(null);
+      setDraftsByMonth((prev) => {
+        const next = { ...prev };
+        delete next[targetMonth];
+        return next;
+      });
+      setEntryMonth((prev) => (prev === targetMonth ? null : prev));
     } finally {
       setIsBuildingMonth(false);
     }
@@ -224,6 +264,12 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
       (f) => f.type === 'image/png' || f.type === 'image/jpeg' || /\.(png|jpe?g)$/i.test(f.name),
     );
     if (imageFiles.length === 0) return;
+    const oversized = imageFiles.find((f) => f.size > MAX_ATTACHMENT_IMAGE_BYTES);
+    if (oversized) {
+      onUploadError?.(`图片「${oversized.name}」超过 10 MB 大小上限，请压缩后重新上传。`);
+      e.target.value = '';
+      return;
+    }
     const added: AttachmentImage[] = await Promise.all(
       imageFiles.map(async (file) => {
         const isJpeg = file.type === 'image/jpeg' || /\.jpe?g$/i.test(file.name);
@@ -396,7 +442,6 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
                     aria-label="关闭月份补录"
                     onClick={() => {
                       setEntryMonth(null);
-                      setStagedEntries({});
                     }}
                   >
                     <IconX size={15} stroke={2} aria-hidden="true" />
@@ -407,8 +452,13 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
                   <select
                     aria-label="补录所属业务类别"
                     className="itei-select itei-select-sm"
-                    value={entryCatId}
-                    onChange={(e) => setEntryCatId(Number(e.target.value) as ITEICategoryId)}
+                    value={getDraft(entryMonth).catId}
+                    onChange={(e) =>
+                      updateDraft(entryMonth, (cur) => ({
+                        ...cur,
+                        catId: Number(e.target.value) as ITEICategoryId,
+                      }))
+                    }
                   >
                     {ITEI_CATEGORIES.map((c) => (
                       <option key={c.id} value={c.id}>
@@ -423,8 +473,13 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
                     aria-label="补录投入天数"
                     className="itei-input itei-input-sm"
                     placeholder="天数"
-                    value={entryDays}
-                    onChange={(e) => setEntryDays(e.target.value)}
+                    value={getDraft(entryMonth).days}
+                    onChange={(e) =>
+                      updateDraft(entryMonth, (cur) => ({
+                        ...cur,
+                        days: e.target.value,
+                      }))
+                    }
                   />
                 </div>
 
@@ -433,14 +488,19 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
                     className="itei-textarea"
                     aria-label="补录工作内容"
                     placeholder="输入或粘贴本月该类工作条目，支持多行"
-                    value={entryContent}
-                    onChange={(e) => setEntryContent(e.target.value)}
+                    value={getDraft(entryMonth).content}
+                    onChange={(e) =>
+                      updateDraft(entryMonth, (cur) => ({
+                        ...cur,
+                        content: e.target.value,
+                      }))
+                    }
                   />
                 </div>
 
-                {Object.keys(stagedEntries).length > 0 ? (
+                {Object.keys(getDraft(entryMonth).stagedEntries).length > 0 ? (
                   <div className="itei-staged-list">
-                    {Object.entries(stagedEntries).map(([cid, val]) => (
+                    {Object.entries(getDraft(entryMonth).stagedEntries).map(([cid, val]) => (
                       <div key={cid} className="itei-staged-row">
                         <span>
                           {ITEI_CATEGORY_MAP[Number(cid) as ITEICategoryId].name} · {val?.days} 天
@@ -450,10 +510,10 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
                           className="itei-icon-btn"
                           aria-label={`移除暂存类别 ${cid}`}
                           onClick={() =>
-                            setStagedEntries((prev) => {
-                              const next = { ...prev };
-                              delete next[Number(cid) as ITEICategoryId];
-                              return next;
+                            updateDraft(entryMonth, (cur) => {
+                              const nextStaged = { ...cur.stagedEntries };
+                              delete nextStaged[Number(cid) as ITEICategoryId];
+                              return { ...cur, stagedEntries: nextStaged };
                             })
                           }
                         >
@@ -487,7 +547,9 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
 
           <section className="itei-side-section" aria-label="已载入文件清单">
             <div className="itei-side-head">
-              <h2 className="itei-side-title">已载入文件（{monthlyFiles.length} 份）</h2>
+              <h2 className="itei-side-title">
+                已载入文件（{bundle && bundle.reports.length > 0 ? bundle.reports.length : monthlyFiles.length} 份）
+              </h2>
               <button
                 type="button"
                 className="itei-btn-ghost itei-btn-xs"
@@ -504,13 +566,44 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
                 onChange={(e) => {
                   const f = e.target.files?.[0];
                   if (!f) return;
+                  if (f.size > MAX_OFFICE_FILE_BYTES) {
+                    onUploadError?.(`文件「${f.name}」超过 20 MB 大小上限，请检查后重新选择。`);
+                    e.target.value = '';
+                    return;
+                  }
                   void readFileBytes(f).then((bytes) => onUploadPriorDocx(f.name, bytes));
                   e.target.value = '';
                 }}
               />
             </div>
 
-            {monthlyFiles.length === 0 ? (
+            {bundle && bundle.reports.length > 0 ? (
+              <>
+                <ul className="itei-file-list">
+                  {bundle.reports.map((report, idx) => (
+                    <li key={`${report.month}-${report.filename}-${idx}`} className="itei-file-row">
+                      <span className="itei-file-name" title={report.filename}>
+                        {report.filename}
+                      </span>
+                      <span className="itei-file-meta">
+                        {`${report.month} 月 · ${formatDaysValue(report.computedCategorySumDays)} 天`}
+                      </span>
+                      <button
+                        type="button"
+                        className="itei-icon-btn"
+                        aria-label={`移除文件 ${report.filename}`}
+                        onClick={() => onRemoveMonthlyFile(idx)}
+                      >
+                        <IconTrash size={14} stroke={2} aria-hidden="true" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+                {monthlyFiles.length === 0 ? (
+                  <p className="itei-caption">当前数据来自进度快照恢复，可点击上方追加导入月报。</p>
+                ) : null}
+              </>
+            ) : monthlyFiles.length === 0 ? (
               <p className="itei-caption">当前数据来自进度快照恢复，可点击上方追加导入月报。</p>
             ) : (
               <ul className="itei-file-list">
@@ -809,6 +902,11 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
                 onChange={(e) => {
                   const f = e.target.files?.[0];
                   if (!f) return;
+                  if (f.size > MAX_SNAPSHOT_JSON_BYTES) {
+                    onUploadError?.(`快照文件「${f.name}」超过 15 MB 大小上限，请检查后重新选择。`);
+                    e.target.value = '';
+                    return;
+                  }
                   void f.text().then((txt) => onImportWorkspaceJson(txt));
                   e.target.value = '';
                 }}

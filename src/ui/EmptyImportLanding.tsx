@@ -4,14 +4,35 @@ import {
   IconDatabaseImport,
   IconFileText,
   IconUpload,
+  IconX,
 } from '@tabler/icons-react';
 import {
   ITEI_CATEGORIES,
+  ITEI_CATEGORY_MAP,
   type ITEICategoryId,
   type MonthlyFileInput,
 } from '../core/contract';
 import { buildMonthlyWorkbookFromOnlineDraft } from '../core/manualEntry';
 import { readFileBytes } from './labels';
+
+const MAX_OFFICE_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_SNAPSHOT_JSON_BYTES = 15 * 1024 * 1024;
+
+interface LandingMonthDraft {
+  catId: ITEICategoryId;
+  days: string;
+  content: string;
+  stagedEntries: Partial<Record<ITEICategoryId, { content: string; days: number }>>;
+}
+
+function createEmptyLandingDraft(): LandingMonthDraft {
+  return {
+    catId: 6,
+    days: '10',
+    content: '',
+    stagedEntries: {},
+  };
+}
 
 export interface EmptyImportLandingProps {
   defaultYear: number;
@@ -21,6 +42,7 @@ export interface EmptyImportLandingProps {
   onUploadPriorDocx: (name: string, buf: Uint8Array) => void;
   onLoadDemoSample: () => void;
   onImportWorkspaceJson: (jsonText: string) => void;
+  onUploadError?: (message: string) => void;
 }
 
 export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element {
@@ -32,25 +54,43 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
     onUploadPriorDocx,
     onLoadDemoSample,
     onImportWorkspaceJson,
+    onUploadError,
   } = props;
 
   const [isDragActive, setIsDragActive] = useState(false);
   const [showOnlineEntry, setShowOnlineEntry] = useState(false);
   const [month, setMonth] = useState<number>(11);
   const [empName, setEmpName] = useState<string>('');
-  const [catId, setCatId] = useState<ITEICategoryId>(6);
-  const [days, setDays] = useState<string>('10');
-  const [content, setContent] = useState<string>('');
+  const [draftsByMonth, setDraftsByMonth] = useState<Record<number, LandingMonthDraft>>({});
   const [isBuilding, setIsBuilding] = useState(false);
 
   const monthlyInputRef = useRef<HTMLInputElement | null>(null);
   const priorInputRef = useRef<HTMLInputElement | null>(null);
   const snapshotInputRef = useRef<HTMLInputElement | null>(null);
 
+  const getDraft = (m: number): LandingMonthDraft => draftsByMonth[m] ?? createEmptyLandingDraft();
+
+  const updateDraft = (
+    m: number,
+    updater: (cur: LandingMonthDraft) => LandingMonthDraft,
+  ): void => {
+    setDraftsByMonth((prev) => {
+      const cur = prev[m] ?? createEmptyLandingDraft();
+      return { ...prev, [m]: updater(cur) };
+    });
+  };
+
+  const activeDraft = getDraft(month);
+
   const handleMonthlyFileList = async (fileList: FileList | null): Promise<void> => {
     if (!fileList || fileList.length === 0) return;
     const selected = Array.from(fileList).filter((f) => /\.xlsx$/i.test(f.name));
     if (selected.length === 0) return;
+    const oversized = selected.find((f) => f.size > MAX_OFFICE_FILE_BYTES);
+    if (oversized) {
+      onUploadError?.(`文件「${oversized.name}」超过 20 MB 大小上限，请检查后重新选择。`);
+      return;
+    }
     const loaded: MonthlyFileInput[] = await Promise.all(
       selected.map(async (file) => ({
         filename: file.name,
@@ -63,6 +103,11 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
   const handlePriorChange = async (e: React.ChangeEvent<HTMLInputElement>): Promise<void> => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size > MAX_OFFICE_FILE_BYTES) {
+      onUploadError?.(`文件「${file.name}」超过 20 MB 大小上限，请检查后重新选择。`);
+      e.target.value = '';
+      return;
+    }
     const bytes = await readFileBytes(file);
     onUploadPriorDocx(file.name, bytes);
     e.target.value = '';
@@ -71,26 +116,68 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
   const handleSnapshotChange = async (e: React.ChangeEvent<HTMLInputElement>): Promise<void> => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size > MAX_SNAPSHOT_JSON_BYTES) {
+      onUploadError?.(`快照文件「${file.name}」超过 15 MB 大小上限，请检查后重新选择。`);
+      e.target.value = '';
+      return;
+    }
     const txt = await file.text();
     onImportWorkspaceJson(txt);
     e.target.value = '';
   };
 
+  const handleStageCategory = (): void => {
+    const cur = getDraft(month);
+    const trimmed = cur.content.trim();
+    const numDays = Number(cur.days) || 0;
+    if (!trimmed) return;
+    updateDraft(month, (draft) => {
+      const existing = draft.stagedEntries[draft.catId];
+      return {
+        ...draft,
+        content: '',
+        stagedEntries: {
+          ...draft.stagedEntries,
+          [draft.catId]: {
+            content: existing?.content ? `${existing.content}\n${trimmed}` : trimmed,
+            days: (existing?.days ?? 0) + numDays,
+          },
+        },
+      };
+    });
+  };
+
   const handleCommitOnline = async (): Promise<void> => {
-    const numDays = Number(days) || 0;
-    if (!content.trim() && numDays <= 0) return;
+    const targetMonth = month;
+    const cur = getDraft(targetMonth);
+    const finalEntries: Partial<Record<ITEICategoryId, { content: string; days: number }>> = {
+      ...cur.stagedEntries,
+    };
+    const trimmed = cur.content.trim();
+    const numDays = Number(cur.days) || 0;
+    if (trimmed) {
+      const existing = finalEntries[cur.catId];
+      finalEntries[cur.catId] = {
+        content: existing?.content ? `${existing.content}\n${trimmed}` : trimmed,
+        days: (existing?.days ?? 0) + numDays,
+      };
+    }
+    if (Object.keys(finalEntries).length === 0) return;
+
     setIsBuilding(true);
     try {
       const file = await buildMonthlyWorkbookFromOnlineDraft({
         year: defaultYear || 2026,
-        month,
-        employeeName: empName.trim() || '考核人',
-        entries: {
-          [catId]: { content: content.trim(), days: numDays },
-        },
+        month: targetMonth,
+        employeeName: empName.trim() || '未知姓名',
+        entries: finalEntries,
       });
       onUploadMonthly([file]);
-      setContent('');
+      setDraftsByMonth((prev) => {
+        const next = { ...prev };
+        delete next[targetMonth];
+        return next;
+      });
       setShowOnlineEntry(false);
     } finally {
       setIsBuilding(false);
@@ -271,8 +358,13 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
               <select
                 id="landing-cat"
                 className="itei-select itei-select-sm"
-                value={catId}
-                onChange={(e) => setCatId(Number(e.target.value) as ITEICategoryId)}
+                value={activeDraft.catId}
+                onChange={(e) =>
+                  updateDraft(month, (cur) => ({
+                    ...cur,
+                    catId: Number(e.target.value) as ITEICategoryId,
+                  }))
+                }
               >
                 {ITEI_CATEGORIES.map((c) => (
                   <option key={c.id} value={c.id}>
@@ -291,8 +383,13 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
                 step="0.5"
                 min="0"
                 className="itei-input itei-input-sm"
-                value={days}
-                onChange={(e) => setDays(e.target.value)}
+                value={activeDraft.days}
+                onChange={(e) =>
+                  updateDraft(month, (cur) => ({
+                    ...cur,
+                    days: e.target.value,
+                  }))
+                }
               />
             </div>
           </div>
@@ -305,12 +402,50 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
               id="landing-content"
               className="itei-textarea"
               placeholder="例如：(1) 医疗器械产业数据系统 v2 验收上线 - 6"
-              value={content}
-              onChange={(e) => setContent(e.target.value)}
+              value={activeDraft.content}
+              onChange={(e) =>
+                updateDraft(month, (cur) => ({
+                  ...cur,
+                  content: e.target.value,
+                }))
+              }
             />
           </div>
 
+          {Object.keys(activeDraft.stagedEntries).length > 0 ? (
+            <div className="itei-staged-list" aria-label="已暂存业务类别清单">
+              {Object.entries(activeDraft.stagedEntries).map(([cid, val]) => (
+                <div key={cid} className="itei-staged-row">
+                  <span>
+                    {ITEI_CATEGORY_MAP[Number(cid) as ITEICategoryId].name} · {val?.days} 天
+                  </span>
+                  <button
+                    type="button"
+                    className="itei-icon-btn"
+                    aria-label={`移除暂存类别 ${cid}`}
+                    onClick={() =>
+                      updateDraft(month, (cur) => {
+                        const nextStaged = { ...cur.stagedEntries };
+                        delete nextStaged[Number(cid) as ITEICategoryId];
+                        return { ...cur, stagedEntries: nextStaged };
+                      })
+                    }
+                  >
+                    <IconX size={13} stroke={2} aria-hidden="true" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : null}
+
           <div className="itei-btn-row">
+            <button
+              type="button"
+              className="itei-btn itei-btn-sm"
+              onClick={handleStageCategory}
+            >
+              <span>暂存并续添他类</span>
+            </button>
             <button
               type="button"
               className="itei-btn-primary itei-btn-sm"

@@ -7,6 +7,7 @@ import { render, screen, fireEvent, cleanup, within, waitFor } from '@testing-li
 import { AppHeader } from '../src/ui/AppHeader';
 import { EmptyImportLanding } from '../src/ui/EmptyImportLanding';
 import { WorkbenchSidebar } from '../src/ui/WorkbenchSidebar';
+import { ingestMonthlyFiles } from '../src/core/ingest';
 import {
   ITEI_CATEGORIES,
   type ArbitrationItem,
@@ -265,6 +266,40 @@ describe('AppHeader (ITEI 56px Brand Banner, Theme Toggle & Inline Export Strip)
     expect(fnPptx).toHaveBeenCalledTimes(1);
     expect(fnZip).toHaveBeenCalledTimes(1);
   });
+
+  it('renders authenticated ITEINav viewer badge and multi-tenant partition switcher when multiple workspaces exist', () => {
+    const onSelectPartition = vi.fn();
+
+    render(
+      <AppHeader
+        ledger={makeTestLedger()}
+        theme="light"
+        onToggleTheme={vi.fn()}
+        llmStatus="offline"
+        isExportOpen={false}
+        onToggleExport={vi.fn()}
+        onExportXlsx={vi.fn(async () => {})}
+        onExportCleanDocx={vi.fn(async () => {})}
+        onExportTrackChangesDocx={vi.fn(async () => {})}
+        onExportPptx={vi.fn(async () => {})}
+        onExportAllZip={vi.fn(async () => {})}
+        busyExport={null}
+        viewer={{ authenticated: true, subject: 'lin@itei.cn', name: '林远航', email: 'lin@itei.cn' }}
+        partitions={[
+          { key: '林远航::2026', label: '林远航 · 2026 年度' },
+          { key: '周明轩::2026', label: '周明轩 · 2026 年度' },
+        ]}
+        activePartitionKey="林远航::2026"
+        onSelectPartition={onSelectPartition}
+      />,
+    );
+
+    expect(screen.getByLabelText('当前已登录账号').textContent).toBe('林远航');
+    const switcher = screen.getByLabelText('切换人员与年度工作区') as HTMLSelectElement;
+    expect(switcher.value).toBe('林远航::2026');
+    fireEvent.change(switcher, { target: { value: '周明轩::2026' } });
+    expect(onSelectPartition).toHaveBeenCalledWith('周明轩::2026');
+  });
 });
 
 describe('EmptyImportLanding (Focused Zero-Slop Import Screen)', () => {
@@ -304,6 +339,64 @@ describe('EmptyImportLanding (Focused Zero-Slop Import Screen)', () => {
     await waitFor(() =>
       expect(onUploadPriorDocx).toHaveBeenCalledWith('2025考核表.docx', expect.any(Uint8Array)),
     );
+  });
+
+  it('supports staging multiple business categories on first-screen online entry and enforces file size limit (PR-P2-2 & Link-P1-09)', async () => {
+    const onUploadMonthly = vi.fn();
+    const onUploadError = vi.fn();
+
+    render(
+      <EmptyImportLanding
+        defaultYear={2026}
+        priorFileName={null}
+        isProcessing={false}
+        onUploadMonthly={onUploadMonthly}
+        onUploadPriorDocx={vi.fn()}
+        onLoadDemoSample={vi.fn()}
+        onImportWorkspaceJson={vi.fn()}
+        onUploadError={onUploadError}
+      />,
+    );
+
+    // Oversized >20MB xlsx is rejected before reading bytes
+    const xlsxInput = screen.getByLabelText('选择月度考评表 .xlsx 文件');
+    const oversizedFile = new File([new Uint8Array([1, 2, 3])], 'oversized.xlsx', {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+    Object.defineProperty(oversizedFile, 'size', { value: 21 * 1024 * 1024 });
+    fireEvent.change(xlsxInput, { target: { files: [oversizedFile] } });
+    expect(onUploadError).toHaveBeenCalledWith(expect.stringContaining('超过 20 MB 大小上限'));
+    expect(onUploadMonthly).not.toHaveBeenCalled();
+
+    // Open online entry and stage category 1 + enter category 6
+    fireEvent.click(screen.getByRole('button', { name: /在线录入单月工作/ }));
+    fireEvent.change(screen.getByLabelText('姓名'), { target: { value: '林远航' } });
+    fireEvent.change(screen.getByLabelText('业务类别'), { target: { value: '1' } });
+    fireEvent.change(screen.getByLabelText('投入天数'), { target: { value: '8' } });
+    fireEvent.change(screen.getByLabelText(/本月工作内容/), {
+      target: { value: '【24工业MEMS】完成可靠性试验数据分析 - 8' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '暂存并续添他类' }));
+
+    expect(screen.getByText('纵向项目执行 · 8 天')).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText('业务类别'), { target: { value: '6' } });
+    fireEvent.change(screen.getByLabelText('投入天数'), { target: { value: '12' } });
+    fireEvent.change(screen.getByLabelText(/本月工作内容/), {
+      target: { value: '传感器可靠性数据平台 v1.3 联调上线 - 12' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /纳入 11 月记录并进入工作台/ }));
+
+    await waitFor(() => expect(onUploadMonthly).toHaveBeenCalledTimes(1));
+    const submittedFiles = onUploadMonthly.mock.calls[0][0] as MonthlyFileInput[];
+    expect(submittedFiles.length).toBe(1);
+
+    const parsedBundle = await ingestMonthlyFiles(submittedFiles, 2026);
+    expect(parsedBundle.employeeName).toBe('林远航');
+    expect(parsedBundle.coveredMonths).toEqual([11]);
+    expect(parsedBundle.reports[0].categoryActualDays[1]).toBe(8);
+    expect(parsedBundle.reports[0].categoryActualDays[6]).toBe(12);
+    expect(parsedBundle.reports[0].computedCategorySumDays).toBe(20);
   });
 });
 
@@ -438,6 +531,72 @@ describe('WorkbenchSidebar (Data, Pending Checks & Project Ledger)', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /撤销上次调整/ }));
     expect(onUndo).toHaveBeenCalledTimes(1);
+  });
+
+  it('isolates inline drafts per month so staging in Month 11 never leaks into Month 12 (PR-P2-1)', async () => {
+    const onUploadMonthly = vi.fn();
+
+    render(
+      <WorkbenchSidebar
+        activeTab="data"
+        onTabChange={vi.fn()}
+        ledger={makeTestLedger()}
+        bundle={SAMPLE_BUNDLE}
+        monthlyFiles={[]}
+        priorFileName={null}
+        meta={{ ...SAMPLE_META, employeeName: '林远航' }}
+        canMutateDisambiguation={true}
+        canUndoProjectPatch={false}
+        onUploadMonthly={onUploadMonthly}
+        onRemoveMonthlyFile={vi.fn()}
+        onUploadPriorDocx={vi.fn()}
+        onChangeMeta={vi.fn()}
+        onSelectArbitration={vi.fn()}
+        onAcceptAllRecommended={vi.fn()}
+        onManualMerge={vi.fn()}
+        onManualRename={vi.fn()}
+        onManualRecategorize={vi.fn()}
+        onUndoProjectPatch={vi.fn()}
+        onImportWorkspaceJson={vi.fn()}
+        onResetWorkspace={vi.fn()}
+      />,
+    );
+
+    const monthGrid = screen.getByRole('list', { name: '全年月份覆盖状态' });
+
+    // Select Month 11 and stage a Category 1 entry
+    fireEvent.click(within(monthGrid).getByText('11 月'));
+    fireEvent.change(screen.getByLabelText('补录所属业务类别'), { target: { value: '1' } });
+    fireEvent.change(screen.getByLabelText('补录投入天数'), { target: { value: '7' } });
+    fireEvent.change(screen.getByLabelText('补录工作内容'), {
+      target: { value: '【24工业MEMS】11月阶段试验数据整理 - 7' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '暂存并续添他类' }));
+    expect(screen.getByText('纵向项目执行 · 7 天')).toBeTruthy();
+
+    // Switch directly to Month 12: Month 11 staged draft must NOT appear in Month 12
+    fireEvent.click(within(monthGrid).getByText('12 月'));
+    expect(screen.queryByText('纵向项目执行 · 7 天')).toBeNull();
+    expect((screen.getByLabelText('补录工作内容') as HTMLTextAreaElement).value).toBe('');
+
+    // Enter Month 12 Category 7 work and commit Month 12
+    fireEvent.change(screen.getByLabelText('补录所属业务类别'), { target: { value: '7' } });
+    fireEvent.change(screen.getByLabelText('补录投入天数'), { target: { value: '9' } });
+    fireEvent.change(screen.getByLabelText('补录工作内容'), {
+      target: { value: '完成《工业智能传感器数字接口通用技术要求》报批稿归档 - 9' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '保存 12 月' }));
+
+    await waitFor(() => expect(onUploadMonthly).toHaveBeenCalledTimes(1));
+    const m12Files = onUploadMonthly.mock.calls[0][0] as MonthlyFileInput[];
+    const m12Bundle = await ingestMonthlyFiles(m12Files, 2026);
+    expect(m12Bundle.coveredMonths).toEqual([12]);
+    expect(m12Bundle.reports[0].categoryActualDays[1]).toBe(0);
+    expect(m12Bundle.reports[0].categoryActualDays[7]).toBe(9);
+
+    // Re-opening Month 11 still preserves Month 11's uncommitted staged entry
+    fireEvent.click(within(monthGrid).getByText('11 月'));
+    expect(screen.getByText('纵向项目执行 · 7 天')).toBeTruthy();
   });
 });
 
