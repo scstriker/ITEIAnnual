@@ -20,12 +20,14 @@ export async function loadIteiPptBackgrounds(): Promise<{
 }> {
   if (cachedAssets) return cachedAssets;
 
-  // 优先尝试在 Node.js 环境直接从本地模板文件读取（兼容 Vitest 与 CLI 生成脚本）
   if (typeof process !== 'undefined' && process.versions?.node) {
     try {
-      const fs = await import('node:fs/promises');
-      const path = await import('node:path');
-      const { fileURLToPath } = await import('node:url');
+      const fsMod = 'node:' + 'fs/promises';
+      const pathMod = 'node:' + 'path';
+      const urlMod = 'node:' + 'url';
+      const fs = await import(/* @vite-ignore */ fsMod);
+      const path = await import(/* @vite-ignore */ pathMod);
+      const { fileURLToPath } = await import(/* @vite-ignore */ urlMod);
       const dir = path.dirname(fileURLToPath(import.meta.url));
       const [coverRaw, contentRaw] = await Promise.all([
         fs.readFile(path.join(dir, 'bg-cover.base64'), 'utf8'),
@@ -37,7 +39,7 @@ export async function loadIteiPptBackgrounds(): Promise<{
       };
       return cachedAssets;
     } catch {
-      // 回退至 Vite ?raw 动态导入
+      // 回退至 Vite ?raw 静态包内导入
     }
   }
 
