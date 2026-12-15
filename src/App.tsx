@@ -1,6 +1,15 @@
 declare const __ITEI_CANVAS_STANDALONE__: boolean;
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import JSZip from 'jszip';
+import {
+  IconAlertCircle,
+  IconChecks,
+  IconFileSpreadsheet,
+  IconFileWord,
+  IconLayoutSidebarRight,
+  IconPresentation,
+  IconX,
+} from '@tabler/icons-react';
 import {
   ITEI_CATEGORIES,
   type CanonicalAnnualLedger,
@@ -24,12 +33,13 @@ import { exportAnnualXlsx } from './exporters/xlsxExporter';
 import { exportAnnualDocx } from './exporters/docxExporter';
 import { exportAnnualPptx } from './exporters/pptxExporter';
 import { AppHeader } from './ui/AppHeader';
-import { StepUploadAndMeta } from './ui/StepUploadAndMeta';
-import { OnlineMonthlyEntryPanel } from './ui/OnlineMonthlyEntryPanel';
-import { StepArbitrationDesk } from './ui/StepArbitrationDesk';
-import { ProjectGraphWorkbench } from './ui/ProjectGraphWorkbench';
-import { StepRevisionPreview, type EditableDocField } from './ui/StepRevisionPreview';
-import { ExportToolbar } from './ui/ExportToolbar';
+import { EmptyImportLanding } from './ui/EmptyImportLanding';
+import { WorkbenchSidebar, type SidebarTab } from './ui/WorkbenchSidebar';
+import { AssessmentWordView, type EditableDocField } from './ui/AssessmentWordView';
+import { ExcelLedgerInlinePreview, PptxDeckInlinePreview } from './ui/SlideAndLedgerPreview';
+import { inferMonthFromFilename } from './ui/labels';
+
+type CanvasView = 'word' | 'excel' | 'pptx';
 
 function triggerBrowserDownload(bytes: Uint8Array, filename: string, mimeType: string): void {
   const blob = new Blob([new Uint8Array(bytes)], { type: mimeType });
@@ -45,19 +55,53 @@ function triggerBrowserDownload(bytes: Uint8Array, filename: string, mimeType: s
 
 function shouldProbeWorkerApi(): boolean {
   if (typeof window === 'undefined') return false;
-  
   const proto = window.location?.protocol ?? '';
   const host = window.location?.hostname ?? '';
   if (proto !== 'https:' && proto !== 'http:') return false;
-  if (!host || host === 'localhost' || host === '127.0.0.1' || host.endsWith('.googleusercontent.com')) {
-    return host.endsWith('sensor-cloud.org');
-  }
   return host.endsWith('sensor-cloud.org');
 }
 
+function deduplicateMonthlyFiles(
+  existing: MonthlyFileInput[],
+  incoming: MonthlyFileInput[],
+): MonthlyFileInput[] {
+  const result = [...existing];
+  for (const file of incoming) {
+    const incomingMonth = inferMonthFromFilename(file.filename);
+    const matchIdx = result.findIndex((item) => {
+      if (item.filename === file.filename) return true;
+      if (incomingMonth !== null) {
+        return inferMonthFromFilename(item.filename) === incomingMonth;
+      }
+      return false;
+    });
+    if (matchIdx >= 0) {
+      result[matchIdx] = file;
+    } else {
+      result.push(file);
+    }
+  }
+  return result;
+}
+
+function getInitialTheme(): 'light' | 'dark' {
+  if (typeof window === 'undefined') return 'light';
+  try {
+    const saved = window.localStorage?.getItem('itei-theme');
+    if (saved === 'dark' || saved === 'light') return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return 'light';
+}
+
 export function App(): JSX.Element {
-  const [activeStep, setActiveStep] = useState<1 | 2 | 3>(1);
-  const [step2View, setStep2View] = useState<'arbitration' | 'graph'>('arbitration');
+  const [theme, setTheme] = useState<'light' | 'dark'>(getInitialTheme);
+  const [sidebarTab, setSidebarTab] = useState<SidebarTab>('data');
+  const [canvasView, setCanvasView] = useState<CanvasView>('word');
+  const [inspectorOpen, setInspectorOpen] = useState<boolean>(true);
+  const [isExportOpen, setIsExportOpen] = useState<boolean>(false);
+
   const [monthlyFiles, setMonthlyFiles] = useState<MonthlyFileInput[]>([]);
   const [priorFileName, setPriorFileName] = useState<string | null>(null);
   const [priorBuffer, setPriorBuffer] = useState<Uint8Array | null>(null);
@@ -84,15 +128,35 @@ export function App(): JSX.Element {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  // 仅在部署至 *.sensor-cloud.org 线上同源环境时探测后端 API；Canvas 预览态保持纯客户端零网络请求
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.setAttribute('data-theme', theme);
+    }
+    try {
+      window.localStorage?.setItem('itei-theme', theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    if (!toastMessage) return;
+    const timer = setTimeout(() => setToastMessage(null), 5000);
+    return () => clearTimeout(timer);
+  }, [toastMessage]);
+
   useEffect(() => {
     if (__ITEI_CANVAS_STANDALONE__ || !shouldProbeWorkerApi()) return;
     let cancelled = false;
-    if (!__ITEI_CANVAS_STANDALONE__) fetch('./api/annual/health')
+    fetch('./api/annual/health')
       .then(async (res) => {
         if (!res.ok) return;
         const data = (await res.json()) as { llmConfigured?: boolean; activeProvider?: string };
-        if (!cancelled && (data.llmConfigured || (data.activeProvider && data.activeProvider !== 'offline-deterministic'))) {
+        if (
+          !cancelled &&
+          (data.llmConfigured ||
+            (data.activeProvider && data.activeProvider !== 'offline-deterministic'))
+        ) {
           setLlmStatus('ready');
         }
       })
@@ -103,7 +167,11 @@ export function App(): JSX.Element {
   }, []);
 
   const applyAllPatches = useCallback(
-    (rawDis: DisambiguationResult, llmPatch: LlmDisambiguationPatch | null, manualPatches: LlmDisambiguationPatch[]) => {
+    (
+      rawDis: DisambiguationResult,
+      llmPatch: LlmDisambiguationPatch | null,
+      manualPatches: LlmDisambiguationPatch[],
+    ) => {
       let cur = rawDis;
       if (llmPatch) cur = applyLlmDisambiguationPatch(cur, llmPatch);
       for (const mp of manualPatches) {
@@ -111,14 +179,28 @@ export function App(): JSX.Element {
       }
       return cur;
     },
-    []
+    [],
   );
 
   const ingestAndBuild = useCallback(
-    async (nextFiles: MonthlyFileInput[], nextPriorBuf: Uint8Array | null, metaHint: UserMetaSupplement) => {
+    async (
+      nextFiles: MonthlyFileInput[],
+      nextPriorBuf: Uint8Array | null,
+      metaHint: UserMetaSupplement,
+      patchesOverride?: LlmDisambiguationPatch[],
+    ) => {
       setErrorMessage(null);
+      if (nextFiles.length === 0) {
+        setMonthlyFiles([]);
+        setBundle(null);
+        setBaseDisambiguation(null);
+        setDisambiguation(null);
+        setLedger(null);
+        return;
+      }
       setIsProcessing(true);
       try {
+        const activePatches = patchesOverride ?? userDisambigPatches;
         const state = await runAnnualSynthesisPipeline({
           monthlyFiles: nextFiles,
           priorDocxBuffer: nextPriorBuf,
@@ -126,10 +208,11 @@ export function App(): JSX.Element {
           llmDisambiguationPatch: llmDisambigPatch,
           llmSynthesisPatch: llmSynthPatch,
         });
-        const patchedDis = applyAllPatches(state.disambiguation, null, userDisambigPatches);
+        const patchedDis = applyAllPatches(state.disambiguation, null, activePatches);
         const initSelections: Record<string, string> = {};
         for (const arb of patchedDis.arbitrations) {
-          initSelections[arb.id] = selectedOptions[arb.id] || arb.selectedOptionId || arb.recommendedOptionId;
+          initSelections[arb.id] =
+            selectedOptions[arb.id] || arb.selectedOptionId || arb.recommendedOptionId;
         }
         const rebuiltLedger = recomputeLedgerWithArbitrations({
           bundle: state.bundle,
@@ -148,34 +231,49 @@ export function App(): JSX.Element {
         setSelectedOptions(initSelections);
         setLedger(rebuiltLedger);
       } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : '月度考评表解析失败');
+        setErrorMessage(err instanceof Error ? err.message : '月度考评表解析失败，请检查文件格式');
       } finally {
         setIsProcessing(false);
       }
     },
-    [applyAllPatches, llmDisambigPatch, llmSynthPatch, selectedOptions, userDisambigPatches]
+    [applyAllPatches, llmDisambigPatch, llmSynthPatch, selectedOptions, userDisambigPatches],
   );
 
   const handleUploadMonthly = useCallback(
     async (incoming: MonthlyFileInput[]) => {
-      const mergedList = [...monthlyFiles, ...incoming];
+      const mergedList = deduplicateMonthlyFiles(monthlyFiles, incoming);
       await ingestAndBuild(mergedList, priorBuffer, meta);
-      setToastMessage(`已导入 ${incoming.length} 份月度考评表，当前共覆盖 ${mergedList.length} 份输入。`);
+      setToastMessage(`已载入 ${incoming.length} 份月报，当前共 ${mergedList.length} 份。`);
     },
-    [monthlyFiles, priorBuffer, meta, ingestAndBuild]
+    [monthlyFiles, priorBuffer, meta, ingestAndBuild],
+  );
+
+  const handleRemoveMonthlyFile = useCallback(
+    async (index: number) => {
+      const nextFiles = monthlyFiles.filter((_, idx) => idx !== index);
+      await ingestAndBuild(nextFiles, priorBuffer, meta);
+      setToastMessage(nextFiles.length > 0 ? '已移除该月报文件并重算年度汇总。' : '已移除全部月报文件。');
+    },
+    [monthlyFiles, priorBuffer, meta, ingestAndBuild],
   );
 
   const handleLoadDemoSample = useCallback(async () => {
     const demoFiles = loadBuiltinDemoMonthlyFiles();
     setUserDisambigPatches([]);
-    await ingestAndBuild(demoFiles, priorBuffer, {
-      ...meta,
-      year: 2026,
-      employeeName: '',
-      department: '传感与仪器中心',
-      jobTitle: '工程师',
-    });
-    setToastMessage('已加载内置 1-10 月真实结构测试月报，可直接进入步骤 02 体验消歧合拆或步骤 03 预览导出。');
+    await ingestAndBuild(
+      demoFiles,
+      priorBuffer,
+      {
+        ...meta,
+        year: 2026,
+        employeeName: '',
+        department: '传感与仪器中心',
+        jobTitle: '工程师',
+      },
+      [],
+    );
+    setCanvasView('word');
+    setToastMessage('已载入 1–10 月示例数据，可在左侧核对工时或在右侧直接审阅导出。');
   }, [ingestAndBuild, priorBuffer, meta]);
 
   const handleUploadPriorDocx = useCallback(
@@ -184,12 +282,13 @@ export function App(): JSX.Element {
       setPriorFileName(name);
       setPriorBuffer(buf);
       if (monthlyFiles.length === 0) {
-        setToastMessage(`已挂载上年度考核表基线《${name}》，请继续导入或录入本年度月报。`);
+        setToastMessage(`已附带上年度考核表《${name}》，请继续导入本年度月报。`);
         return;
       }
       await ingestAndBuild(monthlyFiles, buf, meta);
+      setToastMessage(`已应用上年度考核表《${name}》基线信息。`);
     },
-    [monthlyFiles, meta, ingestAndBuild]
+    [monthlyFiles, meta, ingestAndBuild],
   );
 
   const handleChangeMeta = useCallback(
@@ -205,15 +304,30 @@ export function App(): JSX.Element {
           llmSynthesisPatch: llmSynthPatch,
         });
         setLedger(nextLedger);
+      } else {
+        setLedger((prev) =>
+          prev
+            ? {
+                ...prev,
+                meta: nextMeta,
+                document: {
+                  ...prev.document,
+                  coverYear: nextMeta.year,
+                  employeeName: nextMeta.employeeName,
+                  department: nextMeta.department,
+                  jobTitle: nextMeta.jobTitle,
+                },
+              }
+            : prev,
+        );
       }
     },
-    [bundle, disambiguation, priorBaseline, selectedOptions, llmSynthPatch]
+    [bundle, disambiguation, priorBaseline, selectedOptions, llmSynthPatch],
   );
 
-  const pushManualDisambigPatch = useCallback(
-    (patch: LlmDisambiguationPatch, notice: string) => {
+  const rebuildFromManualPatches = useCallback(
+    (nextPatches: LlmDisambiguationPatch[], notice: string) => {
       if (!bundle || !baseDisambiguation) return;
-      const nextPatches = [...userDisambigPatches, patch];
       setUserDisambigPatches(nextPatches);
       const nextDis = applyAllPatches(baseDisambiguation, llmDisambigPatch, nextPatches);
       setDisambiguation(nextDis);
@@ -231,66 +345,76 @@ export function App(): JSX.Element {
     [
       bundle,
       baseDisambiguation,
-      userDisambigPatches,
       applyAllPatches,
       llmDisambigPatch,
       meta,
       priorBaseline,
       selectedOptions,
       llmSynthPatch,
-    ]
+    ],
   );
 
   const handleManualMerge = useCallback(
     (sourceProjectIds: string[], targetCanonicalName: string, primaryCategoryId: ITEICategoryId) => {
-      pushManualDisambigPatch(
-        {
-          merges: [
-            {
-              sourceProjectIds,
-              targetCanonicalName,
-              primaryCategoryId,
-              rationale: '用户在项目实体图谱工作台手动确认归并',
-            },
-          ],
-        },
-        `已将 ${sourceProjectIds.length} 个项目实体归并为「${targetCanonicalName}」，工时与三端文本已同步重算。`
+      rebuildFromManualPatches(
+        [
+          ...userDisambigPatches,
+          {
+            merges: [
+              {
+                sourceProjectIds,
+                targetCanonicalName,
+                primaryCategoryId,
+                rationale: '用户在项目台账中手动确认合并',
+              },
+            ],
+          },
+        ],
+        `已将 ${sourceProjectIds.length} 项项目合并为「${targetCanonicalName}」。`,
       );
     },
-    [pushManualDisambigPatch]
+    [userDisambigPatches, rebuildFromManualPatches],
   );
 
   const handleManualRename = useCallback(
     (projectId: string, canonicalName: string, shortCode?: string) => {
-      pushManualDisambigPatch(
-        { renames: [{ projectId, canonicalName, shortCode }] },
-        `已更新项目规范名称为「${canonicalName}」。`
+      rebuildFromManualPatches(
+        [...userDisambigPatches, { renames: [{ projectId, canonicalName, shortCode }] }],
+        `已更新项目名称为「${canonicalName}」。`,
       );
     },
-    [pushManualDisambigPatch]
+    [userDisambigPatches, rebuildFromManualPatches],
   );
 
   const handleManualRecategorize = useCallback(
     (projectId: string, newCategoryId: ITEICategoryId) => {
       const target = ledger?.projects.find((p) => p.projectId === projectId);
       if (!target) return;
-      pushManualDisambigPatch(
-        {
-          merges: [
-            {
-              sourceProjectIds: [projectId],
-              targetCanonicalName: target.canonicalName,
-              shortCode: target.shortCode,
-              primaryCategoryId: newCategoryId,
-              rationale: '用户在工作台手动调整所属业务大类',
-            },
-          ],
-        },
-        `已将「${target.canonicalName}」调整至新业务大类，全表工时自动保持守恒。`
+      rebuildFromManualPatches(
+        [
+          ...userDisambigPatches,
+          {
+            merges: [
+              {
+                sourceProjectIds: [projectId],
+                targetCanonicalName: target.canonicalName,
+                shortCode: target.shortCode,
+                primaryCategoryId: newCategoryId,
+                rationale: '用户在项目台账中调整所属业务类别',
+              },
+            ],
+          },
+        ],
+        `已将「${target.canonicalName}」调整至新业务类别。`,
       );
     },
-    [ledger, pushManualDisambigPatch]
+    [ledger, userDisambigPatches, rebuildFromManualPatches],
   );
+
+  const handleUndoProjectPatch = useCallback(() => {
+    if (userDisambigPatches.length === 0) return;
+    rebuildFromManualPatches(userDisambigPatches.slice(0, -1), '已撤销最近一次项目调整。');
+  }, [userDisambigPatches, rebuildFromManualPatches]);
 
   const handleSelectArbitration = useCallback(
     (arbitrationId: string, optionId: string) => {
@@ -307,7 +431,7 @@ export function App(): JSX.Element {
       });
       setLedger(nextLedger);
     },
-    [bundle, disambiguation, meta, priorBaseline, selectedOptions, llmSynthPatch]
+    [bundle, disambiguation, meta, priorBaseline, selectedOptions, llmSynthPatch],
   );
 
   const handleAcceptAllRecommended = useCallback(() => {
@@ -326,34 +450,66 @@ export function App(): JSX.Element {
       llmSynthesisPatch: llmSynthPatch,
     });
     setLedger(nextLedger);
-    setToastMessage(`已一键应用全部 ${ledger.arbitrations.length} 项推荐裁决。`);
+    setToastMessage(`已采用全部 ${ledger.arbitrations.length} 项推荐核对方案。`);
   }, [bundle, disambiguation, ledger, meta, priorBaseline, llmSynthPatch]);
 
   const handleExportWorkspaceJson = useCallback(() => {
     if (!ledger) return;
-    const snapshot = JSON.stringify({ version: 1, ledger }, null, 2);
+    const snapshot = JSON.stringify(
+      {
+        version: 2,
+        ledger,
+        bundle,
+        baseDisambiguation,
+        disambiguation,
+        selectedOptions,
+        userDisambigPatches,
+      },
+      null,
+      2,
+    );
     const bytes = new TextEncoder().encode(snapshot);
     triggerBrowserDownload(
       bytes,
-      `${ledger.meta.employeeName || '年度总结'}_${ledger.meta.year}_工作区快照.json`,
-      'application/json'
+      `${ledger.meta.employeeName || '年度总结'}_${ledger.meta.year}_工作台快照.json`,
+      'application/json',
     );
-    setToastMessage('已导出工作区快照 JSON，可随时在任意浏览器恢复审阅进度。');
-  }, [ledger]);
+    setToastMessage('已保存工作台快照，可在任意浏览器恢复审阅进度。');
+  }, [ledger, bundle, baseDisambiguation, disambiguation, selectedOptions, userDisambigPatches]);
 
   const handleImportWorkspaceJson = useCallback((jsonText: string) => {
     try {
-      const parsed = JSON.parse(jsonText) as { ledger?: CanonicalAnnualLedger };
+      const parsed = JSON.parse(jsonText) as {
+        version?: number;
+        ledger?: CanonicalAnnualLedger;
+        bundle?: IngestionBundle | null;
+        baseDisambiguation?: DisambiguationResult | null;
+        disambiguation?: DisambiguationResult | null;
+        selectedOptions?: Record<string, string>;
+        userDisambigPatches?: LlmDisambiguationPatch[];
+      };
       if (!parsed?.ledger?.document || !parsed?.ledger?.categories) {
-        setErrorMessage('快照文件格式无效：缺少统一台账结构');
+        setErrorMessage('快照文件缺少年度汇总结构，请检查文件是否完整');
         return;
       }
       setLedger(parsed.ledger);
       setMeta(parsed.ledger.meta);
-      setActiveStep(3);
-      setToastMessage(`已从快照恢复「${parsed.ledger.meta.employeeName}」的年度总结工作台状态。`);
+      if (parsed.bundle && parsed.disambiguation) {
+        setBundle(parsed.bundle);
+        setBaseDisambiguation(parsed.baseDisambiguation ?? parsed.disambiguation);
+        setDisambiguation(parsed.disambiguation);
+        setSelectedOptions(parsed.selectedOptions ?? {});
+        setUserDisambigPatches(parsed.userDisambigPatches ?? []);
+      } else {
+        setBundle(null);
+        setBaseDisambiguation(null);
+        setDisambiguation(null);
+      }
+      setCanvasView('word');
+      setErrorMessage(null);
+      setToastMessage(`已恢复「${parsed.ledger.meta.employeeName || '考核人'}」的工作台进度。`);
     } catch {
-      setErrorMessage('快照 JSON 解析失败，请检查文件格式');
+      setErrorMessage('快照 JSON 格式无效，请确认文件未损坏后重试');
     }
   }, []);
 
@@ -368,9 +524,9 @@ export function App(): JSX.Element {
     setSelectedOptions({});
     setUserDisambigPatches([]);
     setLedger(null);
-    setActiveStep(1);
+    setIsExportOpen(false);
     setErrorMessage(null);
-    setToastMessage('已清空当前工作台，可重新导入其他员工月报。');
+    setToastMessage('已清空工作台。');
   }, []);
 
   const handleTriggerLlmEnhance = useCallback(async () => {
@@ -451,11 +607,12 @@ export function App(): JSX.Element {
           priorBaseline: rebuilt.priorBaseline,
           selectedOptions,
           llmSynthesisPatch: nextSynPatch,
-        })
+        }),
       );
       setLlmStatus('ready');
+      setToastMessage('智能润色已完成并同步更新成稿。');
     } catch (err) {
-      setErrorMessage(err instanceof Error ? `大模型增强调用失败（${err.message}）` : '大模型增强调用失败');
+      setErrorMessage(err instanceof Error ? `智能润色调用失败（${err.message}）` : '智能润色调用失败');
       setLlmStatus('offline');
     }
   }, [
@@ -480,7 +637,7 @@ export function App(): JSX.Element {
         const nextSegments = { ...prev.document.categorySegments };
         for (const cat of ITEI_CATEGORIES) {
           nextSegments[cat.id] = (nextSegments[cat.id] ?? []).map((seg) =>
-            seg.segmentId === segmentId ? { ...seg, ...patch } : seg
+            seg.segmentId === segmentId ? { ...seg, ...patch } : seg,
           );
         }
         return {
@@ -492,7 +649,7 @@ export function App(): JSX.Element {
         };
       });
     },
-    []
+    [],
   );
 
   const handleUpdateDocField = useCallback((field: EditableDocField, value: string) => {
@@ -514,7 +671,7 @@ export function App(): JSX.Element {
       const nextSegments = { ...prev.document.categorySegments };
       for (const cat of ITEI_CATEGORIES) {
         nextSegments[cat.id] = (nextSegments[cat.id] ?? []).map((seg) =>
-          seg.mode === 'pending' ? { ...seg, mode: 'accepted' } : seg
+          seg.mode === 'pending' ? { ...seg, mode: 'accepted' } : seg,
         );
       }
       return {
@@ -525,21 +682,11 @@ export function App(): JSX.Element {
         },
       };
     });
-    setToastMessage('已将全部段落标记为已审阅接受状态。');
+    setToastMessage('已将全部段落标记为已审阅。');
   }, []);
 
-  const categoriesSummary = useMemo(() => {
-    if (!ledger) return [];
-    return ITEI_CATEGORIES.map((c) => ({
-      categoryId: c.id,
-      name: c.name,
-      reportedDays: ledger.categories[c.id].reportedDaysSum,
-      reconciledDays: ledger.categories[c.id].reconciledDays,
-    }));
-  }, [ledger]);
-
   const baseFileStem = ledger
-    ? `${ledger.meta.employeeName}${ledger.meta.year}年度`
+    ? `${ledger.meta.employeeName || '考核人'}${ledger.meta.year}年度`
     : '仪综所年度总结';
 
   const handleExportXlsx = useCallback(async () => {
@@ -550,9 +697,9 @@ export function App(): JSX.Element {
       triggerBrowserDownload(
         bytes,
         '年度总结.xlsx',
-        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       );
-      setToastMessage('已生成并触发下载：年度总结.xlsx（含 4 张工作表与原生公式）');
+      setToastMessage('导出完成：年度总结.xlsx');
     } finally {
       setBusyExport(null);
     }
@@ -566,9 +713,9 @@ export function App(): JSX.Element {
       triggerBrowserDownload(
         bytes,
         `${baseFileStem}年终总结_正式清稿.docx`,
-        'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
       );
-      setToastMessage(`已生成并触发下载：${baseFileStem}年终总结_正式清稿.docx`);
+      setToastMessage(`导出完成：${baseFileStem}年终总结_正式清稿.docx`);
     } finally {
       setBusyExport(null);
     }
@@ -582,9 +729,9 @@ export function App(): JSX.Element {
       triggerBrowserDownload(
         bytes,
         `${baseFileStem}年终总结_修订溯源版.docx`,
-        'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
       );
-      setToastMessage(`已生成并触发下载：${baseFileStem}年终总结_修订溯源版.docx（含 Word 原生修订与跨月出处批注）`);
+      setToastMessage(`导出完成：${baseFileStem}年终总结_修订溯源版.docx`);
     } finally {
       setBusyExport(null);
     }
@@ -598,9 +745,9 @@ export function App(): JSX.Element {
       triggerBrowserDownload(
         bytes,
         `${baseFileStem}述职报告.pptx`,
-        'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+        'application/vnd.openxmlformats-officedocument.presentationml.presentation',
       );
-      setToastMessage(`已生成并触发下载：${baseFileStem}述职报告.pptx（仪综所 16:9 品牌母版）`);
+      setToastMessage(`导出完成：${baseFileStem}述职报告.pptx`);
     } finally {
       setBusyExport(null);
     }
@@ -623,7 +770,7 @@ export function App(): JSX.Element {
       zip.file(`${baseFileStem}述职报告.pptx`, pptxBytes);
       const zipBytes = await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
       triggerBrowserDownload(zipBytes, `${baseFileStem}年度总结四件套.zip`, 'application/zip');
-      setToastMessage(`已打包下载四件套归档：${baseFileStem}年度总结四件套.zip`);
+      setToastMessage(`导出完成：${baseFileStem}年度总结四件套.zip`);
     } finally {
       setBusyExport(null);
     }
@@ -632,129 +779,178 @@ export function App(): JSX.Element {
   return (
     <div className="itei-app-shell">
       <AppHeader
-        activeStep={activeStep}
-        onStepChange={setActiveStep}
-        canEnterStep2={ledger !== null}
-        canEnterStep3={ledger !== null}
+        ledger={ledger}
+        theme={theme}
+        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         llmStatus={llmStatus}
         onTriggerLlmEnhance={llmStatus === 'ready' ? handleTriggerLlmEnhance : undefined}
+        onExportWorkspaceJson={handleExportWorkspaceJson}
+        isExportOpen={isExportOpen}
+        onToggleExport={() => setIsExportOpen((v) => !v)}
+        onExportXlsx={handleExportXlsx}
+        onExportCleanDocx={handleExportCleanDocx}
+        onExportTrackChangesDocx={handleExportTrackDocx}
+        onExportPptx={handleExportPptx}
+        onExportAllZip={handleExportAllZip}
+        busyExport={busyExport}
       />
 
-      <main className="itei-main">
-        {toastMessage && (
-          <div className="itei-toast" role="status">
-            <span>{toastMessage}</span>
-            <button type="button" className="itei-btn" onClick={() => setToastMessage(null)}>
-              关闭提示
-            </button>
-          </div>
-        )}
+      {errorMessage ? (
+        <div className="itei-notice-bar itei-notice-error" role="alert">
+          <span className="itei-notice-text">
+            <IconAlertCircle size={16} stroke={2} aria-hidden="true" />
+            <span>错误：{errorMessage}</span>
+          </span>
+          <button
+            type="button"
+            className="itei-icon-btn"
+            aria-label="关闭错误提示"
+            onClick={() => setErrorMessage(null)}
+          >
+            <IconX size={15} stroke={2} aria-hidden="true" />
+          </button>
+        </div>
+      ) : null}
 
-        {errorMessage && (
-          <div className="itei-card" role="alert">
-            <strong>错误：{errorMessage}</strong>
-          </div>
-        )}
+      {toastMessage ? (
+        <div className="itei-notice-bar itei-notice-info" role="status">
+          <span>{toastMessage}</span>
+          <button
+            type="button"
+            className="itei-icon-btn"
+            aria-label="关闭状态提示"
+            onClick={() => setToastMessage(null)}
+          >
+            <IconX size={15} stroke={2} aria-hidden="true" />
+          </button>
+        </div>
+      ) : null}
 
-        {activeStep === 1 && (
-          <>
-            <OnlineMonthlyEntryPanel
-              defaultYear={meta.year}
-              defaultEmployeeName={meta.employeeName}
-              hasActiveData={ledger !== null}
-              onAddGeneratedMonthly={(file) => void handleUploadMonthly([file])}
-              onExportWorkspaceJson={handleExportWorkspaceJson}
-              onImportWorkspaceJson={handleImportWorkspaceJson}
-              onResetWorkspace={handleResetWorkspace}
-            />
-            <StepUploadAndMeta
-              files={monthlyFiles}
-              priorFileName={priorFileName}
-              meta={meta}
-              bundle={bundle}
-              onUploadMonthly={(files) => void handleUploadMonthly(files)}
-              onUploadPriorDocx={(name, buf) => void handleUploadPriorDocx(name, buf)}
-              onLoadDemoSample={() => void handleLoadDemoSample()}
-              onChangeMeta={handleChangeMeta}
-              onProceed={() => setActiveStep(2)}
-              isProcessing={isProcessing}
-            />
-          </>
-        )}
+      {!ledger ? (
+        <EmptyImportLanding
+          defaultYear={meta.year}
+          priorFileName={priorFileName}
+          isProcessing={isProcessing}
+          onUploadMonthly={(files) => void handleUploadMonthly(files)}
+          onUploadPriorDocx={(name, buf) => void handleUploadPriorDocx(name, buf)}
+          onLoadDemoSample={() => void handleLoadDemoSample()}
+          onImportWorkspaceJson={handleImportWorkspaceJson}
+        />
+      ) : (
+        <div className="itei-workbench">
+          <WorkbenchSidebar
+            activeTab={sidebarTab}
+            onTabChange={setSidebarTab}
+            ledger={ledger}
+            bundle={bundle}
+            monthlyFiles={monthlyFiles}
+            priorFileName={priorFileName}
+            meta={meta}
+            canMutateDisambiguation={bundle !== null && disambiguation !== null}
+            canUndoProjectPatch={userDisambigPatches.length > 0}
+            onUploadMonthly={(files) => void handleUploadMonthly(files)}
+            onRemoveMonthlyFile={(idx) => void handleRemoveMonthlyFile(idx)}
+            onUploadPriorDocx={(name, buf) => void handleUploadPriorDocx(name, buf)}
+            onChangeMeta={handleChangeMeta}
+            onSelectArbitration={handleSelectArbitration}
+            onAcceptAllRecommended={handleAcceptAllRecommended}
+            onManualMerge={handleManualMerge}
+            onManualRename={handleManualRename}
+            onManualRecategorize={handleManualRecategorize}
+            onUndoProjectPatch={handleUndoProjectPatch}
+            onImportWorkspaceJson={handleImportWorkspaceJson}
+            onResetWorkspace={handleResetWorkspace}
+          />
 
-        {activeStep === 2 && ledger && (
-          <div>
-            <div className="itei-toolbar-row">
-              <div className="itei-toolbar-actions">
+          <main className="itei-canvas" aria-label="年度成稿主工作区">
+            <div className="itei-canvas-bar">
+              <div className="itei-canvas-tabs" role="tablist" aria-label="成稿视图切换">
                 <button
                   type="button"
-                  className={step2View === 'arbitration' ? 'itei-btn-primary' : 'itei-btn'}
-                  onClick={() => setStep2View('arbitration')}
+                  role="tab"
+                  aria-selected={canvasView === 'word'}
+                  className={`itei-canvas-tab ${canvasView === 'word' ? 'is-active' : ''}`.trim()}
+                  onClick={() => setCanvasView('word')}
                 >
-                  02-A 异常工时与低置信度仲裁卡（{ledger.arbitrations.length} 项）
+                  <IconFileWord size={16} stroke={2} aria-hidden="true" />
+                  <span>考核表</span>
                 </button>
+
                 <button
                   type="button"
-                  className={step2View === 'graph' ? 'itei-btn-primary' : 'itei-btn'}
-                  onClick={() => setStep2View('graph')}
+                  role="tab"
+                  aria-selected={canvasView === 'excel'}
+                  className={`itei-canvas-tab ${canvasView === 'excel' ? 'is-active' : ''}`.trim()}
+                  onClick={() => setCanvasView('excel')}
                 >
-                  02-B 项目实体图谱与手工合拆改名台（{ledger.projects.length} 项）
+                  <IconFileSpreadsheet size={16} stroke={2} aria-hidden="true" />
+                  <span>Excel 台账</span>
+                </button>
+
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={canvasView === 'pptx'}
+                  className={`itei-canvas-tab ${canvasView === 'pptx' ? 'is-active' : ''}`.trim()}
+                  onClick={() => setCanvasView('pptx')}
+                >
+                  <IconPresentation size={16} stroke={2} aria-hidden="true" />
+                  <span>述职 PPT</span>
                 </button>
               </div>
-              <button
-                type="button"
-                className="itei-btn-primary"
-                onClick={() => setActiveStep(3)}
-              >
-                进入修订溯源预览与三端导出
-              </button>
+
+              <div className="itei-canvas-tools">
+                {ledger.document.lintFixesApplied.length > 0 ? (
+                  <span className="itei-caption">
+                    规范校对已处理 {ledger.document.lintFixesApplied.length} 处
+                  </span>
+                ) : null}
+
+                {canvasView === 'word' ? (
+                  <>
+                    <button
+                      type="button"
+                      className="itei-btn-ghost itei-btn-xs"
+                      onClick={handleAcceptAllRevisions}
+                    >
+                      <IconChecks size={14} stroke={2} aria-hidden="true" />
+                      <span>全部标为已审阅</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="itei-btn itei-btn-xs"
+                      aria-pressed={inspectorOpen}
+                      onClick={() => setInspectorOpen((v) => !v)}
+                    >
+                      <IconLayoutSidebarRight size={14} stroke={2} aria-hidden="true" />
+                      <span>{inspectorOpen ? '收起出处栏' : '展开出处栏'}</span>
+                    </button>
+                  </>
+                ) : null}
+              </div>
             </div>
 
-            {step2View === 'arbitration' ? (
-              <StepArbitrationDesk
-                arbitrations={ledger.arbitrations}
-                categoriesSummary={categoriesSummary}
-                totalAnnualDays={ledger.totalAnnualDays}
-                onSelectOption={handleSelectArbitration}
-                onAcceptAllRecommended={handleAcceptAllRecommended}
-                onBack={() => setActiveStep(1)}
-                onProceedToPreview={() => setActiveStep(3)}
-              />
-            ) : (
-              <ProjectGraphWorkbench
-                projects={ledger.projects}
-                onManualMerge={handleManualMerge}
-                onManualRename={handleManualRename}
-                onManualRecategorize={handleManualRecategorize}
-              />
-            )}
-          </div>
-        )}
-
-        {activeStep === 3 && ledger && (
-          <StepRevisionPreview
-            ledger={ledger}
-            onUpdateSegment={handleUpdateSegment}
-            onUpdateDocField={handleUpdateDocField}
-            onAcceptAllRevisions={handleAcceptAllRevisions}
-            onBack={() => setActiveStep(2)}
-            toolbarSlot={
-              <ExportToolbar
+            {canvasView === 'word' ? (
+              <AssessmentWordView
                 ledger={ledger}
-                onExportXlsx={handleExportXlsx}
-                onExportCleanDocx={handleExportCleanDocx}
-                onExportTrackChangesDocx={handleExportTrackDocx}
-                onExportPptx={handleExportPptx}
-                onExportAllZip={handleExportAllZip}
-                busyTarget={busyExport}
+                inspectorOpen={inspectorOpen}
+                onUpdateSegment={handleUpdateSegment}
+                onUpdateDocField={handleUpdateDocField}
               />
-            }
-          />
-        )}
-      </main>
+            ) : canvasView === 'excel' ? (
+              <ExcelLedgerInlinePreview ledger={ledger} />
+            ) : (
+              <PptxDeckInlinePreview ledger={ledger} />
+            )}
+          </main>
+        </div>
+      )}
 
       <footer className="itei-footer">
-        机械工业仪器仪表综合技术经济研究所（ITEI） · 年度总结自动归并与三端（XLSX / DOCX / PPTX）同源生成工作台
+        <span className="itei-footer-deco" aria-hidden="true" />
+        <span className="itei-footer-item">{meta.year} 年度</span>
+        <span className="itei-footer-item">机械工业仪器仪表综合技术经济研究所（ITEI）</span>
+        <span className="itei-footer-item itei-footer-right">本地浏览器安全处理</span>
       </footer>
     </div>
   );
