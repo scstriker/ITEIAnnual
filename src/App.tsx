@@ -91,8 +91,8 @@ export function App(): JSX.Element {
     if (!__ITEI_CANVAS_STANDALONE__) fetch('./api/annual/health')
       .then(async (res) => {
         if (!res.ok) return;
-        const data = (await res.json()) as { llmConfigured?: boolean };
-        if (!cancelled && data.llmConfigured) {
+        const data = (await res.json()) as { llmConfigured?: boolean; activeProvider?: string };
+        if (!cancelled && (data.llmConfigured || (data.activeProvider && data.activeProvider !== 'offline-deterministic'))) {
           setLlmStatus('ready');
         }
       })

@@ -11,7 +11,9 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "generate:sample": "tsx scripts/generate-chenshi-2026-bundle.ts",
-    "integrate:iteinav": "node scripts/integrate-into-iteinav.mjs"
+    "integrate:iteinav": "node scripts/integrate-into-iteinav.mjs",
+    "deploy": "npm run build && npx --yes wrangler@4 deploy",
+    "dry-run": "npm run build && npx --yes wrangler@4 deploy --dry-run --outdir dist-check"
   },
   "dependencies": {
     "@tabler/icons-react": "^3.26.0",

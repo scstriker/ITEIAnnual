@@ -1,38 +1,93 @@
-name: Deploy ITEIAnnual to Cloudflare Workers
+# 自动部署 ITEIAnnual 至 Cloudflare Workers 自定义子域名 https://annual.sensor-cloud.org
+#
+# 对齐 scstriker/mdes-platform 与 scstriker/ITEIPPT 生产流水线约定：
+# 1. 仓库机密（GitHub Settings -> Secrets and variables -> Actions -> New repository secret）：
+#    - CLOUDFLARE_API_TOKEN  （必填）权限要求：
+#        * Account -> Workers Scripts: Edit
+#        * Zone (sensor-cloud.org) -> Workers Routes: Edit, DNS: Edit（custom_domain 自动建解析与证书所需）
+#    - CLOUDFLARE_ACCOUNT_ID （选填）不填时自动通过 /client/v4/accounts 接口发现（规避账号级令牌无 /memberships 权限问题）
+# 2. LLM 密钥（首次部署后执行一次 `npx wrangler secret put GEMINI_API_KEY`，不经 GitHub 传递更安全；未配时自动降级前端确定性引擎）
+
+name: Deploy to annual.sensor-cloud.org
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: deploy-itei-annual-cloudflare
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
 jobs:
-  verify-and-deploy:
+  deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      APP_ORIGIN: https://annual.sensor-cloud.org
+      WRANGLER_SEND_METRICS: "false"
+
     steps:
+      - name: Check Cloudflare credentials & resolve Account ID
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::缺少仓库机密 CLOUDFLARE_API_TOKEN（Settings -> Secrets and variables -> Actions）"
+            exit 1
+          fi
+          if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            ids=$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" https://api.cloudflare.com/client/v4/accounts | jq -r '.result[].id')
+            if [ "$(printf '%s\n' "$ids" | grep -c .)" != "1" ]; then
+              echo "::error::令牌可访问账号不唯一，请在仓库 Secrets 中显式添加 CLOUDFLARE_ACCOUNT_ID"
+              exit 1
+            fi
+            echo "::add-mask::$ids"
+            echo "CLOUDFLARE_ACCOUNT_ID=$ids" >> "$GITHUB_ENV"
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
-          cache: 'npm'
+          node-version: 22
+          cache: npm
 
       - name: Install dependencies
         run: npm ci
 
-      - name: Typecheck & Run TDD Acceptance Suite
+      - name: Typecheck & TDD Acceptance Gate
         run: |
           npm run typecheck
           npm test
 
-      - name: Build static assets (standalone & ITEINav /annual/ subpath)
+      - name: Build SPA static assets
         run: |
           npm run build
-          npm run build:iteinav
+          test ! -e dist/404.html
 
-      - name: Deploy Cloudflare Worker
-        if: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: npx wrangler deploy
+      - name: Deploy Worker & bind annual.sensor-cloud.org custom domain
+        run: npx --yes wrangler@4 deploy
+
+      - name: Edge Smoke Verification (annual.sensor-cloud.org)
+        run: |
+          for i in $(seq 1 20); do
+            code=$(curl -s -o /tmp/health_resp.txt -w "%{http_code}" "$APP_ORIGIN/api/annual/health" || echo "000")
+            if [ "$code" = "200" ] && jq -e '.ok == true and .service == "itei-annual-worker"' /tmp/health_resp.txt >/dev/null 2>&1; then
+              echo "annual.sensor-cloud.org 已就绪（HTTP 200 健康探针通过）"
+              exit 0
+            fi
+            if [ "$code" = "302" ] || [ "$code" = "303" ]; then
+              echo "annual.sensor-cloud.org 已就绪并受 Cloudflare Zero Trust Access 保护（HTTP $code 登录重定向正常）"
+              exit 0
+            fi
+            sleep 4
+          done
+          echo "::error::$APP_ORIGIN 在 80 秒内未通过边缘探活（最后状态码: $code）"
+          cat /tmp/health_resp.txt || true
+          exit 1

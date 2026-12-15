@@ -183,6 +183,7 @@ export function createAnnualApiRouter(options: AnnualRouterOptions = {}): Hono<a
         service: 'itei-annual-worker',
         provider: activeProvider,
         activeProvider,
+        llmConfigured: activeProvider !== 'offline-deterministic',
         providers,
         auth: {
           cloudflareAccessConfigured: cfAccessConfigured,
