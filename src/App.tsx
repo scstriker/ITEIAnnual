@@ -34,7 +34,26 @@ import {
   recomputeLedgerWithArbitrations,
   runAnnualSynthesisPipeline,
 } from './core/pipeline';
-import { applyLlmDisambiguationPatch } from './core/disambiguate';
+import {
+  applyLlmDisambiguationPatch,
+  resolveClusterProjectId,
+} from './core/disambiguate';
+import { parsePriorAnnualDocx } from './core/priorDocxParser';
+import {
+  broadcastAccountSync,
+  getTabSenderId,
+  loadAccountWorkspaceState,
+  normalizeAccountScope,
+  purgeAccountWorkspaceState,
+  resolveAnnualApiUrl,
+  saveAccountWorkspaceState,
+  subscribeAccountSync,
+  type AccountSyncEvent,
+  type PersistedAccountState,
+  type PersistedMonthInlineDraft,
+  type PersistedPartitionRecord,
+  type PersistedSegmentOverride,
+} from './core/accountStore';
 import { loadBuiltinDemoMonthlyFiles } from './core/demoDataset';
 import { exportAnnualXlsx } from './exporters/xlsxExporter';
 import { exportAnnualDocx } from './exporters/docxExporter';
@@ -50,12 +69,20 @@ import { AssessmentWordView, type EditableDocField } from './ui/AssessmentWordVi
 import { ExcelLedgerInlinePreview, PptxDeckInlinePreview } from './ui/SlideAndLedgerPreview';
 
 type CanvasView = 'word' | 'excel' | 'pptx';
-type SegmentOverridePatch = Partial<Pick<RevisionSegment, 'mode' | 'customText'>>;
+type SegmentOverridePatch = PersistedSegmentOverride;
 
 const DEFAULT_YEAR = 2026;
 const MAX_OFFICE_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_SNAPSHOT_JSON_BYTES = 15 * 1024 * 1024;
 const ACTIVE_SUBJECT_STORAGE_KEY = 'itei-annual-active-subject';
+const AUTO_SAVE_DEBOUNCE_MS = 180;
+
+interface AsyncGuardPayload {
+  accountEpoch: number;
+  workspaceEpoch: number;
+  accountScope: string | null;
+  partitionKey: string | null;
+}
 
 interface SavedPartitionWorkspace {
   key: string;
@@ -79,6 +106,7 @@ interface SavedPartitionWorkspace {
   llmSynthPatch: LlmSynthesisPatch | null;
   docFieldOverrides: Partial<Record<EditableDocField, string>>;
   segmentOverrides: Record<string, SegmentOverridePatch>;
+  draftsByMonth: Record<number, PersistedMonthInlineDraft>;
   ledger: CanonicalAnnualLedger | null;
 }
 
@@ -139,6 +167,17 @@ function getSegmentOverrideKey(seg: Pick<RevisionSegment, 'segmentId' | 'project
   return seg.projectId ? `proj:${seg.projectId}` : seg.segmentId;
 }
 
+function applyPatchToRevisionSegment(
+  seg: RevisionSegment,
+  patch: SegmentOverridePatch,
+): RevisionSegment {
+  return {
+    ...seg,
+    ...(patch.mode !== undefined ? { mode: patch.mode } : {}),
+    ...(patch.customText !== undefined ? { customText: patch.customText } : {}),
+  };
+}
+
 function applyUserDocumentOverrides(
   baseLedger: CanonicalAnnualLedger,
   docOverrides: Partial<Record<EditableDocField, string>>,
@@ -157,14 +196,62 @@ function applyUserDocumentOverrides(
   }
 
   if (hasSegOverrides) {
+    const projById = new Map(baseLedger.projects.map((p) => [p.projectId, p]));
+    const overrideEntries = Object.entries(segOverrides);
     const nextCategorySegments = { ...nextDoc.categorySegments };
     for (const cat of ITEI_CATEGORIES) {
       const list = nextCategorySegments[cat.id];
       if (!list || list.length === 0) continue;
       nextCategorySegments[cat.id] = list.map((seg) => {
         const key = getSegmentOverrideKey(seg);
-        const patch = segOverrides[key] ?? segOverrides[seg.segmentId];
-        return patch ? { ...seg, ...patch } : seg;
+        let patch: SegmentOverridePatch | undefined =
+          segOverrides[key] ?? segOverrides[seg.segmentId];
+
+        if (!patch && seg.projectId) {
+          const segSpanSet = new Set(seg.provenance.map((p) => p.spanId).filter(Boolean));
+          const linkedProj = projById.get(seg.projectId);
+          for (const sid of linkedProj?.allSourceSpanIds ?? []) {
+            if (sid) segSpanSet.add(sid);
+          }
+
+          if (segSpanSet.size > 0) {
+            let bestOverlap = 0;
+            let bestPatch: SegmentOverridePatch | undefined;
+            for (const [ovKey, cand] of overrideEntries) {
+              if (ovKey.endsWith('-general') || !cand.anchorSpanIds || cand.anchorSpanIds.length === 0) {
+                continue;
+              }
+              let overlap = 0;
+              for (const anchorId of cand.anchorSpanIds) {
+                if (segSpanSet.has(anchorId)) {
+                  overlap += 1;
+                }
+              }
+              if (overlap > bestOverlap) {
+                bestOverlap = overlap;
+                bestPatch = cand;
+              }
+            }
+            if (bestOverlap > 0 && bestPatch) {
+              patch = bestPatch;
+            }
+          }
+
+          if (!patch && linkedProj) {
+            for (const [ovKey, cand] of overrideEntries) {
+              if (ovKey.endsWith('-general') || !cand.canonicalName) continue;
+              if (
+                cand.canonicalName === linkedProj.canonicalName ||
+                linkedProj.aliases.includes(cand.canonicalName)
+              ) {
+                patch = cand;
+                break;
+              }
+            }
+          }
+        }
+
+        return patch ? applyPatchToRevisionSegment(seg, patch) : seg;
       });
     }
     nextDoc.categorySegments = nextCategorySegments;
@@ -179,13 +266,18 @@ function applyUserDocumentOverrides(
 function extractSegmentOverridesFromLedger(
   sourceLedger: CanonicalAnnualLedger,
 ): Record<string, SegmentOverridePatch> {
+  const projById = new Map((sourceLedger.projects ?? []).map((p) => [p.projectId, p]));
   const extracted: Record<string, SegmentOverridePatch> = {};
   for (const cat of ITEI_CATEGORIES) {
     for (const seg of sourceLedger.document.categorySegments[cat.id] ?? []) {
       if (seg.mode === 'custom' || seg.mode === 'concise' || seg.mode === 'reverted') {
+        const anchorSpanIds = seg.provenance.map((p) => p.spanId).filter(Boolean);
+        const canonicalName = seg.projectId ? projById.get(seg.projectId)?.canonicalName : undefined;
         const patch: SegmentOverridePatch = {
           mode: seg.mode,
           ...(seg.customText !== undefined ? { customText: seg.customText } : {}),
+          ...(anchorSpanIds.length > 0 ? { anchorSpanIds } : {}),
+          ...(canonicalName ? { canonicalName } : {}),
         };
         extracted[getSegmentOverrideKey(seg)] = patch;
         extracted[seg.segmentId] = patch;
@@ -193,6 +285,118 @@ function extractSegmentOverridesFromLedger(
     }
   }
   return extracted;
+}
+
+function toPersistedPartitionRecord(
+  ws: SavedPartitionWorkspace,
+  updatedAt: number,
+): PersistedPartitionRecord {
+  return {
+    key: ws.key,
+    label: ws.label,
+    employeeName: ws.employeeName,
+    year: ws.year,
+    yearLocked: ws.yearLocked,
+    seedReports: ws.seedReports,
+    monthlyFiles: ws.monthlyFiles,
+    filesByMonth: ws.filesByMonth,
+    priorFileName: ws.priorFileName,
+    priorBuffer: ws.priorBuffer,
+    priorBaseline: ws.priorBaseline,
+    meta: ws.meta,
+    bundle: ws.bundle,
+    baseDisambiguation: ws.baseDisambiguation,
+    disambiguation: ws.disambiguation,
+    selectedOptions: ws.selectedOptions,
+    userDisambigPatches: ws.userDisambigPatches,
+    llmDisambigPatch: ws.llmDisambigPatch,
+    llmSynthPatch: ws.llmSynthPatch,
+    docFieldOverrides: { ...ws.docFieldOverrides },
+    segmentOverrides: ws.segmentOverrides,
+    draftsByMonth: ws.draftsByMonth ?? {},
+    ledger: ws.ledger,
+    updatedAt,
+  };
+}
+
+function fromPersistedPartitionRecord(rec: PersistedPartitionRecord): SavedPartitionWorkspace {
+  return {
+    key: rec.key,
+    label: rec.label,
+    employeeName: rec.employeeName,
+    year: rec.year,
+    yearLocked: Boolean(rec.yearLocked),
+    seedReports: rec.seedReports ?? [],
+    monthlyFiles: rec.monthlyFiles ?? [],
+    filesByMonth: rec.filesByMonth ?? {},
+    priorFileName: rec.priorFileName ?? null,
+    priorBuffer: rec.priorBuffer ?? null,
+    priorBaseline: rec.priorBaseline ?? null,
+    meta: rec.meta ?? createDefaultMeta(rec.year || DEFAULT_YEAR),
+    bundle: rec.bundle ?? null,
+    baseDisambiguation: rec.baseDisambiguation ?? null,
+    disambiguation: rec.disambiguation ?? null,
+    selectedOptions: rec.selectedOptions ?? {},
+    userDisambigPatches: rec.userDisambigPatches ?? [],
+    llmDisambigPatch: rec.llmDisambigPatch ?? null,
+    llmSynthPatch: rec.llmSynthPatch ?? null,
+    docFieldOverrides: (rec.docFieldOverrides ?? {}) as Partial<Record<EditableDocField, string>>,
+    segmentOverrides: rec.segmentOverrides ?? {},
+    draftsByMonth: rec.draftsByMonth ?? {},
+    ledger: rec.ledger ?? null,
+  };
+}
+
+function resolvePatchAgainstClusters(
+  clusters: DisambiguationResult['clusters'],
+  patch: LlmDisambiguationPatch,
+): LlmDisambiguationPatch {
+  const resolvedMerges = patch.merges?.map((m) => {
+    const extra = m as {
+      anchorSpanIds?: string[];
+      sourceAnchorSpanIds?: Record<string, string[]>;
+      canonicalName?: string;
+    };
+    const resolvedSourceIds = m.sourceProjectIds.map((sid) => {
+      const perSource =
+        extra.sourceAnchorSpanIds?.[sid] ??
+        (m.sourceProjectIds.length === 1 ? extra.anchorSpanIds : undefined);
+      return (
+        resolveClusterProjectId(clusters, {
+          projectId: sid,
+          anchorSpanIds: perSource,
+          canonicalName: m.sourceProjectIds.length === 1 ? extra.canonicalName : undefined,
+        }) ?? sid
+      );
+    });
+    return {
+      ...m,
+      sourceProjectIds: resolvedSourceIds,
+    };
+  });
+
+  const resolvedRenames = patch.renames?.map((r) => {
+    const extra = r as {
+      anchorSpanIds?: string[];
+      previousCanonicalName?: string;
+    };
+    const resolvedId =
+      resolveClusterProjectId(clusters, {
+        projectId: r.projectId,
+        anchorSpanIds: extra.anchorSpanIds,
+        canonicalName: extra.previousCanonicalName,
+      }) ?? r.projectId;
+    return {
+      ...r,
+      projectId: resolvedId,
+    };
+  });
+
+  return {
+    ...patch,
+    ...(resolvedMerges ? { merges: resolvedMerges } : {}),
+    ...(resolvedRenames ? { renames: resolvedRenames } : {}),
+  };
 }
 
 function synthesizeSeedReportsFromLegacyLedger(
@@ -363,6 +567,11 @@ export function App(): JSX.Element {
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(true);
   const [isExportOpen, setIsExportOpen] = useState<boolean>(false);
 
+  const initialScope =
+    __ITEI_CANVAS_STANDALONE__ || !shouldProbeWorkerApi() ? 'local-offline' : null;
+  const [accountScope, setAccountScope] = useState<string | null>(initialScope);
+  const [hydratedScope, setHydratedScope] = useState<string | null>(null);
+
   const [activePartitionKey, setActivePartitionKey] = useState<string | null>(null);
   const [partitionsByKey, setPartitionsByKey] = useState<Record<string, SavedPartitionWorkspace>>(
     {},
@@ -389,6 +598,12 @@ export function App(): JSX.Element {
   const [segmentOverrides, setSegmentOverrides] = useState<Record<string, SegmentOverridePatch>>(
     {},
   );
+  const [activeDraftsByMonth, setActiveDraftsByMonth] = useState<
+    Record<number, PersistedMonthInlineDraft>
+  >({});
+  const [landingDraftsByMonth, setLandingDraftsByMonth] = useState<
+    Record<number, PersistedMonthInlineDraft>
+  >({});
   const [ledger, setLedger] = useState<CanonicalAnnualLedger | null>(null);
 
   const [viewer, setViewer] = useState<AppHeaderViewer | null>(null);
@@ -398,11 +613,88 @@ export function App(): JSX.Element {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
+  const accountScopeRef = useRef<string | null>(initialScope);
+  const hydratedScopeRef = useRef<string | null>(null);
+  const accountEpochRef = useRef<number>(0);
   const workspaceEpochRef = useRef<number>(0);
+  const userMutationSeqRef = useRef<number>(0);
   const viewerSubjectRef = useRef<string | null>(null);
+  const isExplicitlyUnauthenticatedRef = useRef<boolean>(false);
+  const activePartitionKeyRef = useRef<string | null>(null);
+  const activeDraftsByMonthRef = useRef<Record<number, PersistedMonthInlineDraft>>({});
+  const isApplyingHydrationRef = useRef<boolean>(false);
+  const isProcessingRef = useRef<boolean>(false);
+  const lastSavedAtRef = useRef<number>(0);
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSaveFlushRef = useRef<(() => void) | null>(null);
+  const prevHydratedScopeTrackerRef = useRef<string | null>(null);
+
+  isProcessingRef.current = isProcessing;
+
+  const cancelPendingAutoSave = useCallback(() => {
+    if (saveTimerRef.current !== null) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    pendingSaveFlushRef.current = null;
+  }, []);
+
+  const updateActiveDraftsByMonth = useCallback(
+    (updater: React.SetStateAction<Record<number, PersistedMonthInlineDraft>>) => {
+      userMutationSeqRef.current += 1;
+      const next =
+        typeof updater === 'function' ? updater(activeDraftsByMonthRef.current) : updater;
+      activeDraftsByMonthRef.current = next;
+      setActiveDraftsByMonth(next);
+    },
+    [],
+  );
+
+  const updateLandingDraftsByMonth = useCallback(
+    (updater: React.SetStateAction<Record<number, PersistedMonthInlineDraft>>) => {
+      userMutationSeqRef.current += 1;
+      setLandingDraftsByMonth(updater);
+    },
+    [],
+  );
+
+  const captureGuardToken = useCallback((): string => {
+    userMutationSeqRef.current += 1;
+    const payload: AsyncGuardPayload = {
+      accountEpoch: accountEpochRef.current,
+      workspaceEpoch: workspaceEpochRef.current,
+      accountScope: accountScopeRef.current,
+      partitionKey: activePartitionKeyRef.current,
+    };
+    return JSON.stringify(payload);
+  }, []);
+
+  const isGuardTokenValid = useCallback((guardToken?: string): boolean => {
+    if (guardToken === undefined) return true;
+    try {
+      const parsed = JSON.parse(guardToken) as AsyncGuardPayload;
+      if (parsed.accountEpoch !== accountEpochRef.current) return false;
+      if (parsed.workspaceEpoch !== workspaceEpochRef.current) return false;
+      if (parsed.accountScope !== null && accountScopeRef.current !== parsed.accountScope) {
+        return false;
+      }
+      if (
+        parsed.accountScope === null &&
+        accountScopeRef.current === null &&
+        isExplicitlyUnauthenticatedRef.current
+      ) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
 
   const clearWorkspaceStateInternal = useCallback(() => {
     workspaceEpochRef.current += 1;
+    activePartitionKeyRef.current = null;
+    activeDraftsByMonthRef.current = {};
     setActivePartitionKey(null);
     setPartitionsByKey({});
     setYearLocked(false);
@@ -422,6 +714,8 @@ export function App(): JSX.Element {
     setLlmSynthPatch(null);
     setDocFieldOverrides({});
     setSegmentOverrides({});
+    setActiveDraftsByMonth({});
+    setLandingDraftsByMonth({});
     setLedger(null);
     setSidebarTab('data');
     setCanvasView('word');
@@ -453,9 +747,34 @@ export function App(): JSX.Element {
     let cancelled = false;
 
     const probeHealth = () => {
-      fetch('./api/annual/health')
+      fetch(resolveAnnualApiUrl('/health'))
         .then(async (res) => {
-          if (!res.ok || cancelled) return;
+          if (cancelled) return;
+          if (!res.ok) {
+            if (res.status === 401 || res.status === 403) {
+              cancelPendingAutoSave();
+              isExplicitlyUnauthenticatedRef.current = true;
+              accountEpochRef.current += 1;
+              userMutationSeqRef.current = 0;
+              viewerSubjectRef.current = null;
+              accountScopeRef.current = null;
+              hydratedScopeRef.current = null;
+              try {
+                window.sessionStorage?.removeItem(ACTIVE_SUBJECT_STORAGE_KEY);
+              } catch {
+                // ignore sessionStorage errors
+              }
+              setAccountScope(null);
+              setHydratedScope(null);
+              clearWorkspaceStateInternal();
+              setViewer({ authenticated: false });
+            } else if (viewerSubjectRef.current === null && accountScopeRef.current === null) {
+              accountScopeRef.current = 'local-offline';
+              setAccountScope('local-offline');
+            }
+            return;
+          }
+
           const data = (await res.json()) as {
             llmConfigured?: boolean;
             activeProvider?: string;
@@ -471,7 +790,9 @@ export function App(): JSX.Element {
           }
 
           if (data.viewer?.authenticated && data.viewer.subject) {
+            isExplicitlyUnauthenticatedRef.current = false;
             const incomingSubject = data.viewer.subject;
+            const nextScope = normalizeAccountScope(incomingSubject);
             let storedSubject: string | null = null;
             try {
               storedSubject = window.sessionStorage?.getItem(ACTIVE_SUBJECT_STORAGE_KEY) ?? null;
@@ -479,14 +800,23 @@ export function App(): JSX.Element {
             } catch {
               // ignore sessionStorage errors
             }
-            if (
-              (storedSubject && storedSubject !== incomingSubject) ||
-              (viewerSubjectRef.current && viewerSubjectRef.current !== incomingSubject)
-            ) {
+            const switchedAccount =
+              (storedSubject !== null && storedSubject !== incomingSubject) ||
+              (viewerSubjectRef.current !== null && viewerSubjectRef.current !== incomingSubject) ||
+              (accountScopeRef.current !== null && accountScopeRef.current !== nextScope);
+
+            if (switchedAccount) {
+              cancelPendingAutoSave();
+              accountEpochRef.current += 1;
+              userMutationSeqRef.current = 0;
+              hydratedScopeRef.current = null;
+              setHydratedScope(null);
               clearWorkspaceStateInternal();
               setToastMessage('检测到登录账号切换，已隔离并清空上一账号的本地工作区。');
             }
             viewerSubjectRef.current = incomingSubject;
+            accountScopeRef.current = nextScope;
+            setAccountScope(nextScope);
             setViewer({
               authenticated: true,
               subject: incomingSubject,
@@ -494,19 +824,34 @@ export function App(): JSX.Element {
               email: data.viewer.email,
             });
           } else if (data.viewer && data.viewer.authenticated === false) {
-            if (viewerSubjectRef.current !== null) {
-              viewerSubjectRef.current = null;
-              try {
-                window.sessionStorage?.removeItem(ACTIVE_SUBJECT_STORAGE_KEY);
-              } catch {
-                // ignore sessionStorage errors
-              }
-              clearWorkspaceStateInternal();
+            cancelPendingAutoSave();
+            isExplicitlyUnauthenticatedRef.current = true;
+            accountEpochRef.current += 1;
+            userMutationSeqRef.current = 0;
+            viewerSubjectRef.current = null;
+            accountScopeRef.current = null;
+            hydratedScopeRef.current = null;
+            try {
+              window.sessionStorage?.removeItem(ACTIVE_SUBJECT_STORAGE_KEY);
+            } catch {
+              // ignore sessionStorage errors
             }
+            setAccountScope(null);
+            setHydratedScope(null);
+            clearWorkspaceStateInternal();
             setViewer({ authenticated: false });
+          } else if (viewerSubjectRef.current === null && accountScopeRef.current === null) {
+            accountScopeRef.current = 'local-offline';
+            setAccountScope('local-offline');
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          if (cancelled) return;
+          if (viewerSubjectRef.current === null && accountScopeRef.current === null) {
+            accountScopeRef.current = 'local-offline';
+            setAccountScope('local-offline');
+          }
+        });
     };
 
     probeHealth();
@@ -526,7 +871,7 @@ export function App(): JSX.Element {
         document.removeEventListener('visibilitychange', onVisibilityChange);
       }
     };
-  }, [clearWorkspaceStateInternal]);
+  }, [cancelPendingAutoSave, clearWorkspaceStateInternal]);
 
   const applyAllPatches = useCallback(
     (
@@ -535,9 +880,14 @@ export function App(): JSX.Element {
       manualPatches: LlmDisambiguationPatch[],
     ) => {
       let cur = rawDis;
-      if (llmPatch) cur = applyLlmDisambiguationPatch(cur, llmPatch);
+      if (llmPatch) {
+        cur = applyLlmDisambiguationPatch(
+          cur,
+          resolvePatchAgainstClusters(cur.clusters, llmPatch),
+        );
+      }
       for (const mp of manualPatches) {
-        cur = applyLlmDisambiguationPatch(cur, mp);
+        cur = applyLlmDisambiguationPatch(cur, resolvePatchAgainstClusters(cur.clusters, mp));
       }
       return cur;
     },
@@ -572,6 +922,7 @@ export function App(): JSX.Element {
       llmSynthPatch,
       docFieldOverrides,
       segmentOverrides,
+      draftsByMonth: activeDraftsByMonthRef.current,
       ledger,
     };
   }, [
@@ -594,9 +945,13 @@ export function App(): JSX.Element {
     llmSynthPatch,
     docFieldOverrides,
     segmentOverrides,
+    activeDraftsByMonth,
   ]);
 
   const applyPartitionToActiveState = useCallback((ws: SavedPartitionWorkspace) => {
+    const nextDrafts = ws.draftsByMonth ?? {};
+    activePartitionKeyRef.current = ws.key;
+    activeDraftsByMonthRef.current = nextDrafts;
     setActivePartitionKey(ws.key);
     setYearLocked(ws.yearLocked);
     setSeedReports(ws.seedReports);
@@ -615,7 +970,263 @@ export function App(): JSX.Element {
     setLlmSynthPatch(ws.llmSynthPatch);
     setDocFieldOverrides(ws.docFieldOverrides);
     setSegmentOverrides(ws.segmentOverrides);
+    setActiveDraftsByMonth(nextDrafts);
     setLedger(ws.ledger);
+  }, []);
+
+  // Hydrate per-account IndexedDB workspace once auth-first accountScope resolves
+  useEffect(() => {
+    accountScopeRef.current = accountScope;
+    if (!accountScope) {
+      hydratedScopeRef.current = null;
+      setHydratedScope(null);
+      prevHydratedScopeTrackerRef.current = null;
+      return;
+    }
+
+    const targetScope = accountScope;
+    if (
+      prevHydratedScopeTrackerRef.current !== null &&
+      prevHydratedScopeTrackerRef.current !== targetScope
+    ) {
+      cancelPendingAutoSave();
+      userMutationSeqRef.current = 0;
+      clearWorkspaceStateInternal();
+    }
+    prevHydratedScopeTrackerRef.current = targetScope;
+    hydratedScopeRef.current = null;
+    setHydratedScope(null);
+
+    const hydrateEpoch = workspaceEpochRef.current;
+    const hydrateAccountEpoch = accountEpochRef.current;
+    const startMutationSeq = userMutationSeqRef.current;
+    let cancelled = false;
+
+    void loadAccountWorkspaceState(targetScope)
+      .then((persisted) => {
+        if (cancelled) return;
+        if (
+          accountScopeRef.current !== targetScope ||
+          accountEpochRef.current !== hydrateAccountEpoch
+        ) {
+          return;
+        }
+        if (
+          persisted &&
+          workspaceEpochRef.current === hydrateEpoch &&
+          userMutationSeqRef.current === startMutationSeq
+        ) {
+          const restoredPartitions: Record<string, SavedPartitionWorkspace> = {};
+          for (const [k, rec] of Object.entries(persisted.partitionsByKey ?? {})) {
+            restoredPartitions[k] = fromPersistedPartitionRecord(rec);
+          }
+          const restoredLandingDrafts = persisted.landingDraftsByMonth ?? {};
+          const restoredKeys = Object.keys(restoredPartitions);
+          if (restoredKeys.length > 0 || Object.keys(restoredLandingDrafts).length > 0) {
+            isApplyingHydrationRef.current = true;
+            lastSavedAtRef.current = persisted.updatedAt ?? 0;
+            setLandingDraftsByMonth(restoredLandingDrafts);
+            if (restoredKeys.length > 0) {
+              const chosenKey =
+                persisted.activePartitionKey && restoredPartitions[persisted.activePartitionKey]
+                  ? persisted.activePartitionKey
+                  : restoredKeys[0];
+              setPartitionsByKey(restoredPartitions);
+              applyPartitionToActiveState(restoredPartitions[chosenKey]);
+            }
+          }
+        }
+        hydratedScopeRef.current = targetScope;
+        setHydratedScope(targetScope);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        if (accountScopeRef.current === targetScope) {
+          hydratedScopeRef.current = targetScope;
+          setHydratedScope(targetScope);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [accountScope, cancelPendingAutoSave, clearWorkspaceStateInternal, applyPartitionToActiveState]);
+
+  // Cross-tab BroadcastChannel sync for per-account purge & workspace updates
+  useEffect(() => {
+    const unsubscribe = subscribeAccountSync((ev: AccountSyncEvent) => {
+      if (!accountScopeRef.current || ev.accountScope !== accountScopeRef.current) {
+        return;
+      }
+      if (ev.type === 'ACCOUNT_CLEARED') {
+        cancelPendingAutoSave();
+        accountEpochRef.current += 1;
+        userMutationSeqRef.current = 0;
+        clearWorkspaceStateInternal();
+        setToastMessage('当前账号的本机工作区缓存已在其他标签页清空。');
+      } else if (ev.type === 'ACCOUNT_UPDATED') {
+        if (ev.updatedAt > lastSavedAtRef.current && !isProcessingRef.current) {
+          const targetScope = accountScopeRef.current;
+          const syncEpoch = workspaceEpochRef.current;
+          void loadAccountWorkspaceState(targetScope).then((persisted) => {
+            if (
+              !persisted ||
+              accountScopeRef.current !== targetScope ||
+              workspaceEpochRef.current !== syncEpoch
+            ) {
+              return;
+            }
+            isApplyingHydrationRef.current = true;
+            lastSavedAtRef.current = persisted.updatedAt;
+            const restoredPartitions: Record<string, SavedPartitionWorkspace> = {};
+            for (const [k, rec] of Object.entries(persisted.partitionsByKey ?? {})) {
+              restoredPartitions[k] = fromPersistedPartitionRecord(rec);
+            }
+            setLandingDraftsByMonth(persisted.landingDraftsByMonth ?? {});
+            const restoredKeys = Object.keys(restoredPartitions);
+            if (restoredKeys.length > 0) {
+              const chosenKey =
+                persisted.activePartitionKey && restoredPartitions[persisted.activePartitionKey]
+                  ? persisted.activePartitionKey
+                  : restoredKeys[0];
+              setPartitionsByKey(restoredPartitions);
+              applyPartitionToActiveState(restoredPartitions[chosenKey]);
+            } else {
+              clearWorkspaceStateInternal();
+            }
+          });
+        }
+      }
+    });
+    return unsubscribe;
+  }, [cancelPendingAutoSave, clearWorkspaceStateInternal, applyPartitionToActiveState]);
+
+  const latestPersistInputsRef = useRef<{
+    activePartitionKey: string | null;
+    partitionsByKey: Record<string, SavedPartitionWorkspace>;
+    activeSnapshot: SavedPartitionWorkspace | null;
+    landingDraftsByMonth: Record<number, PersistedMonthInlineDraft>;
+  }>({
+    activePartitionKey: null,
+    partitionsByKey: {},
+    activeSnapshot: null,
+    landingDraftsByMonth: {},
+  });
+
+  latestPersistInputsRef.current = {
+    activePartitionKey,
+    partitionsByKey,
+    activeSnapshot: snapshotCurrentActiveWorkspace(),
+    landingDraftsByMonth,
+  };
+
+  // Debounced auto-save to per-account IndexedDB once hydration settles
+  useEffect(() => {
+    if (!accountScope || hydratedScope !== accountScope) return;
+    if (isApplyingHydrationRef.current) {
+      isApplyingHydrationRef.current = false;
+      return;
+    }
+
+    const hasAnyState =
+      Object.keys(partitionsByKey).length > 0 ||
+      activePartitionKey !== null ||
+      ledger !== null ||
+      bundle !== null ||
+      priorBaseline !== null ||
+      priorBuffer !== null ||
+      Object.keys(landingDraftsByMonth).length > 0 ||
+      Object.keys(activeDraftsByMonth).length > 0;
+
+    if (!hasAnyState && userMutationSeqRef.current === 0) {
+      return;
+    }
+
+    const targetScope = accountScope;
+    const performSave = () => {
+      saveTimerRef.current = null;
+      pendingSaveFlushRef.current = null;
+      if (
+        accountScopeRef.current !== targetScope ||
+        hydratedScopeRef.current !== targetScope
+      ) {
+        return;
+      }
+      const snap = latestPersistInputsRef.current;
+      const mergedPartitions: Record<string, SavedPartitionWorkspace> = {
+        ...snap.partitionsByKey,
+        ...(snap.activeSnapshot ? { [snap.activeSnapshot.key]: snap.activeSnapshot } : {}),
+      };
+      const now = Date.now();
+      const persistedMap: Record<string, PersistedPartitionRecord> = {};
+      for (const [k, ws] of Object.entries(mergedPartitions)) {
+        persistedMap[k] = toPersistedPartitionRecord(ws, now);
+      }
+      const payload: PersistedAccountState = {
+        schemaVersion: 1,
+        accountScope: targetScope,
+        activePartitionKey: snap.activePartitionKey,
+        partitionsByKey: persistedMap,
+        landingDraftsByMonth: snap.landingDraftsByMonth,
+        updatedAt: now,
+      };
+      lastSavedAtRef.current = now;
+      void saveAccountWorkspaceState(payload).then((ok) => {
+        if (ok && accountScopeRef.current === targetScope) {
+          broadcastAccountSync({
+            type: 'ACCOUNT_UPDATED',
+            accountScope: targetScope,
+            updatedAt: now,
+            senderId: getTabSenderId(),
+          });
+        }
+      });
+    };
+
+    if (saveTimerRef.current !== null) {
+      clearTimeout(saveTimerRef.current);
+    }
+    pendingSaveFlushRef.current = performSave;
+    saveTimerRef.current = setTimeout(performSave, AUTO_SAVE_DEBOUNCE_MS);
+  }, [
+    accountScope,
+    hydratedScope,
+    activePartitionKey,
+    partitionsByKey,
+    yearLocked,
+    seedReports,
+    monthlyFiles,
+    filesByMonth,
+    priorFileName,
+    priorBuffer,
+    priorBaseline,
+    meta,
+    bundle,
+    baseDisambiguation,
+    disambiguation,
+    selectedOptions,
+    userDisambigPatches,
+    llmDisambigPatch,
+    llmSynthPatch,
+    docFieldOverrides,
+    segmentOverrides,
+    activeDraftsByMonth,
+    landingDraftsByMonth,
+    ledger,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current !== null) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      if (pendingSaveFlushRef.current) {
+        const flush = pendingSaveFlushRef.current;
+        pendingSaveFlushRef.current = null;
+        flush();
+      }
+    };
   }, []);
 
   const buildWorkspaceFromInputs = useCallback(
@@ -628,6 +1239,7 @@ export function App(): JSX.Element {
       nextFilesByMonth: Record<number, MonthlyFileInput>;
       nextPriorFileName: string | null;
       nextPriorBuf: Uint8Array | null;
+      nextPriorBaseline: PriorDocxBaseline | null;
       metaHint: UserMetaSupplement;
       nextYearLocked: boolean;
       existingSelections: Record<string, string>;
@@ -636,6 +1248,7 @@ export function App(): JSX.Element {
       activeLlmSynPatch: LlmSynthesisPatch | null;
       activeDocOverrides: Partial<Record<EditableDocField, string>>;
       activeSegOverrides: Record<string, SegmentOverridePatch>;
+      activeDrafts: Record<number, PersistedMonthInlineDraft>;
     }): Promise<SavedPartitionWorkspace> => {
       const effectiveMetaHint: UserMetaSupplement = {
         ...params.metaHint,
@@ -651,12 +1264,17 @@ export function App(): JSX.Element {
         monthlyFiles: params.nextMonthlyFiles,
         seedReports: params.nextSeedReports,
         priorDocxBuffer: params.nextPriorBuf,
+        priorBaseline: params.nextPriorBaseline,
         metaOverrides: effectiveMetaHint,
-        llmDisambiguationPatch: params.activeLlmDisPatch,
+        llmDisambiguationPatch: null,
         llmSynthesisPatch: params.activeLlmSynPatch,
       });
 
-      const patchedDis = applyAllPatches(state.disambiguation, null, params.manualPatches);
+      const patchedDis = applyAllPatches(
+        state.disambiguation,
+        params.activeLlmDisPatch,
+        params.manualPatches,
+      );
       const initSelections: Record<string, string> = {};
       for (const arb of patchedDis.arbitrations) {
         initSelections[arb.id] =
@@ -703,6 +1321,7 @@ export function App(): JSX.Element {
         llmSynthPatch: params.activeLlmSynPatch,
         docFieldOverrides: params.activeDocOverrides,
         segmentOverrides: params.activeSegOverrides,
+        draftsByMonth: params.activeDrafts,
         ledger: overriddenLedger,
       };
     },
@@ -716,12 +1335,14 @@ export function App(): JSX.Element {
       nextFilesByMonth: Record<number, MonthlyFileInput>;
       nextPriorFileName: string | null;
       nextPriorBuf: Uint8Array | null;
+      nextPriorBaseline: PriorDocxBaseline | null;
       metaHint: UserMetaSupplement;
       nextYearLocked: boolean;
       patchesOverride?: LlmDisambiguationPatch[];
       cleanContext?: boolean;
     }): Promise<boolean> => {
       setErrorMessage(null);
+      userMutationSeqRef.current += 1;
       const reqEpoch = workspaceEpochRef.current;
 
       if (params.nextMonthlyFiles.length === 0 && params.nextSeedReports.length === 0) {
@@ -735,15 +1356,7 @@ export function App(): JSX.Element {
             return true;
           }
         }
-        setSeedReports([]);
-        setMonthlyFiles([]);
-        setFilesByMonth({});
-        setBundle(null);
-        setBaseDisambiguation(null);
-        setDisambiguation(null);
-        setLedger(null);
-        setActivePartitionKey(null);
-        setPartitionsByKey({});
+        clearWorkspaceStateInternal();
         return true;
       }
 
@@ -764,6 +1377,7 @@ export function App(): JSX.Element {
           nextFilesByMonth: params.nextFilesByMonth,
           nextPriorFileName: params.nextPriorFileName,
           nextPriorBuf: params.nextPriorBuf,
+          nextPriorBaseline: useClean ? null : params.nextPriorBaseline,
           metaHint: params.metaHint,
           nextYearLocked: params.nextYearLocked,
           existingSelections: useClean ? {} : selectedOptions,
@@ -772,6 +1386,7 @@ export function App(): JSX.Element {
           activeLlmSynPatch: useClean ? null : llmSynthPatch,
           activeDocOverrides: useClean ? {} : docFieldOverrides,
           activeSegOverrides: useClean ? {} : segmentOverrides,
+          activeDrafts: useClean ? {} : activeDraftsByMonthRef.current,
         });
 
         if (workspaceEpochRef.current !== reqEpoch) return false;
@@ -820,6 +1435,7 @@ export function App(): JSX.Element {
       activePartitionKey,
       partitionsByKey,
       applyPartitionToActiveState,
+      clearWorkspaceStateInternal,
       bundle,
       buildWorkspaceFromInputs,
       selectedOptions,
@@ -832,8 +1448,9 @@ export function App(): JSX.Element {
   );
 
   const handleUploadMonthly = useCallback(
-    async (incoming: MonthlyFileInput[]) => {
+    async (incoming: MonthlyFileInput[], guardToken?: string) => {
       if (incoming.length === 0) return;
+      if (!isGuardTokenValid(guardToken)) return;
 
       const oversized = incoming.find((f) => getBufferByteLength(f.buffer) > MAX_OFFICE_FILE_BYTES);
       if (oversized) {
@@ -841,6 +1458,7 @@ export function App(): JSX.Element {
         return;
       }
 
+      userMutationSeqRef.current += 1;
       setErrorMessage(null);
       setIsProcessing(true);
       const reqEpoch = workspaceEpochRef.current;
@@ -862,7 +1480,7 @@ export function App(): JSX.Element {
           incomingReports.push(parsed);
         }
       } catch (err) {
-        if (workspaceEpochRef.current === reqEpoch) {
+        if (workspaceEpochRef.current === reqEpoch && isGuardTokenValid(guardToken)) {
           setErrorMessage(
             err instanceof Error ? err.message : '月度考评表解析失败，请检查文件格式',
           );
@@ -871,7 +1489,7 @@ export function App(): JSX.Element {
         return;
       }
 
-      if (workspaceEpochRef.current !== reqEpoch) return;
+      if (workspaceEpochRef.current !== reqEpoch || !isGuardTokenValid(guardToken)) return;
 
       try {
         const activeSnapshot = snapshotCurrentActiveWorkspace();
@@ -919,6 +1537,8 @@ export function App(): JSX.Element {
           delete nextPartitionsMap[activePartitionKey];
         }
 
+        let priorConflictNotice: string | null = null;
+
         for (const part of partitions) {
           // Merge with any previously saved inactive partition sharing the exact same key
           let mergedPartReports = part.reports;
@@ -954,6 +1574,37 @@ export function App(): JSX.Element {
             (activeSnapshot !== null && part.key === activeSnapshot.key);
           const baseWs = inheritActiveState ? activeSnapshot : prevSaved ?? null;
 
+          const candidatePriorFileName = inheritActiveState
+            ? priorFileName
+            : (baseWs?.priorFileName ?? null);
+          const candidatePriorBuf = inheritActiveState
+            ? priorBuffer
+            : (baseWs?.priorBuffer ?? null);
+          let candidatePriorBaseline = inheritActiveState
+            ? priorBaseline
+            : (baseWs?.priorBaseline ?? null);
+
+          if (!candidatePriorBaseline && candidatePriorBuf) {
+            try {
+              candidatePriorBaseline = await parsePriorAnnualDocx(candidatePriorBuf);
+            } catch {
+              candidatePriorBaseline = null;
+            }
+          }
+
+          const priorRealEmp = !isPlaceholderEmployeeName(candidatePriorBaseline?.employeeName)
+            ? candidatePriorBaseline!.employeeName.trim()
+            : '';
+          const partRealEmp = !isPlaceholderEmployeeName(part.employeeName)
+            ? part.employeeName.trim()
+            : '';
+          const hasPriorEmployeeConflict =
+            Boolean(priorRealEmp) && Boolean(partRealEmp) && priorRealEmp !== partRealEmp;
+
+          if (hasPriorEmployeeConflict) {
+            priorConflictNotice = `检测到上年度考核表（${priorRealEmp}）与导入月报人员（${partRealEmp}）不一致，已自动隔离上年基线。`;
+          }
+
           const baseMeta: UserMetaSupplement = baseWs
             ? {
                 ...baseWs.meta,
@@ -982,10 +1633,9 @@ export function App(): JSX.Element {
             nextSeedReports: partSeedReports,
             nextMonthlyFiles: partMonthlyFiles,
             nextFilesByMonth: partFilesByMonth,
-            nextPriorFileName: inheritActiveState
-              ? priorFileName
-              : baseWs?.priorFileName ?? null,
-            nextPriorBuf: inheritActiveState ? priorBuffer : baseWs?.priorBuffer ?? null,
+            nextPriorFileName: hasPriorEmployeeConflict ? null : candidatePriorFileName,
+            nextPriorBuf: hasPriorEmployeeConflict ? null : candidatePriorBuf,
+            nextPriorBaseline: hasPriorEmployeeConflict ? null : candidatePriorBaseline,
             metaHint: baseMeta,
             nextYearLocked: inheritActiveState ? yearLocked : baseWs?.yearLocked ?? false,
             existingSelections: inheritActiveState
@@ -1006,12 +1656,15 @@ export function App(): JSX.Element {
             activeSegOverrides: inheritActiveState
               ? segmentOverrides
               : baseWs?.segmentOverrides ?? {},
+            activeDrafts: inheritActiveState
+              ? activeDraftsByMonthRef.current
+              : baseWs?.draftsByMonth ?? {},
           });
 
           nextPartitionsMap[part.key] = builtWs;
         }
 
-        if (workspaceEpochRef.current !== reqEpoch) return;
+        if (workspaceEpochRef.current !== reqEpoch || !isGuardTokenValid(guardToken)) return;
 
         // If the previous active workspace had no remaining reports in this split (e.g. empty placeholder replaced), clean stale key
         if (
@@ -1033,7 +1686,9 @@ export function App(): JSX.Element {
             activePartitionKey !== null &&
             targetPartition.key !== activePartitionKey);
 
-        if (splitOccurred) {
+        if (priorConflictNotice) {
+          setToastMessage(priorConflictNotice);
+        } else if (splitOccurred) {
           setToastMessage('检测到不同人员或年度的月报，已按姓名与年度自动分仓隔离。');
         } else {
           const totalLoadedMonths =
@@ -1042,18 +1697,19 @@ export function App(): JSX.Element {
           setToastMessage(`已载入 ${incoming.length} 份月报，当前共 ${totalLoadedMonths} 份。`);
         }
       } catch (err) {
-        if (workspaceEpochRef.current === reqEpoch) {
+        if (workspaceEpochRef.current === reqEpoch && isGuardTokenValid(guardToken)) {
           setErrorMessage(
             err instanceof Error ? err.message : '月度考评表解析失败，请检查文件格式',
           );
         }
       } finally {
-        if (workspaceEpochRef.current === reqEpoch) {
+        if (workspaceEpochRef.current === reqEpoch && isGuardTokenValid(guardToken)) {
           setIsProcessing(false);
         }
       }
     },
     [
+      isGuardTokenValid,
       snapshotCurrentActiveWorkspace,
       partitionsByKey,
       bundle,
@@ -1065,6 +1721,7 @@ export function App(): JSX.Element {
       buildWorkspaceFromInputs,
       priorFileName,
       priorBuffer,
+      priorBaseline,
       selectedOptions,
       userDisambigPatches,
       llmDisambigPatch,
@@ -1081,6 +1738,7 @@ export function App(): JSX.Element {
       const target = partitionsByKey[nextKey];
       if (!target) return;
 
+      userMutationSeqRef.current += 1;
       const currentSnap = snapshotCurrentActiveWorkspace();
       if (currentSnap) {
         setPartitionsByKey((prev) => ({
@@ -1123,6 +1781,7 @@ export function App(): JSX.Element {
           nextFilesByMonth: {},
           nextPriorFileName: priorFileName,
           nextPriorBuf: priorBuffer,
+          nextPriorBaseline: priorBaseline,
           metaHint: meta,
           nextYearLocked: yearLocked,
         });
@@ -1146,6 +1805,7 @@ export function App(): JSX.Element {
         nextFilesByMonth,
         nextPriorFileName: priorFileName,
         nextPriorBuf: priorBuffer,
+        nextPriorBaseline: priorBaseline,
         metaHint: meta,
         nextYearLocked: yearLocked,
       });
@@ -1163,12 +1823,14 @@ export function App(): JSX.Element {
       ingestAndBuild,
       priorFileName,
       priorBuffer,
+      priorBaseline,
       meta,
       yearLocked,
     ],
   );
 
   const handleLoadDemoSample = useCallback(async () => {
+    userMutationSeqRef.current += 1;
     clearWorkspaceStateInternal();
     const reqEpoch = workspaceEpochRef.current;
     setIsProcessing(true);
@@ -1195,6 +1857,7 @@ export function App(): JSX.Element {
         nextFilesByMonth: demoFilesByMonth,
         nextPriorFileName: null,
         nextPriorBuf: null,
+        nextPriorBaseline: null,
         metaHint: createDefaultMeta(DEFAULT_YEAR),
         nextYearLocked: false,
         patchesOverride: [],
@@ -1214,24 +1877,67 @@ export function App(): JSX.Element {
   }, [clearWorkspaceStateInternal, ingestAndBuild]);
 
   const handleUploadPriorDocx = useCallback(
-    async (name: string, buf: Uint8Array) => {
+    async (name: string, buf: Uint8Array, guardToken?: string) => {
+      if (!isGuardTokenValid(guardToken)) return;
       if (buf.byteLength > MAX_OFFICE_FILE_BYTES) {
         setErrorMessage(`文件「${name}」超过 20 MB 大小上限，请检查后重新选择。`);
         return;
       }
+
+      let parsedPrior: PriorDocxBaseline;
+      try {
+        parsedPrior = await parsePriorAnnualDocx(buf);
+      } catch (err) {
+        if (isGuardTokenValid(guardToken)) {
+          setErrorMessage(
+            err instanceof Error
+              ? `上年度考核表解析失败：${err.message}`
+              : '上年度考核表解析失败，请检查 .docx 文件格式',
+          );
+        }
+        return;
+      }
+
+      if (!isGuardTokenValid(guardToken)) return;
+
+      userMutationSeqRef.current += 1;
       setErrorMessage(null);
-      setPriorFileName(name);
-      setPriorBuffer(buf);
+
       if (monthlyFiles.length === 0 && seedReports.length === 0) {
+        setPriorFileName(name);
+        setPriorBuffer(buf);
+        setPriorBaseline(parsedPrior);
         setToastMessage(`已附带上年度考核表《${name}》，请继续导入本年度月报。`);
         return;
       }
+
+      const activeRealEmp = !isPlaceholderEmployeeName(meta.employeeName)
+        ? meta.employeeName.trim()
+        : !isPlaceholderEmployeeName(bundle?.employeeName)
+          ? bundle!.employeeName.trim()
+          : '';
+      const priorRealEmp = !isPlaceholderEmployeeName(parsedPrior.employeeName)
+        ? parsedPrior.employeeName.trim()
+        : '';
+
+      if (activeRealEmp && priorRealEmp && activeRealEmp !== priorRealEmp) {
+        setErrorMessage(
+          `上年度考核表姓名为「${priorRealEmp}」，与当前工作区人员「${activeRealEmp}」不一致，已拒绝混入。`,
+        );
+        return;
+      }
+
+      setPriorFileName(name);
+      setPriorBuffer(buf);
+      setPriorBaseline(parsedPrior);
+
       const ok = await ingestAndBuild({
         nextSeedReports: seedReports,
         nextMonthlyFiles: monthlyFiles,
         nextFilesByMonth: filesByMonth,
         nextPriorFileName: name,
         nextPriorBuf: buf,
+        nextPriorBaseline: parsedPrior,
         metaHint: meta,
         nextYearLocked: yearLocked,
       });
@@ -1239,11 +1945,22 @@ export function App(): JSX.Element {
         setToastMessage(`已应用上年度考核表《${name}》基线信息。`);
       }
     },
-    [monthlyFiles, seedReports, filesByMonth, meta, yearLocked, ingestAndBuild],
+    [
+      isGuardTokenValid,
+      monthlyFiles,
+      seedReports,
+      filesByMonth,
+      meta,
+      bundle,
+      yearLocked,
+      ingestAndBuild,
+    ],
   );
 
   const handleChangeMeta = useCallback(
-    (nextMeta: UserMetaSupplement) => {
+    (nextMeta: UserMetaSupplement, guardToken?: string) => {
+      if (!isGuardTokenValid(guardToken)) return;
+      userMutationSeqRef.current += 1;
       if (nextMeta.year !== meta.year) {
         setYearLocked(true);
       }
@@ -1312,6 +2029,7 @@ export function App(): JSX.Element {
       }
     },
     [
+      isGuardTokenValid,
       meta,
       docFieldOverrides,
       bundle,
@@ -1326,6 +2044,7 @@ export function App(): JSX.Element {
   const rebuildFromManualPatches = useCallback(
     (nextPatches: LlmDisambiguationPatch[], notice: string) => {
       if (!bundle || !baseDisambiguation) return;
+      userMutationSeqRef.current += 1;
       setUserDisambigPatches(nextPatches);
       const nextDis = applyAllPatches(baseDisambiguation, llmDisambigPatch, nextPatches);
       setDisambiguation(nextDis);
@@ -1354,61 +2073,101 @@ export function App(): JSX.Element {
     ],
   );
 
+  const getProjectAnchorSpans = useCallback(
+    (projId: string): string[] => {
+      const fromLedger = ledger?.projects.find((p) => p.projectId === projId)?.allSourceSpanIds;
+      if (fromLedger && fromLedger.length > 0) return [...fromLedger];
+      const fromDis = disambiguation?.clusters
+        .find((c) => c.projectId === projId)
+        ?.actualSpans.map((s) => s.spanId);
+      return fromDis ? [...fromDis] : [];
+    },
+    [ledger, disambiguation],
+  );
+
   const handleManualMerge = useCallback(
     (sourceProjectIds: string[], targetCanonicalName: string, primaryCategoryId: ITEICategoryId) => {
+      const sourceAnchorSpanIds: Record<string, string[]> = {};
+      const combinedSpans = new Set<string>();
+      for (const sid of sourceProjectIds) {
+        const spans = getProjectAnchorSpans(sid);
+        if (spans.length > 0) {
+          sourceAnchorSpanIds[sid] = spans;
+          for (const s of spans) combinedSpans.add(s);
+        }
+      }
+      const mergeEntry: NonNullable<LlmDisambiguationPatch['merges']>[number] & {
+        anchorSpanIds?: string[];
+        sourceAnchorSpanIds?: Record<string, string[]>;
+      } = {
+        sourceProjectIds,
+        targetCanonicalName,
+        primaryCategoryId,
+        rationale: '用户在项目台账中手动确认合并',
+        ...(combinedSpans.size > 0 ? { anchorSpanIds: Array.from(combinedSpans) } : {}),
+        ...(Object.keys(sourceAnchorSpanIds).length > 0 ? { sourceAnchorSpanIds } : {}),
+      };
       rebuildFromManualPatches(
-        [
-          ...userDisambigPatches,
-          {
-            merges: [
-              {
-                sourceProjectIds,
-                targetCanonicalName,
-                primaryCategoryId,
-                rationale: '用户在项目台账中手动确认合并',
-              },
-            ],
-          },
-        ],
+        [...userDisambigPatches, { merges: [mergeEntry] }],
         `已将 ${sourceProjectIds.length} 项项目合并为「${targetCanonicalName}」。`,
       );
     },
-    [userDisambigPatches, rebuildFromManualPatches],
+    [getProjectAnchorSpans, userDisambigPatches, rebuildFromManualPatches],
   );
 
   const handleManualRename = useCallback(
     (projectId: string, canonicalName: string, shortCode?: string) => {
+      const anchorSpanIds = getProjectAnchorSpans(projectId);
+      const previousCanonicalName = ledger?.projects.find(
+        (p) => p.projectId === projectId,
+      )?.canonicalName;
+      const renameEntry: NonNullable<LlmDisambiguationPatch['renames']>[number] & {
+        anchorSpanIds?: string[];
+        previousCanonicalName?: string;
+      } = {
+        projectId,
+        canonicalName,
+        ...(shortCode !== undefined ? { shortCode } : {}),
+        ...(anchorSpanIds.length > 0 ? { anchorSpanIds } : {}),
+        ...(previousCanonicalName ? { previousCanonicalName } : {}),
+      };
       rebuildFromManualPatches(
-        [...userDisambigPatches, { renames: [{ projectId, canonicalName, shortCode }] }],
+        [...userDisambigPatches, { renames: [renameEntry] }],
         `已更新项目名称为「${canonicalName}」。`,
       );
     },
-    [userDisambigPatches, rebuildFromManualPatches],
+    [getProjectAnchorSpans, ledger, userDisambigPatches, rebuildFromManualPatches],
   );
 
   const handleManualRecategorize = useCallback(
     (projectId: string, newCategoryId: ITEICategoryId) => {
       const target = ledger?.projects.find((p) => p.projectId === projectId);
       if (!target) return;
+      const anchorSpanIds = getProjectAnchorSpans(projectId);
+      const recatEntry: NonNullable<LlmDisambiguationPatch['merges']>[number] & {
+        anchorSpanIds?: string[];
+        sourceAnchorSpanIds?: Record<string, string[]>;
+        canonicalName?: string;
+      } = {
+        sourceProjectIds: [projectId],
+        targetCanonicalName: target.canonicalName,
+        shortCode: target.shortCode,
+        primaryCategoryId: newCategoryId,
+        rationale: '用户在项目台账中调整所属业务类别',
+        canonicalName: target.canonicalName,
+        ...(anchorSpanIds.length > 0
+          ? {
+              anchorSpanIds,
+              sourceAnchorSpanIds: { [projectId]: anchorSpanIds },
+            }
+          : {}),
+      };
       rebuildFromManualPatches(
-        [
-          ...userDisambigPatches,
-          {
-            merges: [
-              {
-                sourceProjectIds: [projectId],
-                targetCanonicalName: target.canonicalName,
-                shortCode: target.shortCode,
-                primaryCategoryId: newCategoryId,
-                rationale: '用户在项目台账中调整所属业务类别',
-              },
-            ],
-          },
-        ],
+        [...userDisambigPatches, { merges: [recatEntry] }],
         `已将「${target.canonicalName}」调整至新业务类别。`,
       );
     },
-    [ledger, userDisambigPatches, rebuildFromManualPatches],
+    [ledger, getProjectAnchorSpans, userDisambigPatches, rebuildFromManualPatches],
   );
 
   const handleUndoProjectPatch = useCallback(() => {
@@ -1419,6 +2178,7 @@ export function App(): JSX.Element {
   const handleSelectArbitration = useCallback(
     (arbitrationId: string, optionId: string) => {
       if (!bundle || !disambiguation) return;
+      userMutationSeqRef.current += 1;
       const nextSelections = { ...selectedOptions, [arbitrationId]: optionId };
       setSelectedOptions(nextSelections);
       const rawNextLedger = recomputeLedgerWithArbitrations({
@@ -1445,6 +2205,7 @@ export function App(): JSX.Element {
 
   const handleAcceptAllRecommended = useCallback(() => {
     if (!bundle || !disambiguation || !ledger) return;
+    userMutationSeqRef.current += 1;
     const rec: Record<string, string> = {};
     for (const arb of ledger.arbitrations) {
       rec[arb.id] = arb.recommendedOptionId;
@@ -1479,12 +2240,17 @@ export function App(): JSX.Element {
           version: 2,
           ledger,
           bundle,
+          priorFileName,
+          priorBaseline,
           baseDisambiguation,
           disambiguation,
           selectedOptions,
           userDisambigPatches,
+          llmDisambigPatch,
+          llmSynthPatch,
           docFieldOverrides,
           segmentOverrides,
+          draftsByMonth: activeDraftsByMonthRef.current,
         },
         null,
         2,
@@ -1502,16 +2268,21 @@ export function App(): JSX.Element {
   }, [
     ledger,
     bundle,
+    priorFileName,
+    priorBaseline,
     baseDisambiguation,
     disambiguation,
     selectedOptions,
     userDisambigPatches,
+    llmDisambigPatch,
+    llmSynthPatch,
     docFieldOverrides,
     segmentOverrides,
   ]);
 
   const handleImportWorkspaceJson = useCallback(
-    (jsonText: string) => {
+    (jsonText: string, guardToken?: string) => {
+      if (!isGuardTokenValid(guardToken)) return;
       if (new TextEncoder().encode(jsonText).byteLength > MAX_SNAPSHOT_JSON_BYTES) {
         setErrorMessage('快照文件超过 15 MB 大小上限，请检查后重新选择。');
         return;
@@ -1522,12 +2293,17 @@ export function App(): JSX.Element {
           version?: number;
           ledger?: CanonicalAnnualLedger;
           bundle?: IngestionBundle | null;
+          priorFileName?: string | null;
+          priorBaseline?: PriorDocxBaseline | null;
           baseDisambiguation?: DisambiguationResult | null;
           disambiguation?: DisambiguationResult | null;
           selectedOptions?: Record<string, string>;
           userDisambigPatches?: LlmDisambiguationPatch[];
+          llmDisambigPatch?: LlmDisambiguationPatch | null;
+          llmSynthPatch?: LlmSynthesisPatch | null;
           docFieldOverrides?: Partial<Record<EditableDocField, string>>;
           segmentOverrides?: Record<string, SegmentOverridePatch>;
+          draftsByMonth?: Record<number, PersistedMonthInlineDraft>;
         };
         if (!parsed?.ledger?.document || !parsed?.ledger?.categories) {
           setErrorMessage('快照文件缺少年度汇总结构，请检查文件是否完整');
@@ -1535,6 +2311,8 @@ export function App(): JSX.Element {
         }
 
         // Completely reset prior workspace state so zero previous employee/attachment/LLM state leaks
+        accountEpochRef.current += 1;
+        userMutationSeqRef.current += 1;
         clearWorkspaceStateInternal();
 
         const restoredDocOverrides = parsed.docFieldOverrides ?? {};
@@ -1580,19 +2358,20 @@ export function App(): JSX.Element {
           seedReports: nextSeeds,
           monthlyFiles: [],
           filesByMonth: {},
-          priorFileName: null,
+          priorFileName: parsed.priorFileName ?? null,
           priorBuffer: null,
-          priorBaseline: null,
+          priorBaseline: parsed.priorBaseline ?? null,
           meta: restoredLedger.meta,
           bundle: nextBundle,
           baseDisambiguation: nextBaseDis,
           disambiguation: nextDis,
           selectedOptions: nextSelOpts,
           userDisambigPatches: nextUserPatches,
-          llmDisambigPatch: null,
-          llmSynthPatch: null,
+          llmDisambigPatch: parsed.llmDisambigPatch ?? null,
+          llmSynthPatch: parsed.llmSynthPatch ?? null,
           docFieldOverrides: restoredDocOverrides,
           segmentOverrides: restoredSegOverrides,
+          draftsByMonth: parsed.draftsByMonth ?? {},
           ledger: restoredLedger,
         };
 
@@ -1606,19 +2385,32 @@ export function App(): JSX.Element {
         setErrorMessage('快照 JSON 格式无效，请确认文件未损坏后重试');
       }
     },
-    [clearWorkspaceStateInternal, applyPartitionToActiveState],
+    [isGuardTokenValid, clearWorkspaceStateInternal, applyPartitionToActiveState],
   );
 
   const handleResetWorkspace = useCallback(() => {
+    cancelPendingAutoSave();
+    accountEpochRef.current += 1;
+    userMutationSeqRef.current = 0;
     clearWorkspaceStateInternal();
-    setToastMessage('已清空工作台。');
-  }, [clearWorkspaceStateInternal]);
+    const scope = accountScopeRef.current;
+    if (scope) {
+      void purgeAccountWorkspaceState(scope);
+      broadcastAccountSync({
+        type: 'ACCOUNT_CLEARED',
+        accountScope: scope,
+        senderId: getTabSenderId(),
+      });
+    }
+    setToastMessage('已清空当前账号工作台及本机缓存。');
+  }, [cancelPendingAutoSave, clearWorkspaceStateInternal]);
 
   const handleTriggerLlmEnhance = useCallback(async () => {
     if (__ITEI_CANVAS_STANDALONE__) return;
     if (!bundle || !disambiguation || !ledger || llmStatus === 'running') return;
 
     const reqEpoch = workspaceEpochRef.current;
+    const reqAccountEpoch = accountEpochRef.current;
     const rawBaseDis = baseDisambiguation ?? disambiguation;
     const preLlmDis = applyAllPatches(rawBaseDis, null, userDisambigPatches);
 
@@ -1626,7 +2418,7 @@ export function App(): JSX.Element {
     setErrorMessage(null);
 
     try {
-      const disRes = await fetch('./api/annual/disambiguate', {
+      const disRes = await fetch(resolveAnnualApiUrl('/disambiguate'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1646,7 +2438,12 @@ export function App(): JSX.Element {
         throw new Error(msg);
       }
       const nextDisPatch = (await disRes.json()) as LlmDisambiguationPatch;
-      if (workspaceEpochRef.current !== reqEpoch) return;
+      if (
+        workspaceEpochRef.current !== reqEpoch ||
+        accountEpochRef.current !== reqAccountEpoch
+      ) {
+        return;
+      }
 
       // Immediately apply disambiguation patch and recompute intermediate ledger so /synthesize receives post-merge project IDs & hours
       const midDis = applyAllPatches(rawBaseDis, nextDisPatch, userDisambigPatches);
@@ -1664,7 +2461,7 @@ export function App(): JSX.Element {
         llmSynthesisPatch: null,
       });
 
-      const synRes = await fetch('./api/annual/synthesize', {
+      const synRes = await fetch(resolveAnnualApiUrl('/synthesize'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1696,7 +2493,12 @@ export function App(): JSX.Element {
         throw new Error(msg);
       }
       const nextSynPatch = (await synRes.json()) as LlmSynthesisPatch;
-      if (workspaceEpochRef.current !== reqEpoch) return;
+      if (
+        workspaceEpochRef.current !== reqEpoch ||
+        accountEpochRef.current !== reqAccountEpoch
+      ) {
+        return;
+      }
 
       const finalRawLedger = recomputeLedgerWithArbitrations({
         bundle,
@@ -1712,8 +2514,14 @@ export function App(): JSX.Element {
         segmentOverrides,
       );
 
-      if (workspaceEpochRef.current !== reqEpoch) return;
+      if (
+        workspaceEpochRef.current !== reqEpoch ||
+        accountEpochRef.current !== reqAccountEpoch
+      ) {
+        return;
+      }
 
+      userMutationSeqRef.current += 1;
       setLlmDisambigPatch(nextDisPatch);
       setLlmSynthPatch(nextSynPatch);
       setDisambiguation(midDis);
@@ -1722,7 +2530,12 @@ export function App(): JSX.Element {
       setLlmStatus('ready');
       setToastMessage('智能润色已完成并同步更新成稿。');
     } catch (err) {
-      if (workspaceEpochRef.current !== reqEpoch) return;
+      if (
+        workspaceEpochRef.current !== reqEpoch ||
+        accountEpochRef.current !== reqAccountEpoch
+      ) {
+        return;
+      }
       setErrorMessage(
         err instanceof Error ? `智能润色调用失败（${err.message}）` : '智能润色调用失败',
       );
@@ -1744,16 +2557,24 @@ export function App(): JSX.Element {
   ]);
 
   const handleUpdateSegment = useCallback(
-    (segmentId: string, patch: SegmentOverridePatch) => {
+    (segmentId: string, patch: Partial<Pick<RevisionSegment, 'mode' | 'customText'>>) => {
+      userMutationSeqRef.current += 1;
       setLedger((prev) => {
         if (!prev) return prev;
         let matchedKey: string | null = null;
+        let matchedAnchorSpans: string[] = [];
+        let matchedCanonicalName: string | undefined;
+        const projById = new Map(prev.projects.map((p) => [p.projectId, p]));
         const nextSegments = { ...prev.document.categorySegments };
         for (const cat of ITEI_CATEGORIES) {
           nextSegments[cat.id] = (nextSegments[cat.id] ?? []).map((seg) => {
             if (seg.segmentId === segmentId) {
               matchedKey = getSegmentOverrideKey(seg);
-              return { ...seg, ...patch };
+              matchedAnchorSpans = seg.provenance.map((p) => p.spanId).filter(Boolean);
+              if (seg.projectId) {
+                matchedCanonicalName = projById.get(seg.projectId)?.canonicalName;
+              }
+              return applyPatchToRevisionSegment(seg, patch);
             }
             return seg;
           });
@@ -1763,7 +2584,12 @@ export function App(): JSX.Element {
             (matchedKey ? prevOverrides[matchedKey] : undefined) ??
             prevOverrides[segmentId] ??
             {};
-          const mergedPatch = { ...baseExisting, ...patch };
+          const mergedPatch: SegmentOverridePatch = {
+            ...baseExisting,
+            ...patch,
+            ...(matchedAnchorSpans.length > 0 ? { anchorSpanIds: matchedAnchorSpans } : {}),
+            ...(matchedCanonicalName ? { canonicalName: matchedCanonicalName } : {}),
+          };
           return {
             ...prevOverrides,
             ...(matchedKey ? { [matchedKey]: mergedPatch } : {}),
@@ -1783,6 +2609,7 @@ export function App(): JSX.Element {
   );
 
   const handleUpdateDocField = useCallback((field: EditableDocField, value: string) => {
+    userMutationSeqRef.current += 1;
     setDocFieldOverrides((prev) => ({
       ...prev,
       [field]: value,
@@ -1800,15 +2627,26 @@ export function App(): JSX.Element {
   }, []);
 
   const handleAcceptAllRevisions = useCallback(() => {
+    userMutationSeqRef.current += 1;
     setLedger((prev) => {
       if (!prev) return prev;
+      const projById = new Map(prev.projects.map((p) => [p.projectId, p]));
       const acceptedKeys: Record<string, SegmentOverridePatch> = {};
       const nextSegments = { ...prev.document.categorySegments };
       for (const cat of ITEI_CATEGORIES) {
         nextSegments[cat.id] = (nextSegments[cat.id] ?? []).map((seg) => {
           if (seg.mode === 'pending') {
-            acceptedKeys[getSegmentOverrideKey(seg)] = { mode: 'accepted' };
-            acceptedKeys[seg.segmentId] = { mode: 'accepted' };
+            const anchorSpanIds = seg.provenance.map((p) => p.spanId).filter(Boolean);
+            const canonicalName = seg.projectId
+              ? projById.get(seg.projectId)?.canonicalName
+              : undefined;
+            const entryPatch: SegmentOverridePatch = {
+              mode: 'accepted',
+              ...(anchorSpanIds.length > 0 ? { anchorSpanIds } : {}),
+              ...(canonicalName ? { canonicalName } : {}),
+            };
+            acceptedKeys[getSegmentOverrideKey(seg)] = entryPatch;
+            acceptedKeys[seg.segmentId] = entryPatch;
             return { ...seg, mode: 'accepted' };
           }
           return seg;
@@ -2018,15 +2856,21 @@ export function App(): JSX.Element {
           defaultYear={meta.year}
           priorFileName={priorFileName}
           isProcessing={isProcessing}
-          onUploadMonthly={(files) => void handleUploadMonthly(files)}
-          onUploadPriorDocx={(name, buf) => void handleUploadPriorDocx(name, buf)}
+          onUploadMonthly={(files, token) => void handleUploadMonthly(files, token)}
+          onUploadPriorDocx={(name, buf, token) => void handleUploadPriorDocx(name, buf, token)}
           onLoadDemoSample={() => void handleLoadDemoSample()}
           onImportWorkspaceJson={handleImportWorkspaceJson}
           onUploadError={(msg) => setErrorMessage(msg)}
+          draftsByMonth={landingDraftsByMonth}
+          onChangeDraftsByMonth={updateLandingDraftsByMonth}
+          onCaptureGuardToken={captureGuardToken}
+          onIsGuardTokenValid={isGuardTokenValid}
         />
       ) : (
         <div className="itei-workbench">
           <WorkbenchSidebar
+            key={activePartitionKey ?? 'workspace-default'}
+            workspaceKey={activePartitionKey ?? 'workspace-default'}
             activeTab={sidebarTab}
             onTabChange={setSidebarTab}
             ledger={ledger}
@@ -2036,9 +2880,9 @@ export function App(): JSX.Element {
             meta={meta}
             canMutateDisambiguation={bundle !== null && disambiguation !== null}
             canUndoProjectPatch={userDisambigPatches.length > 0}
-            onUploadMonthly={(files) => void handleUploadMonthly(files)}
+            onUploadMonthly={(files, token) => void handleUploadMonthly(files, token)}
             onRemoveMonthlyFile={(idx) => void handleRemoveMonthlyFile(idx)}
-            onUploadPriorDocx={(name, buf) => void handleUploadPriorDocx(name, buf)}
+            onUploadPriorDocx={(name, buf, token) => void handleUploadPriorDocx(name, buf, token)}
             onChangeMeta={handleChangeMeta}
             onSelectArbitration={handleSelectArbitration}
             onAcceptAllRecommended={handleAcceptAllRecommended}
@@ -2049,6 +2893,10 @@ export function App(): JSX.Element {
             onImportWorkspaceJson={handleImportWorkspaceJson}
             onResetWorkspace={handleResetWorkspace}
             onUploadError={(msg) => setErrorMessage(msg)}
+            draftsByMonth={activeDraftsByMonth}
+            onChangeDraftsByMonth={updateActiveDraftsByMonth}
+            onCaptureGuardToken={captureGuardToken}
+            onIsGuardTokenValid={isGuardTokenValid}
           />
 
           <main className="itei-canvas" aria-label="年度成稿主工作区">

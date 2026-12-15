@@ -1,8 +1,9 @@
 // @vitest-environment happy-dom
 import React from 'react';
 import ExcelJS from 'exceljs';
+import JSZip from 'jszip';
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { ITEI_CATEGORIES, type ITEICategoryId } from '../src/core/contract';
 import { buildMonthlyWorkbookFromOnlineDraft } from '../src/core/manualEntry';
 import { ingestMonthlyFiles } from '../src/core/ingest';
@@ -10,15 +11,202 @@ import { loadBuiltinDemoMonthlyFiles } from '../src/core/demoDataset';
 import { runAnnualSynthesisPipeline } from '../src/core/pipeline';
 import { App } from '../src/App';
 
+const ORIGINAL_INDEXED_DB = globalThis.indexedDB;
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  Object.defineProperty(globalThis, 'indexedDB', {
+    configurable: true,
+    writable: true,
+    value: ORIGINAL_INDEXED_DB,
+  });
   try {
     window.sessionStorage.clear();
+    window.history.replaceState({}, '', '/');
   } catch {
     // ignore storage cleanup errors
   }
 });
+
+async function makeSyntheticPriorDocxFile(params: {
+  filename: string;
+  year: number;
+  employeeName: string;
+  department?: string;
+  jobTitle?: string;
+  goalsOverview: string;
+  cat1Goal?: string;
+  suggestionsSample?: string;
+}): Promise<File> {
+  const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p><w:r><w:t>仪综所${params.year}年度考核表</w:t></w:r></w:p>
+        <w:p><w:r><w:t>姓    名：${params.employeeName}</w:t></w:r></w:p>
+        <w:p><w:r><w:t>部    门：${params.department ?? '传感与仪器中心'}</w:t></w:r></w:p>
+        <w:p><w:r><w:t>技术职务：${params.jobTitle ?? '工程师'}</w:t></w:r></w:p>
+        <w:tbl>
+          <w:tr><w:tc><w:p><w:r><w:t>（一）${params.year}年初确立的工作目标</w:t></w:r></w:p></w:tc></w:tr>
+          <w:tr><w:tc>
+            <w:p><w:r><w:t>1.全所和部门重点工作目标</w:t></w:r></w:p>
+            <w:p><w:r><w:t>${params.goalsOverview}</w:t></w:r></w:p>
+            <w:p><w:r><w:t>2.部门各项工作目标</w:t></w:r></w:p>
+            <w:p><w:r><w:t>（1）纵向项目执行</w:t></w:r></w:p>
+            <w:p><w:r><w:t>${params.cat1Goal ?? '完成纵向课题阶段考核指标。'}</w:t></w:r></w:p>
+          </w:tc></w:tr>
+          <w:tr><w:tc><w:p><w:r><w:t>（二）述职报告</w:t></w:r></w:p></w:tc></w:tr>
+          <w:tr><w:tc>
+            <w:p><w:r><w:t>3.工作执行情况</w:t></w:r></w:p>
+            <w:p><w:r><w:t>（1）纵向项目执行（30天）</w:t></w:r></w:p>
+            <w:p><w:r><w:t>（1）【24工业MEMS】完成前期可靠性方案设计。</w:t></w:r></w:p>
+          </w:tc></w:tr>
+          <w:tr><w:tc>
+            <w:p><w:r><w:t>（四）对本部门及全所工作的意见建议</w:t></w:r></w:p>
+            <w:p><w:r><w:t>${params.suggestionsSample ?? '建议推进共性试验工具底座建设。'}</w:t></w:r></w:p>
+            <w:p><w:r><w:t>本人签字：</w:t></w:r></w:p>
+          </w:tc></w:tr>
+        </w:tbl>
+      </w:body>
+    </w:document>`;
+  const zip = new JSZip();
+  zip.file(
+    '[Content_Types].xml',
+    '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>',
+  );
+  zip.file('word/document.xml', xml);
+  const bytes = await zip.generateAsync({ type: 'uint8array' });
+  return new File([new Uint8Array(bytes)], params.filename, {
+    type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  });
+}
+
+function installInMemoryIndexedDb(): {
+  databases: Map<string, Map<string, unknown>>;
+  openCalls: string[];
+  deleteCalls: string[];
+} {
+  const databases = new Map<string, Map<string, unknown>>();
+  const openCalls: string[] = [];
+  const deleteCalls: string[] = [];
+
+  const factory = {
+    open(dbName: string) {
+      openCalls.push(dbName);
+      const req: {
+        result?: unknown;
+        error: Error | null;
+        onupgradeneeded: ((ev: Event) => void) | null;
+        onsuccess: ((ev: Event) => void) | null;
+        onerror: ((ev: Event) => void) | null;
+        onblocked: ((ev: Event) => void) | null;
+      } = {
+        error: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+        onblocked: null,
+      };
+
+      queueMicrotask(() => {
+        const isNew = !databases.has(dbName);
+        if (isNew) {
+          databases.set(dbName, new Map());
+        }
+        const records = databases.get(dbName)!;
+        const db = {
+          name: dbName,
+          objectStoreNames: {
+            contains: (n: string) => n === 'workspace',
+          },
+          createObjectStore: () => ({}),
+          close: () => {},
+          onversionchange: null,
+          transaction: (_storeName: string, mode: IDBTransactionMode = 'readonly') => {
+            const tx: {
+              oncomplete: ((ev: Event) => void) | null;
+              onerror: ((ev: Event) => void) | null;
+              onabort: ((ev: Event) => void) | null;
+              objectStore: () => {
+                get: (key: string) => unknown;
+                put: (val: Record<string, unknown>) => unknown;
+              };
+            } = {
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              objectStore: () => ({
+                get(key: string) {
+                  const r: {
+                    result?: unknown;
+                    onsuccess: ((ev: Event) => void) | null;
+                    onerror: ((ev: Event) => void) | null;
+                  } = { onsuccess: null, onerror: null };
+                  queueMicrotask(() => {
+                    const stored = records.get(String(key));
+                    r.result = stored !== undefined ? structuredClone(stored) : undefined;
+                    r.onsuccess?.(new Event('success'));
+                    queueMicrotask(() => tx.oncomplete?.(new Event('complete')));
+                  });
+                  return r;
+                },
+                put(val: Record<string, unknown>) {
+                  if (mode !== 'readwrite') {
+                    throw new Error('ReadOnly');
+                  }
+                  const r: {
+                    result?: unknown;
+                    onsuccess: ((ev: Event) => void) | null;
+                    onerror: ((ev: Event) => void) | null;
+                  } = { onsuccess: null, onerror: null };
+                  queueMicrotask(() => {
+                    const cloned = structuredClone(val);
+                    const id = String(cloned.id ?? 'workspace_root');
+                    records.set(id, cloned);
+                    r.result = id;
+                    r.onsuccess?.(new Event('success'));
+                    queueMicrotask(() => tx.oncomplete?.(new Event('complete')));
+                  });
+                  return r;
+                },
+              }),
+            };
+            return tx;
+          },
+        };
+        req.result = db;
+        if (isNew) {
+          req.onupgradeneeded?.(new Event('upgradeneeded'));
+        }
+        req.onsuccess?.(new Event('success'));
+      });
+
+      return req as unknown as IDBOpenDBRequest;
+    },
+    deleteDatabase(dbName: string) {
+      deleteCalls.push(dbName);
+      const req: {
+        result?: unknown;
+        onsuccess: ((ev: Event) => void) | null;
+        onerror: ((ev: Event) => void) | null;
+        onblocked: ((ev: Event) => void) | null;
+      } = { onsuccess: null, onerror: null, onblocked: null };
+      queueMicrotask(() => {
+        databases.delete(dbName);
+        req.onsuccess?.(new Event('success'));
+      });
+      return req as unknown as IDBOpenDBRequest;
+    },
+  } as unknown as IDBFactory;
+
+  Object.defineProperty(globalThis, 'indexedDB', {
+    configurable: true,
+    writable: true,
+    value: factory,
+  });
+
+  return { databases, openCalls, deleteCalls };
+}
 
 async function makeCustomWorkbookFile(params: {
   filename: string;
@@ -478,5 +666,605 @@ describe('Interactive Single-Page Workbench Flows', () => {
       expect(screen.getByLabelText('当前已登录账号').textContent).toBe('周明轩');
       expect(screen.getByText('一、导入月度工作总结')).toBeTruthy();
     });
+  });
+
+  it('[P1-A] deleting the last monthly report or uploading a mismatched landing priorDocx leaves zero prior baseline/attachments/overrides leak into next employee', async () => {
+    render(<App />);
+
+    // 1. Upload Employee A (林远航) Month 3 workbook
+    const fileA = await makeCustomWorkbookFile({
+      filename: '2026年3月_林远航.xlsx',
+      periodHeader: '2026年3月工作考评表',
+      employeeName: '林远航',
+      entries: {
+        1: { content: '【24工业MEMS】传感器老化测试 - 14', days: 14 },
+      },
+    });
+    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
+      target: { files: [fileA] },
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText('仪综所年度考核表正文')).toBeTruthy();
+    });
+
+    // Attach Employee A's priorDocx, PNG attachment, custom doc field, and project rename
+    const priorA = await makeSyntheticPriorDocxFile({
+      filename: '林远航2025考核表.docx',
+      year: 2025,
+      employeeName: '林远航',
+      goalsOverview: '围绕中心方向，聚焦“林远航2025专属高可靠传感主线”开展工作。',
+      suggestionsSample: '林远航2025专属意见建议基线文本。',
+    });
+    fireEvent.change(screen.getByLabelText('选择上年考核表 .docx 基线文件'), {
+      target: { files: [priorA] },
+    });
+    await waitFor(() => {
+      const txt = screen.getByLabelText('仪综所年度考核表正文').textContent ?? '';
+      expect(txt).toContain('林远航2025专属高可靠传感主线');
+      expect(txt).toContain('林远航2025专属意见建议基线文本。');
+    });
+
+    const pngFile = new File([new Uint8Array([137, 80, 78, 71])], '林远航附图.png', {
+      type: 'image/png',
+    });
+    fireEvent.change(screen.getByLabelText('上传考核表附图 PNG 或 JPG'), {
+      target: { files: [pngFile] },
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText('移除附件 林远航附图.png')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTitle('点击编辑「自我评价」'));
+    fireEvent.change(screen.getByLabelText(/编辑：自我评价/), {
+      target: { value: '林远航专属自评残留探针。' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '完成' }));
+
+    // Delete the ONLY monthly report of Employee A -> returns to clean landing screen
+    fireEvent.click(screen.getByRole('button', { name: '移除文件 2026年3月_林远航.xlsx' }));
+    await waitFor(() => {
+      expect(screen.getByText('一、导入月度工作总结')).toBeTruthy();
+    });
+    expect(screen.queryByText(/上年基线：林远航2025考核表/)).toBeNull();
+
+    // Now upload Employee B (周明轩) Month 3 workbook -> zero Employee A state may bleed
+    const fileB = await makeCustomWorkbookFile({
+      filename: '2026年3月_周明轩.xlsx',
+      periodHeader: '2026年3月工作考评表',
+      employeeName: '周明轩',
+      entries: {
+        7: { content: '《工业总线一致性测试规范》草案编制 - 16', days: 16 },
+      },
+    });
+    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
+      target: { files: [fileB] },
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/周明轩 · 2026 年度 · 1 个月 · 核定 16 天/)).toBeTruthy();
+    });
+
+    const paperTextB = screen.getByLabelText('仪综所年度考核表正文').textContent ?? '';
+    expect(paperTextB).not.toContain('林远航2025专属高可靠传感主线');
+    expect(paperTextB).not.toContain('林远航2025专属意见建议基线文本。');
+    expect(paperTextB).not.toContain('林远航专属自评残留探针。');
+    expect(screen.queryByLabelText('移除附件 林远航附图.png')).toBeNull();
+    expect(screen.queryByText(/上年考核表基线/)).toBeNull();
+
+    // Reset and test Half 2: attaching 张三's priorDocx on landing screen first, then uploading 李四's monthly xlsx
+    fireEvent.click(screen.getByRole('button', { name: /清空重来/ }));
+    await waitFor(() => {
+      expect(screen.getByText('一、导入月度工作总结')).toBeTruthy();
+    });
+
+    const priorZhang = await makeSyntheticPriorDocxFile({
+      filename: '张三2025考核表.docx',
+      year: 2025,
+      employeeName: '张三',
+      goalsOverview: '围绕方向，聚焦“张三2025专属重点目标不可混入李四”开展工作。',
+      suggestionsSample: '张三2025专属意见建议不可混入李四。',
+    });
+    fireEvent.change(screen.getByLabelText(/选择上年考核表 \.docx 文件/), {
+      target: { files: [priorZhang] },
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/上年基线：张三2025考核表\.docx/)).toBeTruthy();
+    });
+
+    const fileLi = await makeCustomWorkbookFile({
+      filename: '2026年4月_李四.xlsx',
+      periodHeader: '2026年4月工作考评表',
+      employeeName: '李四',
+      entries: {
+        6: { content: '智能传感器计量校准台账升级 - 15', days: 15 },
+      },
+    });
+    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
+      target: { files: [fileLi] },
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/检测到上年度考核表（张三）与导入月报人员（李四）不一致，已自动隔离上年基线。/),
+      ).toBeTruthy();
+    });
+    const liText = screen.getByLabelText('仪综所年度考核表正文').textContent ?? '';
+    expect(liText).not.toContain('张三2025专属重点目标不可混入李四');
+    expect(liText).not.toContain('张三2025专属意见建议不可混入李四。');
+  });
+
+  it('[P1-B] isolates staged inline monthly drafts per workspace partition when switching between employees', async () => {
+    const fileAlice = await makeCustomWorkbookFile({
+      filename: '2026年1月_林远航.xlsx',
+      periodHeader: '2026年1月工作考评表',
+      employeeName: '林远航',
+      entries: { 1: { content: '【24工业MEMS】1月可靠性摸底 - 12', days: 12 } },
+    });
+    const fileBob = await makeCustomWorkbookFile({
+      filename: '2026年1月_周明轩.xlsx',
+      periodHeader: '2026年1月工作考评表',
+      employeeName: '周明轩',
+      entries: { 7: { content: '《工业传感器接口标准》立项调研 - 15', days: 15 } },
+    });
+
+    render(<App />);
+    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
+      target: { files: [fileAlice, fileBob] },
+    });
+
+    const switcher = (await screen.findByLabelText('切换人员与年度工作区')) as HTMLSelectElement;
+    fireEvent.change(switcher, { target: { value: '林远航::2026' } });
+    await waitFor(() => {
+      expect(screen.getByText(/林远航 · 2026 年度 · 1 个月/)).toBeTruthy();
+    });
+
+    // Stage a Month 11 Category 1 draft in 林远航's partition
+    const monthGridA = screen.getByRole('list', { name: '全年月份覆盖状态' });
+    fireEvent.click(within(monthGridA).getByText('11 月'));
+    fireEvent.change(screen.getByLabelText('补录所属业务类别'), { target: { value: '1' } });
+    fireEvent.change(screen.getByLabelText('补录投入天数'), { target: { value: '8' } });
+    fireEvent.change(screen.getByLabelText('补录工作内容'), {
+      target: { value: '【24工业MEMS】林远航11月暂存记录 - 8' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '暂存并续添他类' }));
+    expect(screen.getByText('纵向项目执行 · 8 天')).toBeTruthy();
+
+    // Switch to 周明轩's partition -> Month 11 draft must be completely clean
+    fireEvent.change(switcher, { target: { value: '周明轩::2026' } });
+    await waitFor(() => {
+      expect(screen.getByText(/周明轩 · 2026 年度 · 1 个月/)).toBeTruthy();
+    });
+    expect(screen.queryByLabelText('补录工作内容')).toBeNull();
+
+    const monthGridB = screen.getByRole('list', { name: '全年月份覆盖状态' });
+    fireEvent.click(within(monthGridB).getByText('11 月'));
+    expect(screen.queryByText('纵向项目执行 · 8 天')).toBeNull();
+    expect((screen.getByLabelText('补录工作内容') as HTMLTextAreaElement).value).toBe('');
+
+    // Switch back to 林远航's partition -> 林远航's Month 11 staged draft is restored
+    fireEvent.change(switcher, { target: { value: '林远航::2026' } });
+    await waitFor(() => {
+      expect(screen.getByText(/林远航 · 2026 年度 · 1 个月/)).toBeTruthy();
+    });
+    const monthGridA2 = screen.getByRole('list', { name: '全年月份覆盖状态' });
+    fireEvent.click(within(monthGridA2).getByText('11 月'));
+    expect(screen.getByText('纵向项目执行 · 8 天')).toBeTruthy();
+  });
+
+  it('[P1-C] discards slow in-flight File.arrayBuffer() upload started under Account A when viewer switches to Account B before arrayBuffer resolves', async () => {
+    let currentSubject = 'user-a@itei.cn';
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/annual/health')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            llmConfigured: false,
+            activeProvider: 'offline-deterministic',
+            viewer: {
+              authenticated: true,
+              subject: currentSubject,
+              name: currentSubject === 'user-a@itei.cn' ? '林远航' : '周明轩',
+              email: currentSubject,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByLabelText('当前已登录账号').textContent).toBe('林远航');
+    });
+
+    const realFileA = await makeCustomWorkbookFile({
+      filename: '2026年2月_林远航.xlsx',
+      periodHeader: '2026年2月工作考评表',
+      employeeName: '林远航',
+      entries: { 1: { content: '【24工业MEMS】AccountA绝密课题内容 - 13', days: 13 } },
+    });
+    const realArrayBuffer = await realFileA.arrayBuffer();
+
+    let resolveSlowRead!: (buf: ArrayBuffer) => void;
+    const slowFileA = new File([realArrayBuffer], '2026年2月_林远航.xlsx', {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+    Object.defineProperty(slowFileA, 'arrayBuffer', {
+      value: () =>
+        new Promise<ArrayBuffer>((res) => {
+          resolveSlowRead = res;
+        }),
+    });
+
+    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
+      target: { files: [slowFileA] },
+    });
+
+    // Switch authenticated viewer to Account B BEFORE Account A's slow File.arrayBuffer() resolves
+    currentSubject = 'user-b@itei.cn';
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'visible',
+    });
+    fireEvent(document, new Event('visibilitychange'));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText('当前已登录账号').textContent).toBe('周明轩');
+    });
+
+    // Now resolve Account A's arrayBuffer(): it MUST be discarded by the pre-await guard token
+    resolveSlowRead(realArrayBuffer);
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(screen.getByText('一、导入月度工作总结')).toBeTruthy();
+    expect(screen.queryByLabelText('仪综所年度考核表正文')).toBeNull();
+    expect(document.body.textContent).not.toContain('AccountA绝密课题内容');
+  });
+
+  it('[P1-D] preserves manual project rename and custom paragraph edit on Month 3 after backfilling Month 1 with a brand-new project', async () => {
+    const fileMonth3 = await makeCustomWorkbookFile({
+      filename: '2026年3月_林远航.xlsx',
+      periodHeader: '2026年3月工作考评表',
+      employeeName: '林远航',
+      entries: {
+        1: { content: '【24工业MEMS】完成高温振动耦合可靠性试验 - 12', days: 12 },
+      },
+    });
+    const fileMonth1NewProject = await makeCustomWorkbookFile({
+      filename: '2026年1月_林远航.xlsx',
+      periodHeader: '2026年1月工作考评表',
+      employeeName: '林远航',
+      entries: {
+        1: { content: '【25太赫兹】太赫兹精密无损检测探头立项论证 - 18', days: 18 },
+      },
+    });
+
+    render(<App />);
+    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
+      target: { files: [fileMonth3] },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByLabelText('仪综所年度考核表正文')).toBeTruthy();
+    });
+
+    // 1. Edit Month 3 project's paragraph custom text in Word inspector
+    const customMemsProse = '【24工业MEMS】经人工审定后的高温振动可靠性年度收官表述。';
+    const segEditor = screen.getByLabelText(/直接修改文字/) as HTMLTextAreaElement;
+    fireEvent.change(segEditor, { target: { value: customMemsProse } });
+    expect(screen.getByLabelText('仪综所年度考核表正文').textContent).toContain(customMemsProse);
+
+    // 2. Rename Month 3 project in Projects tab
+    fireEvent.click(screen.getByRole('tab', { name: /项目/ }));
+    fireEvent.click(screen.getByRole('button', { name: /改名/ }));
+    const renameInput = screen.getByLabelText('修改项目规范名称') as HTMLInputElement;
+    fireEvent.change(renameInput, { target: { value: '工业MEMS传感器高可靠攻关课题' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => {
+      expect(screen.getAllByText(/工业MEMS传感器高可靠攻关课题/).length).toBeGreaterThanOrEqual(1);
+    });
+
+    // 3. Switch back to Data tab and backfill Month 1 with an earlier unrelated project
+    fireEvent.click(screen.getByRole('tab', { name: /资料/ }));
+    fireEvent.change(screen.getByLabelText('追加导入月度考评表 .xlsx 文件'), {
+      target: { files: [fileMonth1NewProject] },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('2/12')).toBeTruthy();
+      expect(screen.getByText(/核定 30 天/)).toBeTruthy();
+    });
+
+    // Both the custom paragraph text AND the manual project rename must survive Month 1 backfill
+    const updatedPaperText = screen.getByLabelText('仪综所年度考核表正文').textContent ?? '';
+    expect(updatedPaperText).toContain(customMemsProse);
+
+    fireEvent.click(screen.getByRole('tab', { name: /项目/ }));
+    const sidebar = screen.getByLabelText('资料、核对与项目控制栏');
+    expect(within(sidebar).getByText(/工业MEMS传感器高可靠攻关课题/)).toBeTruthy();
+    expect(within(sidebar).getByText(/25太赫兹/)).toBeTruthy();
+  });
+
+  it('[P1-E] resolves root-anchored /api/annual/health under /annual/ subpath, enforces auth-first IndexedDB hydration, isolates accounts, and purges cache on reset', async () => {
+    const idbHarness = installInMemoryIndexedDb();
+    window.history.replaceState({}, '', '/annual/');
+
+    const fetchedUrls: string[] = [];
+    let currentSubject = 'alice@itei.cn';
+    let resolveInitialHealth!: (res: Response) => void;
+    let useDeferredInitialHealth = true;
+
+    const makeHealthResponse = (subject: string) =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          llmConfigured: false,
+          activeProvider: 'offline-deterministic',
+          viewer: {
+            authenticated: true,
+            subject,
+            name: subject === 'alice@itei.cn' ? '林远航' : '周明轩',
+            email: subject,
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      fetchedUrls.push(url);
+      if (url === '/api/annual/health') {
+        if (useDeferredInitialHealth) {
+          useDeferredInitialHealth = false;
+          return new Promise<Response>((res) => {
+            resolveInitialHealth = res;
+          });
+        }
+        return Promise.resolve(makeHealthResponse(currentSubject));
+      }
+      return Promise.resolve(new Response('Not Found', { status: 404 }));
+    });
+
+    const firstMount = render(<App />);
+
+    // 1. Must call root-anchored /api/annual/health (NOT /annual/api/annual/health)
+    expect(fetchedUrls).toContain('/api/annual/health');
+    expect(fetchedUrls).not.toContain('/annual/api/annual/health');
+    expect(fetchedUrls).not.toContain('./api/annual/health');
+
+    // 2. Auth-first gate: zero IndexedDB open calls while /api/annual/health is still pending
+    expect(idbHarness.openCalls.length).toBe(0);
+
+    // Resolve health as Account A (alice@itei.cn)
+    resolveInitialHealth(makeHealthResponse('alice@itei.cn'));
+    await waitFor(() => {
+      expect(screen.getByLabelText('当前已登录账号').textContent).toBe('林远航');
+      expect(idbHarness.openCalls.length).toBeGreaterThanOrEqual(1);
+    });
+
+    // Upload Month 3 workbook and customize selfEvaluation for Account A
+    const fileAlice = await makeCustomWorkbookFile({
+      filename: '2026年3月_林远航.xlsx',
+      periodHeader: '2026年3月工作考评表',
+      employeeName: '林远航',
+      entries: { 6: { content: '传感器可靠性数据底座自动持久化验证 - 17', days: 17 } },
+    });
+    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
+      target: { files: [fileAlice] },
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText('仪综所年度考核表正文')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTitle('点击编辑「自我评价」'));
+    fireEvent.change(screen.getByLabelText(/编辑：自我评价/), {
+      target: { value: 'Alice账号IndexedDB持久化专属自评。' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '完成' }));
+
+    // Unmount flushes pending auto-save into Alice's account-scoped IndexedDB database
+    firstMount.unmount();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(idbHarness.databases.size).toBe(1);
+
+    // 3. Remount under Account B (bob@itei.cn) -> must NOT hydrate Alice's workspace
+    currentSubject = 'bob@itei.cn';
+    const bobMount = render(<App />);
+    await waitFor(() => {
+      expect(screen.getByLabelText('当前已登录账号').textContent).toBe('周明轩');
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(screen.getByText('一、导入月度工作总结')).toBeTruthy();
+    expect(document.body.textContent).not.toContain('Alice账号IndexedDB持久化专属自评。');
+    bobMount.unmount();
+
+    // 4. Remount under Account A (alice@itei.cn) -> automatically hydrates Alice's saved workspace
+    currentSubject = 'alice@itei.cn';
+    const aliceReloadMount = render(<App />);
+    await waitFor(() => {
+      expect(screen.getByLabelText('当前已登录账号').textContent).toBe('林远航');
+      expect(screen.getByLabelText('仪综所年度考核表正文').textContent).toContain(
+        'Alice账号IndexedDB持久化专属自评。',
+      );
+    });
+    expect(screen.getByText(/核定 17 天/)).toBeTruthy();
+
+    // 5. Clicking 清空重来 purges Alice's IndexedDB database so next reload is empty
+    fireEvent.click(screen.getByRole('button', { name: /清空重来/ }));
+    await waitFor(() => {
+      expect(screen.getByText('已清空当前账号工作台及本机缓存。')).toBeTruthy();
+      expect(idbHarness.deleteCalls.length).toBe(1);
+    });
+    aliceReloadMount.unmount();
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByLabelText('当前已登录账号').textContent).toBe('林远航');
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(screen.getByText('一、导入月度工作总结')).toBeTruthy();
+  });
+
+  it('[P2-F] exports and restores priorBaseline, llmDisambigPatch, llmSynthPatch, and draftsByMonth in v2 JSON snapshot and preserves them across Month 11 append', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/annual/health') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            llmConfigured: true,
+            activeProvider: 'gemini',
+            viewer: {
+              authenticated: true,
+              subject: 'lin@itei.cn',
+              name: '林远航',
+              email: 'lin@itei.cn',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === '/api/annual/disambiguate') {
+        return new Response(JSON.stringify({ merges: [], renames: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === '/api/annual/synthesize') {
+        return new Response(
+          JSON.stringify({
+            selfEvaluation: '快照跨月追加后仍保留的大模型润色自我评价。',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+
+    let exportedBlob: Blob | null = null;
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const origCreateObjectUrl = URL.createObjectURL;
+    const origRevokeObjectUrl = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn((obj: Blob | MediaSource) => {
+      if (obj instanceof Blob) {
+        exportedBlob = obj;
+      }
+      return 'blob:itei-snapshot-test';
+    });
+    URL.revokeObjectURL = vi.fn();
+
+    try {
+      const firstApp = render(<App />);
+      await waitFor(() => {
+        expect(screen.getByLabelText('当前已登录账号').textContent).toBe('林远航');
+      });
+
+      const fileM3 = await makeCustomWorkbookFile({
+        filename: '2026年3月_林远航.xlsx',
+        periodHeader: '2026年3月工作考评表',
+        employeeName: '林远航',
+        entries: { 1: { content: '【24工业MEMS】3月可靠性试验执行 - 14', days: 14 } },
+      });
+      fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
+        target: { files: [fileM3] },
+      });
+      await waitFor(() => {
+        expect(screen.getByLabelText('仪综所年度考核表正文')).toBeTruthy();
+      });
+
+      // Attach priorDocx baseline
+      const priorDocx = await makeSyntheticPriorDocxFile({
+        filename: '林远航2025考核表.docx',
+        year: 2025,
+        employeeName: '林远航',
+        goalsOverview: '围绕中心方向，聚焦“快照保存并跨月保留的上年重点主线”开展工作。',
+        suggestionsSample: '快照保存并跨月保留的上年意见建议基线。',
+      });
+      fireEvent.change(screen.getByLabelText('选择上年考核表 .docx 基线文件'), {
+        target: { files: [priorDocx] },
+      });
+      await waitFor(() => {
+        const txt = screen.getByLabelText('仪综所年度考核表正文').textContent ?? '';
+        expect(txt).toContain('快照保存并跨月保留的上年重点主线');
+        expect(txt).toContain('快照保存并跨月保留的上年意见建议基线。');
+      });
+
+      // Trigger LLM enhance so llmSynthPatch is populated
+      fireEvent.click(screen.getByRole('button', { name: /智能润色/ }));
+      await waitFor(() => {
+        expect(screen.getByLabelText('仪综所年度考核表正文').textContent).toContain(
+          '快照跨月追加后仍保留的大模型润色自我评价。',
+        );
+      });
+
+      // Stage a Month 12 inline draft
+      const monthGrid = screen.getByRole('list', { name: '全年月份覆盖状态' });
+      fireEvent.click(within(monthGrid).getByText('12 月'));
+      fireEvent.change(screen.getByLabelText('补录所属业务类别'), { target: { value: '6' } });
+      fireEvent.change(screen.getByLabelText('补录投入天数'), { target: { value: '5' } });
+      fireEvent.change(screen.getByLabelText('补录工作内容'), {
+        target: { value: '12月快照暂存平台巡检记录 - 5' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: '暂存并续添他类' }));
+
+      // Export v2 workspace JSON snapshot
+      fireEvent.click(screen.getByRole('button', { name: /保存快照/ }));
+      expect(exportedBlob).not.toBeNull();
+      const snapshotBuf = await exportedBlob!.arrayBuffer();
+      const snapshotJsonText = new TextDecoder().decode(snapshotBuf);
+      const parsedSnap = JSON.parse(snapshotJsonText) as Record<string, unknown>;
+      expect(parsedSnap.priorBaseline).toBeTruthy();
+      expect(parsedSnap.llmSynthPatch).toBeTruthy();
+      expect(parsedSnap.draftsByMonth).toBeTruthy();
+
+      firstApp.unmount();
+
+      // Mount a brand-new <App />, import the snapshot, and append Month 11
+      render(<App />);
+      await waitFor(() => {
+        expect(screen.getByLabelText('当前已登录账号').textContent).toBe('林远航');
+      });
+
+      const snapFile = new File([snapshotJsonText], '林远航_2026_工作台快照.json', {
+        type: 'application/json',
+      });
+      fireEvent.change(screen.getByLabelText('选择进度快照 .json 文件'), {
+        target: { files: [snapFile] },
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText('1/12')).toBeTruthy();
+      });
+
+      // Append Month 11 workbook (triggers runAnnualSynthesisPipeline with priorBuffer === null and restored priorBaseline)
+      const fileM11 = await makeCustomWorkbookFile({
+        filename: '2026年11月_林远航.xlsx',
+        periodHeader: '2026年11月工作考评表',
+        employeeName: '林远航',
+        entries: { 1: { content: '【24工业MEMS】11月结题验收报告定稿 - 15', days: 15 } },
+      });
+      fireEvent.change(screen.getByLabelText('追加导入月度考评表 .xlsx 文件'), {
+        target: { files: [fileM11] },
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText('2/12')).toBeTruthy();
+        expect(screen.getByText(/核定 29 天/)).toBeTruthy();
+      });
+
+      const finalPaperText = screen.getByLabelText('仪综所年度考核表正文').textContent ?? '';
+      expect(finalPaperText).toContain('快照保存并跨月保留的上年重点主线');
+      expect(finalPaperText).toContain('快照保存并跨月保留的上年意见建议基线。');
+      expect(finalPaperText).toContain('快照跨月追加后仍保留的大模型润色自我评价。');
+
+      // Month 12 staged draft from snapshot is also preserved
+      const restoredMonthGrid = screen.getByRole('list', { name: '全年月份覆盖状态' });
+      fireEvent.click(within(restoredMonthGrid).getByText('12 月'));
+      expect(screen.getByText('实验室和平台运维 · 5 天')).toBeTruthy();
+    } finally {
+      URL.createObjectURL = origCreateObjectUrl;
+      URL.revokeObjectURL = origRevokeObjectUrl;
+    }
   });
 });

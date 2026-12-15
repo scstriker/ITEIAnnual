@@ -74,8 +74,8 @@ export function AppHeader(props: AppHeaderProps): JSX.Element {
 
   const isBusy = busyExport !== null;
   const viewerDisplayName =
-    viewer?.authenticated && (viewer.name || viewer.email)
-      ? viewer.name || viewer.email
+    viewer?.authenticated && (viewer.name || viewer.email || viewer.subject)
+      ? viewer.name || viewer.email || viewer.subject
       : null;
 
   return (

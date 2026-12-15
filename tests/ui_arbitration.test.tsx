@@ -398,6 +398,49 @@ describe('EmptyImportLanding (Focused Zero-Slop Import Screen)', () => {
     expect(parsedBundle.reports[0].categoryActualDays[6]).toBe(12);
     expect(parsedBundle.reports[0].computedCategorySumDays).toBe(20);
   });
+
+  it('captures guard token synchronously before async file read and aborts upload if guard invalidates ([P1-C])', async () => {
+    const onUploadMonthly = vi.fn();
+    let tokenValid = true;
+    const onCaptureGuardToken = vi.fn(() => 'acct:alice::epoch-0');
+    const onIsGuardTokenValid = vi.fn(() => tokenValid);
+
+    render(
+      <EmptyImportLanding
+        defaultYear={2026}
+        priorFileName={null}
+        isProcessing={false}
+        onUploadMonthly={onUploadMonthly}
+        onUploadPriorDocx={vi.fn()}
+        onLoadDemoSample={vi.fn()}
+        onImportWorkspaceJson={vi.fn()}
+        onCaptureGuardToken={onCaptureGuardToken}
+        onIsGuardTokenValid={onIsGuardTokenValid}
+      />,
+    );
+
+    let resolveBuffer!: (buf: ArrayBuffer) => void;
+    const slowFile = new File([new Uint8Array([80, 75, 3, 4])], '2026年3月.xlsx', {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+    Object.defineProperty(slowFile, 'arrayBuffer', {
+      value: () =>
+        new Promise<ArrayBuffer>((res) => {
+          resolveBuffer = res;
+        }),
+    });
+
+    const xlsxInput = screen.getByLabelText('选择月度考评表 .xlsx 文件');
+    fireEvent.change(xlsxInput, { target: { files: [slowFile] } });
+
+    // Token must already be captured synchronously BEFORE arrayBuffer() resolves
+    expect(onCaptureGuardToken).toHaveBeenCalledTimes(1);
+    tokenValid = false;
+
+    resolveBuffer(new Uint8Array([80, 75, 3, 4]).buffer);
+    await waitFor(() => expect(onIsGuardTokenValid).toHaveBeenCalledWith('acct:alice::epoch-0'));
+    expect(onUploadMonthly).not.toHaveBeenCalled();
+  });
 });
 
 describe('WorkbenchSidebar (Data, Pending Checks & Project Ledger)', () => {
@@ -597,6 +640,96 @@ describe('WorkbenchSidebar (Data, Pending Checks & Project Ledger)', () => {
     // Re-opening Month 11 still preserves Month 11's uncommitted staged entry
     fireEvent.click(within(monthGrid).getByText('11 月'));
     expect(screen.getByText('纵向项目执行 · 7 天')).toBeTruthy();
+  });
+
+  it('isolates controlled draftsByMonth across workspaceKey switches and resets open entryMonth ([P1-B])', () => {
+    let draftsA: Record<number, import('../src/ui/WorkbenchSidebar').MonthInlineDraft> = {};
+    let draftsB: Record<number, import('../src/ui/WorkbenchSidebar').MonthInlineDraft> = {};
+
+    const setDraftsA: React.Dispatch<
+      React.SetStateAction<Record<number, import('../src/ui/WorkbenchSidebar').MonthInlineDraft>>
+    > = (updater) => {
+      draftsA = typeof updater === 'function' ? updater(draftsA) : updater;
+    };
+    const setDraftsB: React.Dispatch<
+      React.SetStateAction<Record<number, import('../src/ui/WorkbenchSidebar').MonthInlineDraft>>
+    > = (updater) => {
+      draftsB = typeof updater === 'function' ? updater(draftsB) : updater;
+    };
+
+    const baseProps = {
+      activeTab: 'data' as const,
+      onTabChange: vi.fn(),
+      ledger: makeTestLedger(),
+      bundle: SAMPLE_BUNDLE,
+      monthlyFiles: [],
+      priorFileName: null,
+      meta: { ...SAMPLE_META, employeeName: '林远航' },
+      canMutateDisambiguation: true,
+      canUndoProjectPatch: false,
+      onUploadMonthly: vi.fn(),
+      onRemoveMonthlyFile: vi.fn(),
+      onUploadPriorDocx: vi.fn(),
+      onChangeMeta: vi.fn(),
+      onSelectArbitration: vi.fn(),
+      onAcceptAllRecommended: vi.fn(),
+      onManualMerge: vi.fn(),
+      onManualRename: vi.fn(),
+      onManualRecategorize: vi.fn(),
+      onUndoProjectPatch: vi.fn(),
+      onImportWorkspaceJson: vi.fn(),
+      onResetWorkspace: vi.fn(),
+    };
+
+    const { rerender } = render(
+      <WorkbenchSidebar
+        {...baseProps}
+        workspaceKey="林远航::2026"
+        draftsByMonth={draftsA}
+        onChangeDraftsByMonth={setDraftsA}
+      />,
+    );
+
+    const monthGrid = screen.getByRole('list', { name: '全年月份覆盖状态' });
+    fireEvent.click(within(monthGrid).getByText('11 月'));
+    fireEvent.change(screen.getByLabelText('补录工作内容'), {
+      target: { value: '林远航 11 月专属草稿 - 6' },
+    });
+    rerender(
+      <WorkbenchSidebar
+        {...baseProps}
+        workspaceKey="林远航::2026"
+        draftsByMonth={draftsA}
+        onChangeDraftsByMonth={setDraftsA}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '暂存并续添他类' }));
+
+    // Switch workspaceKey to Employee B: inline entry closes and Month 11 has zero drafts from Employee A
+    rerender(
+      <WorkbenchSidebar
+        {...baseProps}
+        meta={{ ...SAMPLE_META, employeeName: '周明轩' }}
+        workspaceKey="周明轩::2026"
+        draftsByMonth={draftsB}
+        onChangeDraftsByMonth={setDraftsB}
+      />,
+    );
+    expect(screen.queryByLabelText('补录工作内容')).toBeNull();
+    fireEvent.click(within(monthGrid).getByText('11 月'));
+    expect(screen.queryByText(/实验室和平台运维 · 10 天/)).toBeNull();
+
+    // Switch back to Employee A: Employee A's staged Month 11 draft is restored
+    rerender(
+      <WorkbenchSidebar
+        {...baseProps}
+        workspaceKey="林远航::2026"
+        draftsByMonth={draftsA}
+        onChangeDraftsByMonth={setDraftsA}
+      />,
+    );
+    fireEvent.click(within(monthGrid).getByText('11 月'));
+    expect(screen.getByText('实验室和平台运维 · 10 天')).toBeTruthy();
   });
 });
 

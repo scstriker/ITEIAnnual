@@ -18,7 +18,7 @@ import { readFileBytes } from './labels';
 const MAX_OFFICE_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_SNAPSHOT_JSON_BYTES = 15 * 1024 * 1024;
 
-interface LandingMonthDraft {
+export interface LandingMonthDraft {
   catId: ITEICategoryId;
   days: string;
   content: string;
@@ -38,11 +38,17 @@ export interface EmptyImportLandingProps {
   defaultYear: number;
   priorFileName: string | null;
   isProcessing: boolean;
-  onUploadMonthly: (files: MonthlyFileInput[]) => void;
-  onUploadPriorDocx: (name: string, buf: Uint8Array) => void;
+  onUploadMonthly: (files: MonthlyFileInput[], guardToken?: string) => void;
+  onUploadPriorDocx: (name: string, buf: Uint8Array, guardToken?: string) => void;
   onLoadDemoSample: () => void;
-  onImportWorkspaceJson: (jsonText: string) => void;
+  onImportWorkspaceJson: (jsonText: string, guardToken?: string) => void;
   onUploadError?: (message: string) => void;
+  draftsByMonth?: Record<number, LandingMonthDraft>;
+  onChangeDraftsByMonth?: React.Dispatch<
+    React.SetStateAction<Record<number, LandingMonthDraft>>
+  >;
+  onCaptureGuardToken?: () => string;
+  onIsGuardTokenValid?: (token?: string) => boolean;
 }
 
 export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element {
@@ -55,13 +61,19 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
     onLoadDemoSample,
     onImportWorkspaceJson,
     onUploadError,
+    onCaptureGuardToken,
+    onIsGuardTokenValid,
   } = props;
 
   const [isDragActive, setIsDragActive] = useState(false);
   const [showOnlineEntry, setShowOnlineEntry] = useState(false);
   const [month, setMonth] = useState<number>(11);
   const [empName, setEmpName] = useState<string>('');
-  const [draftsByMonth, setDraftsByMonth] = useState<Record<number, LandingMonthDraft>>({});
+  const [internalDraftsByMonth, setInternalDraftsByMonth] = useState<
+    Record<number, LandingMonthDraft>
+  >({});
+  const draftsByMonth = props.draftsByMonth ?? internalDraftsByMonth;
+  const setDraftsByMonth = props.onChangeDraftsByMonth ?? setInternalDraftsByMonth;
   const [isBuilding, setIsBuilding] = useState(false);
 
   const monthlyInputRef = useRef<HTMLInputElement | null>(null);
@@ -91,13 +103,19 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
       onUploadError?.(`文件「${oversized.name}」超过 20 MB 大小上限，请检查后重新选择。`);
       return;
     }
+    const guardToken = onCaptureGuardToken?.();
     const loaded: MonthlyFileInput[] = await Promise.all(
       selected.map(async (file) => ({
         filename: file.name,
         buffer: await readFileBytes(file),
       })),
     );
-    onUploadMonthly(loaded);
+    if (onIsGuardTokenValid && !onIsGuardTokenValid(guardToken)) return;
+    if (guardToken !== undefined) {
+      onUploadMonthly(loaded, guardToken);
+    } else {
+      onUploadMonthly(loaded);
+    }
   };
 
   const handlePriorChange = async (e: React.ChangeEvent<HTMLInputElement>): Promise<void> => {
@@ -108,9 +126,15 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
       e.target.value = '';
       return;
     }
-    const bytes = await readFileBytes(file);
-    onUploadPriorDocx(file.name, bytes);
+    const guardToken = onCaptureGuardToken?.();
     e.target.value = '';
+    const bytes = await readFileBytes(file);
+    if (onIsGuardTokenValid && !onIsGuardTokenValid(guardToken)) return;
+    if (guardToken !== undefined) {
+      onUploadPriorDocx(file.name, bytes, guardToken);
+    } else {
+      onUploadPriorDocx(file.name, bytes);
+    }
   };
 
   const handleSnapshotChange = async (e: React.ChangeEvent<HTMLInputElement>): Promise<void> => {
@@ -121,9 +145,15 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
       e.target.value = '';
       return;
     }
-    const txt = await file.text();
-    onImportWorkspaceJson(txt);
+    const guardToken = onCaptureGuardToken?.();
     e.target.value = '';
+    const txt = await file.text();
+    if (onIsGuardTokenValid && !onIsGuardTokenValid(guardToken)) return;
+    if (guardToken !== undefined) {
+      onImportWorkspaceJson(txt, guardToken);
+    } else {
+      onImportWorkspaceJson(txt);
+    }
   };
 
   const handleStageCategory = (): void => {
@@ -164,6 +194,7 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
     }
     if (Object.keys(finalEntries).length === 0) return;
 
+    const guardToken = onCaptureGuardToken?.();
     setIsBuilding(true);
     try {
       const file = await buildMonthlyWorkbookFromOnlineDraft({
@@ -172,13 +203,18 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
         employeeName: empName.trim() || '未知姓名',
         entries: finalEntries,
       });
-      onUploadMonthly([file]);
+      if (onIsGuardTokenValid && !onIsGuardTokenValid(guardToken)) return;
       setDraftsByMonth((prev) => {
         const next = { ...prev };
         delete next[targetMonth];
         return next;
       });
       setShowOnlineEntry(false);
+      if (guardToken !== undefined) {
+        onUploadMonthly([file], guardToken);
+      } else {
+        onUploadMonthly([file]);
+      }
     } finally {
       setIsBuilding(false);
     }

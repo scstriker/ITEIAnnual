@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   IconArrowBackUp,
   IconEdit,
@@ -34,6 +34,13 @@ import {
 
 export type SidebarTab = 'data' | 'check' | 'projects';
 
+export interface MonthInlineDraft {
+  catId: ITEICategoryId;
+  days: string;
+  content: string;
+  stagedEntries: Partial<Record<ITEICategoryId, { content: string; days: number }>>;
+}
+
 export interface WorkbenchSidebarProps {
   activeTab: SidebarTab;
   onTabChange: (tab: SidebarTab) => void;
@@ -44,10 +51,10 @@ export interface WorkbenchSidebarProps {
   meta: UserMetaSupplement;
   canMutateDisambiguation: boolean;
   canUndoProjectPatch: boolean;
-  onUploadMonthly: (files: MonthlyFileInput[]) => void;
+  onUploadMonthly: (files: MonthlyFileInput[], guardToken?: string) => void;
   onRemoveMonthlyFile: (index: number) => void;
-  onUploadPriorDocx: (name: string, buf: Uint8Array) => void;
-  onChangeMeta: (next: UserMetaSupplement) => void;
+  onUploadPriorDocx: (name: string, buf: Uint8Array, guardToken?: string) => void;
+  onChangeMeta: (next: UserMetaSupplement, guardToken?: string) => void;
   onSelectArbitration: (arbitrationId: string, optionId: string) => void;
   onAcceptAllRecommended: () => void;
   onManualMerge: (
@@ -58,22 +65,20 @@ export interface WorkbenchSidebarProps {
   onManualRename: (projectId: string, canonicalName: string, shortCode?: string) => void;
   onManualRecategorize: (projectId: string, newCategoryId: ITEICategoryId) => void;
   onUndoProjectPatch: () => void;
-  onImportWorkspaceJson: (jsonText: string) => void;
+  onImportWorkspaceJson: (jsonText: string, guardToken?: string) => void;
   onResetWorkspace: () => void;
   onUploadError?: (message: string) => void;
+  workspaceKey?: string;
+  draftsByMonth?: Record<number, MonthInlineDraft>;
+  onChangeDraftsByMonth?: React.Dispatch<React.SetStateAction<Record<number, MonthInlineDraft>>>;
+  onCaptureGuardToken?: () => string;
+  onIsGuardTokenValid?: (token?: string) => boolean;
 }
 
 const ALL_MONTHS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] as const;
 const MAX_OFFICE_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_SNAPSHOT_JSON_BYTES = 15 * 1024 * 1024;
 const MAX_ATTACHMENT_IMAGE_BYTES = 10 * 1024 * 1024;
-
-interface MonthInlineDraft {
-  catId: ITEICategoryId;
-  days: string;
-  content: string;
-  stagedEntries: Partial<Record<ITEICategoryId, { content: string; days: number }>>;
-}
 
 function createEmptyMonthDraft(): MonthInlineDraft {
   return {
@@ -108,12 +113,22 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
     onImportWorkspaceJson,
     onResetWorkspace,
     onUploadError,
+    workspaceKey,
+    onCaptureGuardToken,
+    onIsGuardTokenValid,
   } = props;
 
-  // Data tab: inline month entry state (strictly isolated per month)
+  // Data tab: inline month entry state (strictly isolated per workspace partition & month)
   const [entryMonth, setEntryMonth] = useState<number | null>(null);
-  const [draftsByMonth, setDraftsByMonth] = useState<Record<number, MonthInlineDraft>>({});
+  const [internalDraftsByMonth, setInternalDraftsByMonth] = useState<
+    Record<number, MonthInlineDraft>
+  >({});
+  const draftsByMonth = props.draftsByMonth ?? internalDraftsByMonth;
+  const setDraftsByMonth = props.onChangeDraftsByMonth ?? setInternalDraftsByMonth;
   const [isBuildingMonth, setIsBuildingMonth] = useState(false);
+
+  const metaRef = useRef<UserMetaSupplement>(meta);
+  metaRef.current = meta;
 
   const getDraft = (m: number): MonthInlineDraft => draftsByMonth[m] ?? createEmptyMonthDraft();
 
@@ -139,6 +154,13 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
   const [editingProjId, setEditingProjId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
   const [editCode, setEditCode] = useState('');
+
+  useEffect(() => {
+    setEntryMonth(null);
+    setSelectedProjIds([]);
+    setEditingProjId(null);
+    setYearDraft(null);
+  }, [workspaceKey]);
 
   const addXlsxRef = useRef<HTMLInputElement | null>(null);
   const priorRef = useRef<HTMLInputElement | null>(null);
@@ -191,10 +213,16 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
       onUploadError?.(`文件「${oversized.name}」超过 20 MB 大小上限，请检查后重新选择。`);
       return;
     }
+    const guardToken = onCaptureGuardToken?.();
     const loaded: MonthlyFileInput[] = await Promise.all(
       selected.map(async (f) => ({ filename: f.name, buffer: await readFileBytes(f) })),
     );
-    onUploadMonthly(loaded);
+    if (onIsGuardTokenValid && !onIsGuardTokenValid(guardToken)) return;
+    if (guardToken !== undefined) {
+      onUploadMonthly(loaded, guardToken);
+    } else {
+      onUploadMonthly(loaded);
+    }
   };
 
   const handleStageCategory = (): void => {
@@ -237,6 +265,7 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
     }
     if (Object.keys(finalEntries).length === 0) return;
 
+    const guardToken = onCaptureGuardToken?.();
     setIsBuildingMonth(true);
     try {
       const file = await buildMonthlyWorkbookFromOnlineDraft({
@@ -245,13 +274,18 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
         employeeName: meta.employeeName.trim() || '未知姓名',
         entries: finalEntries,
       });
-      onUploadMonthly([file]);
+      if (onIsGuardTokenValid && !onIsGuardTokenValid(guardToken)) return;
       setDraftsByMonth((prev) => {
         const next = { ...prev };
         delete next[targetMonth];
         return next;
       });
       setEntryMonth((prev) => (prev === targetMonth ? null : prev));
+      if (guardToken !== undefined) {
+        onUploadMonthly([file], guardToken);
+      } else {
+        onUploadMonthly([file]);
+      }
     } finally {
       setIsBuildingMonth(false);
     }
@@ -270,6 +304,8 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
       e.target.value = '';
       return;
     }
+    const guardToken = onCaptureGuardToken?.();
+    e.target.value = '';
     const added: AttachmentImage[] = await Promise.all(
       imageFiles.map(async (file) => {
         const isJpeg = file.type === 'image/jpeg' || /\.jpe?g$/i.test(file.name);
@@ -281,11 +317,17 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
         };
       }),
     );
-    onChangeMeta({
-      ...meta,
-      attachments: [...(meta.attachments ?? []), ...added],
-    });
-    e.target.value = '';
+    if (onIsGuardTokenValid && !onIsGuardTokenValid(guardToken)) return;
+    const latestMeta = metaRef.current;
+    const nextMeta: UserMetaSupplement = {
+      ...latestMeta,
+      attachments: [...(latestMeta.attachments ?? []), ...added],
+    };
+    if (guardToken !== undefined) {
+      onChangeMeta(nextMeta, guardToken);
+    } else {
+      onChangeMeta(nextMeta);
+    }
   };
 
   const toggleProjectSelect = (proj: CanonicalProject): void => {
@@ -571,8 +613,16 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
                     e.target.value = '';
                     return;
                   }
-                  void readFileBytes(f).then((bytes) => onUploadPriorDocx(f.name, bytes));
+                  const guardToken = onCaptureGuardToken?.();
                   e.target.value = '';
+                  void readFileBytes(f).then((bytes) => {
+                    if (onIsGuardTokenValid && !onIsGuardTokenValid(guardToken)) return;
+                    if (guardToken !== undefined) {
+                      onUploadPriorDocx(f.name, bytes, guardToken);
+                    } else {
+                      onUploadPriorDocx(f.name, bytes);
+                    }
+                  });
                 }}
               />
             </div>
@@ -907,13 +957,22 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
                     e.target.value = '';
                     return;
                   }
-                  void f.text().then((txt) => onImportWorkspaceJson(txt));
+                  const guardToken = onCaptureGuardToken?.();
                   e.target.value = '';
+                  void f.text().then((txt) => {
+                    if (onIsGuardTokenValid && !onIsGuardTokenValid(guardToken)) return;
+                    if (guardToken !== undefined) {
+                      onImportWorkspaceJson(txt, guardToken);
+                    } else {
+                      onImportWorkspaceJson(txt);
+                    }
+                  });
                 }}
               />
               <button
                 type="button"
                 className="itei-btn-ghost itei-btn-xs"
+                title="清空当前账号工作台及本机缓存"
                 onClick={onResetWorkspace}
               >
                 <IconRefresh size={13} stroke={2} aria-hidden="true" />
