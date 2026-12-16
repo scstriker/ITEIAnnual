@@ -4,9 +4,11 @@ import {
   ITEI_CATEGORY_MAP,
   resolveActiveSegmentText,
   type ArbitrationItem,
+  type ArbitrationKind,
   type CanonicalAnnualLedger,
   type CanonicalProject,
   type IngestionAnomaly,
+  type IngestionAnomalyType,
   type ITEICategoryId,
   type RevisionSegment,
   type SheetProjectRow,
@@ -189,10 +191,12 @@ function resolveProjectActiveSummary(
 ): string {
   const seg = segmentByProjectId.get(project.projectId);
   if (seg) {
-    const text = resolveActiveSegmentText(seg);
+    const text = resolveActiveSegmentText(seg).replace(/^[，,：:；;\s]+/u, '').trim();
     if (text) return text;
   }
-  return project.finalMilestoneSummary || project.canonicalName;
+  return (project.finalMilestoneSummary || project.canonicalName)
+    .replace(/^[，,：:；;\s]+/u, '')
+    .trim();
 }
 
 function normalizeMatchToken(s: string): string {
@@ -357,14 +361,20 @@ function formatAliasesAndFission(
   if (project.shortCode) {
     parts.push(`简称：${project.shortCode}`);
   }
-  const distinctAliases = project.aliases.filter((a) => a && a !== project.canonicalName);
+  const distinctAliases = Array.from(
+    new Set(
+      project.aliases
+        .map((a) => a.trim())
+        .filter((a) => a && a !== project.canonicalName)
+    )
+  );
   if (distinctAliases.length > 0) {
     parts.push(`曾用名：${distinctAliases.join(' / ')}`);
   }
   if (project.parentProjectId) {
     const parent = projectById.get(project.parentProjectId);
     parts.push(
-      `裂变自：${project.parentProjectId}${parent ? `(${parent.canonicalName})` : ''}`
+      `拆分自：${project.parentProjectId}${parent ? `(${parent.canonicalName})` : ''}`
     );
   }
   if (project.childProjectIds && project.childProjectIds.length > 0) {
@@ -374,7 +384,7 @@ function formatAliasesAndFission(
         return child ? `${cid}(${child.canonicalName})` : cid;
       })
       .join('、');
-    parts.push(`裂变子项：${childrenDesc}`);
+    parts.push(`拆分派生子项：${childrenDesc}`);
   }
   return parts.length > 0 ? parts.join('\n') : '—';
 }
@@ -398,7 +408,7 @@ function formatProjectMilestoneAndStatus(
     lines.push(`累计产出：${delivStr}`);
   }
   if (project.hasPhaseRegression) {
-    lines.push('【状态机提示】存在跨月阶段回退记录，请结合多期任务核验');
+    lines.push('提示：存在跨月阶段回退记录，请结合多期任务核验');
   }
   return lines.join('\n') || '—';
 }
@@ -576,15 +586,15 @@ function buildSheet2EvolutionMatrix(
     const adjRow = ws.getRow(currentRow);
     adjRow.getCell(1).value = 'ADJ-00';
     adjRow.getCell(2).value = '非项目零散调差';
-    adjRow.getCell(3).value = '无具体项目归属的核定工时闭环补偿';
-    adjRow.getCell(4).value = '见工时审计表幽灵/零散调差记录';
+    adjRow.getCell(3).value = '其他零散核定工时补差';
+    adjRow.getCell(4).value = '见审计日志中的无正文工时与零散补差记录';
     adjRow.getCell(5).value = '—';
     adjRow.getCell(6).value = '—';
     for (let m = 1; m <= 12; m++) {
       adjRow.getCell(6 + m).value = '—';
     }
     adjRow.getCell(19).value = nonProjectDiff;
-    adjRow.getCell(20).value = '保障分类汇总与项目矩阵全年核定总工时严格守恒';
+    adjRow.getCell(20).value = '用于保障分类汇总与项目台账全年核定总工时一致';
 
     const adjAlign: Partial<Record<number, ExcelJS.Alignment['horizontal']>> = {
       1: 'center',
@@ -632,10 +642,14 @@ function buildSheet2EvolutionMatrix(
   countRow.getCell(1).value = '当月并行活跃项目数（项）';
   for (let m = 1; m <= 12; m++) {
     const colLetter = colIndexToLetter(6 + m);
-    countRow.getCell(6 + m).value = {
-      formula: `COUNTIF(${colLetter}3:${colLetter}${lastProjectOnlyRow},"<>—")`,
-      result: ledger.projects.length === 0 ? 0 : activeCountByMonth[m],
-    };
+    if (lastProjectOnlyRow >= 3) {
+      countRow.getCell(6 + m).value = {
+        formula: `COUNTIF(${colLetter}3:${colLetter}${lastProjectOnlyRow},"<>—")`,
+        result: ledger.projects.length === 0 ? 0 : activeCountByMonth[m],
+      };
+    } else {
+      countRow.getCell(6 + m).value = 0;
+    }
   }
   countRow.getCell(19).value = ledger.projects.length;
   countRow.getCell(20).value = '按月统计活跃执行项目密度';
@@ -1187,8 +1201,35 @@ function buildSheet3FlagshipAndLedgers(
 // Sheet 4: 工时审计与消歧溯源日志
 // ============================================================================
 
+const SEVERITY_LABEL: Record<IngestionAnomaly['severity'], string> = {
+  info: '提示',
+  warning: '待确认',
+  error: '错误',
+};
+
+const ANOMALY_TYPE_LABEL: Record<IngestionAnomalyType, string> = {
+  HOURS_MISMATCH: '分项与小计不一致',
+  FORMULA_HARDCODE_DIFF: '合计值与分项和不一致',
+  PHANTOM_HOURS: '无正文工时',
+  TRUNCATED_FRAGMENT: '残缺片段',
+  MISSING_EMPLOYEE_NAME: '姓名缺失补全',
+  STALE_SHEET2_DATE: '附表日期陈旧',
+  BROKEN_SHEET2_BANNER: '附表表头错位',
+  MISSING_MONTHS: '缺失月份提示',
+  DUPLICATE_MONTH_OVERRIDDEN: '同月重复覆盖',
+};
+
+const ARBITRATION_KIND_LABEL: Record<ArbitrationKind, string> = {
+  HOURS_CONFLICT: '工时差异',
+  PHANTOM_HOURS_CONFIRM: '无正文工时',
+  ENTITY_MERGE: '跨月更名',
+  CATEGORY_DRIFT: '跨类归口',
+  FRAGMENT_DISCARD: '残缺片段',
+  PHASE_REGRESSION: '阶段回退',
+};
+
 function formatAnomalyDecision(a: IngestionAnomaly): string {
-  const details: string[] = [`级别: ${a.severity.toUpperCase()}`];
+  const details: string[] = [`级别：${SEVERITY_LABEL[a.severity] ?? a.severity}`];
   if (a.cellDays !== undefined) details.push(`账面=${formatDaysNumber(a.cellDays)}天`);
   if (a.itemizedSumDays !== undefined) details.push(`分项和=${formatDaysNumber(a.itemizedSumDays)}天`);
   if (a.recommendedDays !== undefined) details.push(`推荐核定=${formatDaysNumber(a.recommendedDays)}天`);
@@ -1278,7 +1319,7 @@ function buildSheet4AuditAndProvenance(
       const evidenceText = anom.spanId ?? '—';
 
       row.getCell(1).value = anom.id;
-      row.getCell(2).value = `原始探针 / ${anom.type}`;
+      row.getCell(2).value = `月报核查 / ${ANOMALY_TYPE_LABEL[anom.type] ?? anom.type}`;
       row.getCell(3).value = anom.month ? `${anom.month}月` : '跨月/全年';
       row.getCell(4).value = anom.cellRef || '—';
       row.getCell(5).value = catText;
@@ -1323,7 +1364,7 @@ function buildSheet4AuditAndProvenance(
       const evidenceText = evidenceParts.join('\n') || '—';
 
       row.getCell(1).value = arb.id;
-      row.getCell(2).value = `工时与消歧仲裁 / ${arb.kind}`;
+      row.getCell(2).value = `核定处理 / ${ARBITRATION_KIND_LABEL[arb.kind] ?? arb.kind}`;
       row.getCell(3).value = arb.month ? `${arb.month}月` : '跨月';
       row.getCell(4).value = extractArbitrationCellRef(arb);
       row.getCell(5).value = catText;
@@ -1392,13 +1433,20 @@ function buildSheet4AuditAndProvenance(
           ? `[跨类游移] ${observedCats}`
           : observedCats;
 
-      const aliasesStr = proj.aliases.length > 0 ? proj.aliases.join('；') : '—';
+      const distinctAliases = Array.from(
+        new Set(
+          proj.aliases
+            .map((a) => a.trim())
+            .filter((a) => a && a !== proj.canonicalName)
+        )
+      );
+      const aliasesStr = distinctAliases.length > 0 ? distinctAliases.join('；') : '—';
       const fissionParts: string[] = [];
       if (proj.parentProjectId) fissionParts.push(`父项目: ${proj.parentProjectId}`);
       if (proj.childProjectIds && proj.childProjectIds.length > 0) {
-        fissionParts.push(`裂变子项目: ${proj.childProjectIds.join(', ')}`);
+        fissionParts.push(`拆分派生子项目: ${proj.childProjectIds.join(', ')}`);
       }
-      const fissionStr = fissionParts.length > 0 ? fissionParts.join('｜') : '独立演进（无裂变）';
+      const fissionStr = fissionParts.length > 0 ? fissionParts.join('｜') : '独立推进';
       const spanIdsStr =
         proj.allSourceSpanIds && proj.allSourceSpanIds.length > 0
           ? proj.allSourceSpanIds.join(', ')

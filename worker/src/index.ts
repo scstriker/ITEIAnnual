@@ -11,9 +11,12 @@
 import { Hono, type Context } from 'hono';
 
 import {
+  extractContextUser,
+  isDevBypassAllowed,
   verifyRequestOrigin,
   verifyZeroTrustRequest,
   type AuthEnv,
+  type AuthResult,
 } from './auth';
 import {
   detectProviderAvailability,
@@ -27,7 +30,8 @@ import {
   type LlmEnv,
 } from './llmProxy';
 import {
-  checkAndConsumeQuota,
+  checkAndConsumeAccountQuota,
+  QuotaConfigurationError,
   QuotaGuardDO,
   type DurableObjectNamespaceLike,
   type QuotaEnv,
@@ -152,6 +156,15 @@ async function readBoundedJsonBody(
   }
 }
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function readHonoContextUser(c: Context<any>): unknown {
+  try {
+    return (c as unknown as { get?: (key: string) => unknown }).get?.('user');
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Creates the `/api/annual` Hono router so `scstriker/ITEINav` can mount it directly via:
  * `app.route('/api/annual', createAnnualApiRouter())`
@@ -165,17 +178,50 @@ export function createAnnualApiRouter(options: AnnualRouterOptions = {}): Hono<a
     applySecurityHeaders(c.res.headers, true);
   });
 
-  router.get('/health', (c) => {
+  router.get('/health', async (c) => {
     const env = (c.env ?? {}) as AnnualWorkerEnv;
     const { activeProvider, providers } = detectProviderAvailability(env);
+    const contextUser = readHonoContextUser(c);
+    const hasContextUser = extractContextUser(contextUser) !== null;
     const cfAccessConfigured = Boolean(
       (env.CF_ACCESS_TEAM_DOMAIN ?? env.ACCESS_TEAM_DOMAIN)?.trim() &&
         (env.CF_ACCESS_AUD ?? env.ACCESS_AUD)?.trim(),
     );
-    const iteiNavSessionConfigured = Boolean(
-      env.BETTER_AUTH_SECRET?.trim() || env.ITEINAV_AUTH_VERIFY_URL?.trim(),
-    );
-    const devBypass = env.DEV_BYPASS_AUTH === 'true' && env.ENVIRONMENT !== 'production';
+    const iteiNavSessionConfigured =
+      env.ENVIRONMENT === 'production'
+        ? Boolean(env.ITEINAV_AUTH_VERIFY_URL?.trim() || hasContextUser)
+        : Boolean(
+            env.BETTER_AUTH_SECRET?.trim() ||
+              env.ITEINAV_AUTH_VERIFY_URL?.trim() ||
+              hasContextUser,
+          );
+    const devBypass = isDevBypassAllowed(c.req.raw, env);
+
+    let authResult: AuthResult;
+    try {
+      authResult = await verifyZeroTrustRequest(c.req.raw, env, {
+        fetchImpl: options.fetchImpl,
+        now: options.now,
+        contextUser,
+      });
+    } catch {
+      authResult = {
+        ok: false,
+        status: 401,
+        code: 'unauthorized',
+        message: 'unauthenticated',
+      };
+    }
+
+    const viewer = authResult.ok
+      ? {
+          authenticated: true,
+          subject: authResult.subject,
+          email: authResult.email,
+          name: authResult.name,
+          method: authResult.method,
+        }
+      : { authenticated: false };
 
     return c.json(
       {
@@ -190,14 +236,18 @@ export function createAnnualApiRouter(options: AnnualRouterOptions = {}): Hono<a
           iteiNavSessionConfigured,
           devBypass,
         },
+        viewer,
       },
       200,
     );
   });
 
-  async function guardAndReadMutatingRequest(
+  async function authenticateAndReadMutatingRequest(
     c: Context<{ Bindings: AnnualWorkerEnv }>,
-  ): Promise<{ ok: true; body: unknown; env: AnnualWorkerEnv } | { ok: false; response: Response }> {
+  ): Promise<
+    | { ok: true; body: unknown; env: AnnualWorkerEnv; subject: string }
+    | { ok: false; response: Response }
+  > {
     const env = (c.env ?? {}) as AnnualWorkerEnv;
 
     // 1. Strict Origin Gate (403)
@@ -240,6 +290,7 @@ export function createAnnualApiRouter(options: AnnualRouterOptions = {}): Hono<a
     const authResult = await verifyZeroTrustRequest(c.req.raw, env, {
       fetchImpl: options.fetchImpl,
       now: options.now,
+      contextUser: readHonoContextUser(c),
     });
     if (!authResult.ok) {
       return {
@@ -257,9 +308,37 @@ export function createAnnualApiRouter(options: AnnualRouterOptions = {}): Hono<a
       };
     }
 
-    // 4. Daily Quota Circuit Breaker (429 with clear Chinese error JSON)
+    return { ok: true, body: bodyResult.data, env, subject: authResult.subject };
+  }
+
+  async function enforceAccountAndGlobalQuota(
+    c: Context<{ Bindings: AnnualWorkerEnv }>,
+    env: AnnualWorkerEnv,
+    subject: string,
+  ): Promise<{ ok: true } | { ok: false; response: Response }> {
     const nowMs = options.now ? options.now() : Date.now();
-    const quotaCheck = await checkAndConsumeQuota(env, 'global', nowMs);
+    let quotaCheck;
+    try {
+      quotaCheck = await checkAndConsumeAccountQuota(env, subject, nowMs);
+    } catch (err) {
+      if (err instanceof QuotaConfigurationError) {
+        return {
+          ok: false,
+          response: c.json(
+            {
+              ok: false,
+              error: {
+                code: 'quota_guard_unavailable',
+                message: err.message,
+              },
+            },
+            503,
+          ),
+        };
+      }
+      throw err;
+    }
+
     c.header('X-RateLimit-Limit', String(quotaCheck.limit));
     c.header('X-RateLimit-Remaining', String(quotaCheck.remaining));
 
@@ -280,6 +359,7 @@ export function createAnnualApiRouter(options: AnnualRouterOptions = {}): Hono<a
               limit: quotaCheck.limit,
               used: quotaCheck.used,
               remaining: quotaCheck.remaining,
+              ...(quotaCheck.scope ? { scope: quotaCheck.scope } : {}),
             },
           },
           429,
@@ -287,29 +367,19 @@ export function createAnnualApiRouter(options: AnnualRouterOptions = {}): Hono<a
       };
     }
 
-    return { ok: true, body: bodyResult.data, env };
+    return { ok: true };
   }
 
   router.post('/disambiguate', async (c) => {
-    const guarded = await guardAndReadMutatingRequest(c);
+    const guarded = await authenticateAndReadMutatingRequest(c);
     if (!guarded.ok) {
       return guarded.response;
     }
 
+    // Validate business payload BEFORE consuming daily quota (Link-P1-10)
+    let validatedReq;
     try {
-      const validatedReq = validateDisambiguateRequest(guarded.body);
-      const fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
-      const result = await proxyDisambiguate(validatedReq, guarded.env, fetchImpl);
-      return c.json(
-        {
-          ok: true,
-          provider: result.provider,
-          model: result.model,
-          patch: result.patch,
-          ...result.patch,
-        },
-        200,
-      );
+      validatedReq = validateDisambiguateRequest(guarded.body);
     } catch (err) {
       if (err instanceof LlmInputValidationError) {
         return c.json(
@@ -323,6 +393,28 @@ export function createAnnualApiRouter(options: AnnualRouterOptions = {}): Hono<a
           400,
         );
       }
+      throw err;
+    }
+
+    const quotaGate = await enforceAccountAndGlobalQuota(c, guarded.env, guarded.subject);
+    if (!quotaGate.ok) {
+      return quotaGate.response;
+    }
+
+    try {
+      const fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+      const result = await proxyDisambiguate(validatedReq, guarded.env, fetchImpl);
+      return c.json(
+        {
+          ok: true,
+          provider: result.provider,
+          model: result.model,
+          patch: result.patch,
+          ...result.patch,
+        },
+        200,
+      );
+    } catch (err) {
       if (err instanceof LlmUpstreamError) {
         return c.json(
           {
@@ -332,7 +424,7 @@ export function createAnnualApiRouter(options: AnnualRouterOptions = {}): Hono<a
               message: redactSecrets(err.message, guarded.env),
             },
           },
-          err.status as 502 | 503,
+          err.status as 502 | 503 | 504,
         );
       }
       return c.json(
@@ -349,25 +441,15 @@ export function createAnnualApiRouter(options: AnnualRouterOptions = {}): Hono<a
   });
 
   router.post('/synthesize', async (c) => {
-    const guarded = await guardAndReadMutatingRequest(c);
+    const guarded = await authenticateAndReadMutatingRequest(c);
     if (!guarded.ok) {
       return guarded.response;
     }
 
+    // Validate business payload BEFORE consuming daily quota (Link-P1-10)
+    let validatedReq;
     try {
-      const validatedReq = validateSynthesizeRequest(guarded.body);
-      const fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
-      const result = await proxySynthesize(validatedReq, guarded.env, fetchImpl);
-      return c.json(
-        {
-          ok: true,
-          provider: result.provider,
-          model: result.model,
-          patch: result.patch,
-          ...result.patch,
-        },
-        200,
-      );
+      validatedReq = validateSynthesizeRequest(guarded.body);
     } catch (err) {
       if (err instanceof LlmInputValidationError) {
         return c.json(
@@ -381,6 +463,28 @@ export function createAnnualApiRouter(options: AnnualRouterOptions = {}): Hono<a
           400,
         );
       }
+      throw err;
+    }
+
+    const quotaGate = await enforceAccountAndGlobalQuota(c, guarded.env, guarded.subject);
+    if (!quotaGate.ok) {
+      return quotaGate.response;
+    }
+
+    try {
+      const fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+      const result = await proxySynthesize(validatedReq, guarded.env, fetchImpl);
+      return c.json(
+        {
+          ok: true,
+          provider: result.provider,
+          model: result.model,
+          patch: result.patch,
+          ...result.patch,
+        },
+        200,
+      );
+    } catch (err) {
       if (err instanceof LlmUpstreamError) {
         return c.json(
           {
@@ -390,7 +494,7 @@ export function createAnnualApiRouter(options: AnnualRouterOptions = {}): Hono<a
               message: redactSecrets(err.message, guarded.env),
             },
           },
-          err.status as 502 | 503,
+          err.status as 502 | 503 | 504,
         );
       }
       return c.json(

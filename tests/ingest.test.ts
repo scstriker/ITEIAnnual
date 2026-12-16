@@ -3,8 +3,17 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ExcelJS from 'exceljs';
 import { describe, expect, it } from 'vitest';
-import type { MonthlyFileInput } from '../src/core/contract';
-import { ingestMonthlyFiles, parseMonthlyWorkbook } from '../src/core/ingest';
+import type { MonthlyFileInput, MonthlyReportParsed } from '../src/core/contract';
+import { loadBuiltinDemoMonthlyFiles } from '../src/core/demoDataset';
+import {
+  assembleIngestionBundleFromReports,
+  ingestMonthlyFiles,
+  isPlaceholderEmployeeName,
+  parseMonthlyWorkbook,
+  partitionReportsByEmployeeYear,
+} from '../src/core/ingest';
+import { buildMonthlyWorkbookFromOnlineDraft } from '../src/core/manualEntry';
+import { runAnnualSynthesisPipeline } from '../src/core/pipeline';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -312,5 +321,205 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
       rank: '1',
       grantNo: 'ZL202610001234.5',
     });
+  });
+
+  it('Link-P0-02 (employee isolation): rejects mixing陈实 and 李春霞 in ingestMonthlyFiles while partitionReportsByEmployeeYear separates them cleanly', async () => {
+    expect(isPlaceholderEmployeeName('')).toBe(true);
+    expect(isPlaceholderEmployeeName('  ')).toBe(true);
+    expect(isPlaceholderEmployeeName(null)).toBe(true);
+    expect(isPlaceholderEmployeeName(undefined)).toBe(true);
+    for (const placeholder of ['未知姓名', '考核人', '待填姓名', '未填姓名', '员工']) {
+      expect(isPlaceholderEmployeeName(placeholder)).toBe(true);
+    }
+    expect(isPlaceholderEmployeeName('陈实')).toBe(false);
+    expect(isPlaceholderEmployeeName('李春霞')).toBe(false);
+    expect(isPlaceholderEmployeeName('林远航')).toBe(false);
+
+    const chenShiM07 = loadFixture(7);
+    const liChunxiaM11 = await buildMonthlyWorkbookFromOnlineDraft({
+      year: 2026,
+      month: 11,
+      employeeName: '李春霞',
+      entries: {
+        1: { content: '【25柔性传感器】完成低温漂移标定试验 - 10', days: 10 },
+      },
+    });
+    const liChunxiaSameMonth07 = await buildMonthlyWorkbookFromOnlineDraft({
+      year: 2026,
+      month: 7,
+      employeeName: '李春霞',
+      entries: {
+        1: { content: '【25柔性传感器】完成样片封装测试 - 9', days: 9 },
+      },
+    });
+
+    await expect(ingestMonthlyFiles([chenShiM07, liChunxiaM11])).rejects.toThrow(
+      /检测到不同人员的月报混入.*陈实.*李春霞/
+    );
+    // Same-month cross-person collision must ALSO be rejected rather than silently overwritten
+    await expect(ingestMonthlyFiles([chenShiM07, liChunxiaSameMonth07])).rejects.toThrow(
+      /检测到不同人员的月报混入.*陈实.*李春霞/
+    );
+
+    const parsedReports = await Promise.all([
+      parseMonthlyWorkbook(chenShiM07),
+      parseMonthlyWorkbook(liChunxiaM11),
+    ]);
+    const partitions = partitionReportsByEmployeeYear(parsedReports);
+    expect(partitions).toHaveLength(2);
+    expect(partitions.map((p) => p.key)).toEqual(['陈实::2026', '李春霞::2026']);
+    expect(partitions[0].reports.map((r) => r.month)).toEqual([7]);
+    expect(partitions[1].reports.map((r) => r.month)).toEqual([11]);
+
+    const bundleChen = assembleIngestionBundleFromReports(partitions[0].reports, {
+      targetYear: partitions[0].year,
+    });
+    const bundleLi = assembleIngestionBundleFromReports(partitions[1].reports, {
+      targetYear: partitions[1].year,
+    });
+    expect(bundleChen.employeeName).toBe('陈实');
+    expect(bundleLi.employeeName).toBe('李春霞');
+  });
+
+  it('Link-P0-02 (year isolation): rejects mixing 2025 and 2026 explicit years while allowing yearless workbooks to adopt targetYear and partitioning mixed years cleanly', async () => {
+    const chen2025M06 = await buildMonthlyWorkbookFromOnlineDraft({
+      year: 2025,
+      month: 6,
+      employeeName: '陈实',
+      entries: {
+        6: { content: '完成实验室设备年度校准台账归档 - 12', days: 12 },
+      },
+    });
+    const chen2026M07 = loadFixture(7);
+
+    await expect(ingestMonthlyFiles([chen2025M06, chen2026M07])).rejects.toThrow(
+      /检测到不同年度的月报混入.*2025年.*2026年/
+    );
+    await expect(ingestMonthlyFiles([chen2025M06], 2026)).rejects.toThrow(
+      /2025年.*2026年/
+    );
+
+    // Yearless workbook (no 20xx in A1 or filename) adopts explicit batch year / targetYear without false conflict
+    const yearlessWb = new ExcelJS.Workbook();
+    const ws = yearlessWb.addWorksheet('Sheet1');
+    ws.getCell('A1').value = '传感与仪器中心员工月工作考评表';
+    ws.getCell('A2').value = '姓名：李四';
+    ws.getCell('B3').value = '1. 纵向项目执行\n完成样机联调测试 - 8';
+    ws.getCell('C3').value = 8;
+    ws.getCell('C11').value = 8;
+    const yearlessBuf = new Uint8Array((await yearlessWb.xlsx.writeBuffer()) as ArrayBuffer);
+    const yearlessBundle = await ingestMonthlyFiles(
+      [{ filename: '传感与仪器中心-李四-7月.xlsx', buffer: yearlessBuf }],
+      2025
+    );
+    expect(yearlessBundle.year).toBe(2025);
+    expect(yearlessBundle.reports[0].yearHint).toBe(2025);
+
+    const parsedMixedYears = await Promise.all([
+      parseMonthlyWorkbook(chen2025M06),
+      parseMonthlyWorkbook(chen2026M07),
+    ]);
+    const partitions = partitionReportsByEmployeeYear(parsedMixedYears);
+    expect(partitions).toHaveLength(2);
+    expect(partitions.map((p) => p.key)).toEqual(['陈实::2025', '陈实::2026']);
+    expect(partitions[0].year).toBe(2025);
+    expect(partitions[0].reports.map((r) => r.month)).toEqual([6]);
+    expect(partitions[1].year).toBe(2026);
+    expect(partitions[1].reports.map((r) => r.month)).toEqual([7]);
+  });
+
+  it('PR-P1-2: deduplicates strictly by parsed sheet header month rather than filename month ("7月考评表.xlsx" + "7月考评表_副本.xlsx" with A1=7月 and A1=8月 both survive)', async () => {
+    async function makeHeaderWorkbook(filename: string, headerText: string, content: string): Promise<MonthlyFileInput> {
+      const wb = new ExcelJS.Workbook();
+      const ws = wb.addWorksheet('林远航');
+      ws.getCell('A1').value = headerText;
+      ws.getCell('A2').value = '姓名：林远航';
+      ws.getCell('B3').value = `1. 纵向项目执行\n${content} - 10`;
+      ws.getCell('C3').value = 10;
+      ws.getCell('C11').value = 10;
+      const raw = await wb.xlsx.writeBuffer();
+      return { filename, buffer: new Uint8Array(raw as ArrayBuffer) };
+    }
+
+    const julyFile = await makeHeaderWorkbook(
+      '7月考评表.xlsx',
+      '2026年7月工作考评表',
+      '【24工业MEMS】完成 7 月高温老化采样'
+    );
+    const augustMisnamedAsJulyCopy = await makeHeaderWorkbook(
+      '7月考评表_副本.xlsx',
+      '2026年8月工作考评表',
+      '【24工业MEMS】完成 8 月寿命退化曲线拟合'
+    );
+
+    const bundle = await ingestMonthlyFiles([julyFile, augustMisnamedAsJulyCopy]);
+    expect(bundle.coveredMonths).toEqual([7, 8]);
+    expect(bundle.reports).toHaveLength(2);
+    expect(bundle.reports[0].month).toBe(7);
+    expect(bundle.reports[0].filename).toBe('7月考评表.xlsx');
+    expect(bundle.reports[1].month).toBe(8);
+    expect(bundle.reports[1].filename).toBe('7月考评表_副本.xlsx');
+    expect(bundle.allAnomalies.some((a) => a.type === 'DUPLICATE_MONTH_OVERRIDDEN')).toBe(false);
+  });
+
+  it('PR-P1-1: preserves snapshot-restored seedReports (months 1..10) when appending month 11 in ingestMonthlyFiles and runAnnualSynthesisPipeline', async () => {
+    const demoFilesM01ToM10 = await loadBuiltinDemoMonthlyFiles();
+    const initialBundle = await ingestMonthlyFiles(demoFilesM01ToM10);
+    expect(initialBundle.coveredMonths).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+    // Simulate JSON serialization/deserialization from a v2 workspace snapshot
+    const restoredSeedReports = JSON.parse(
+      JSON.stringify(initialBundle.reports)
+    ) as MonthlyReportParsed[];
+
+    const month11Input = await buildMonthlyWorkbookFromOnlineDraft({
+      year: 2026,
+      month: 11,
+      employeeName: '林远航',
+      entries: {
+        1: { content: '【24工业MEMS】完成课题结题验收材料装订与归档 - 10', days: 10 },
+        6: { content: '传感器可靠性数据平台（SRDP）v1.3 年度运维巡检 - 8', days: 8 },
+      },
+    });
+
+    const mergedBundle = await ingestMonthlyFiles([month11Input], undefined, {
+      seedReports: restoredSeedReports,
+    });
+    expect(mergedBundle.employeeName).toBe('林远航');
+    expect(mergedBundle.year).toBe(2026);
+    expect(mergedBundle.coveredMonths).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(mergedBundle.missingMonths).toEqual([12]);
+
+    const pipelineState = await runAnnualSynthesisPipeline({
+      monthlyFiles: [month11Input],
+      seedReports: restoredSeedReports,
+      metaOverrides: {
+        year: undefined,
+      },
+    });
+    expect(pipelineState.bundle.coveredMonths).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(pipelineState.ledger.coveredMonths).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(pipelineState.resolvedMeta.employeeName).toBe('林远航');
+    expect(pipelineState.resolvedMeta.year).toBe(2026);
+  });
+
+  it('P0-01: loadBuiltinDemoMonthlyFiles generates 10 purely synthetic workbooks for 林远航 with zero real employee data', async () => {
+    const demoSource = fs.readFileSync(
+      path.join(__dirname, '..', 'src', 'core', 'demoDataset.ts'),
+      'utf8'
+    );
+    expect(demoSource).not.toMatch(/陈实|李春霞|23球管|光子CT|ITEIResearch/);
+
+    const demoFiles = await loadBuiltinDemoMonthlyFiles();
+    expect(demoFiles).toHaveLength(10);
+
+    const bundle = await ingestMonthlyFiles(demoFiles);
+    expect(bundle.employeeName).toBe('林远航');
+    expect(bundle.year).toBe(2026);
+    expect(bundle.coveredMonths).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+    const serialized = JSON.stringify(bundle);
+    expect(serialized).toContain('林远航');
+    expect(serialized).not.toMatch(/陈实|李春霞|23球管|光子CT/);
   });
 });

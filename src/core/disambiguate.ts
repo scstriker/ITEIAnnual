@@ -118,27 +118,10 @@ const DOMAIN_SYNONYM_REPLACEMENTS: Array<[RegExp, string]> = [
   [/技术就绪度/g, 'TRL'],
   [/制造成熟度/g, 'MRL'],
   [/主动健康/g, '医养康一体化'],
-  [/23球管(?!可靠性)/g, '23球管可靠性'],
   [/网页|门户|官网/g, '网站'],
 ];
 
 const DOMAIN_FAMILY_RULES: readonly DomainFamilyRule[] = [
-  {
-    familyKey: 'FAM_22_ULTRASOUND',
-    canonicalName: '22超声',
-    shortCode: '22超声',
-    confidence: 0.98,
-    matches: ({ leadTitle, normalizedBody }) =>
-      leadTitle.includes('22超声') || normalizedBody.includes('22超声'),
-  },
-  {
-    familyKey: 'FAM_23_TUBE',
-    canonicalName: '23球管可靠性',
-    shortCode: '23球管可靠性',
-    confidence: 0.98,
-    matches: ({ leadTitle, normalizedBody }) =>
-      leadTitle.includes('23球管') || normalizedBody.includes('23球管可靠性'),
-  },
   {
     familyKey: 'FAM_YIYANGKANG',
     canonicalName: '医养康一体化',
@@ -465,8 +448,130 @@ function stripActionAndNoise(title: string): string {
     .trim();
 }
 
-function applyDomainSynonyms(text: string): string {
+interface DynamicYearCodeContext {
+  expansionMap: Map<string, string>;
+  extraSynonyms: Array<[RegExp, string]>;
+  familyRules: readonly DomainFamilyRule[];
+}
+
+function escapeRegExpLiteral(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractDelimitedYearCode(raw?: string | null): string | null {
+  if (!raw) return null;
+  const cleaned = stripActionAndNoise(raw.trim());
+  const m = cleaned.match(/^(2[0-9])([\u4e00-\u9fa5]{2,10})$/u);
+  if (!m) return null;
+  if (MEASURE_OR_DATE_CHAR_RE.test(m[2])) return null;
+  return `${m[1]}${m[2]}`;
+}
+
+function buildDynamicYearCodeContext(
+  bundle: IngestionBundle,
+  priorBaseline: PriorDocxBaseline | null | undefined,
+  validActualItems: RawWorkItem[],
+): DynamicYearCodeContext {
+  const rawObservedCodes = new Set<string>();
+
+  for (const rep of bundle.reports) {
+    for (const row of rep.projectRows ?? []) {
+      const c = extractDelimitedYearCode(row.name);
+      if (c) rawObservedCodes.add(c);
+    }
+  }
+  for (const known of priorBaseline?.knownProjectAliases ?? []) {
+    const c = extractDelimitedYearCode(known.canonicalCode);
+    if (c) rawObservedCodes.add(c);
+  }
+  for (const item of validActualItems) {
+    const fromHint = extractDelimitedYearCode(item.extractedTitleHint);
+    if (fromHint) rawObservedCodes.add(fromHint);
+    const text = item.cleanedText || '';
+    for (const m of text.matchAll(/【([^】]{2,24})】/gu)) {
+      const c = extractDelimitedYearCode(m[1]);
+      if (c) rawObservedCodes.add(c);
+    }
+    const colonHead = text.match(/^([^：:\n，,。；;]{2,14})\s*[：:]/u);
+    if (colonHead) {
+      const c = extractDelimitedYearCode(colonHead[1]);
+      if (c) rawObservedCodes.add(c);
+    }
+  }
+
+  const sortedDesc = Array.from(rawObservedCodes).sort(
+    (a, b) => b.length - a.length || a.localeCompare(b),
+  );
+  const canonicalCodes: string[] = [];
+  const expansionMap = new Map<string, string>();
+
+  for (const code of sortedDesc) {
+    const longerMatches =
+      code.length >= 4 ? canonicalCodes.filter((c) => c.startsWith(code)) : [];
+    if (longerMatches.length === 1) {
+      expansionMap.set(code, longerMatches[0]);
+    } else if (longerMatches.length === 0) {
+      canonicalCodes.push(code);
+    }
+  }
+
+  for (const canonical of canonicalCodes) {
+    const strippedStem = canonical.replace(/(?:可靠性|专项|课题|项目|研究|技术)$/u, '');
+    if (strippedStem !== canonical && strippedStem.length >= 4) {
+      const matchingCanonicals = canonicalCodes.filter((c) => c.startsWith(strippedStem));
+      if (matchingCanonicals.length === 1 && !expansionMap.has(strippedStem)) {
+        expansionMap.set(strippedStem, canonical);
+      }
+    }
+  }
+
+  const extraSynonyms: Array<[RegExp, string]> = [];
+  for (const [stem, target] of expansionMap.entries()) {
+    const suffix = target.slice(stem.length);
+    if (suffix.length > 0) {
+      extraSynonyms.push([
+        new RegExp(`${escapeRegExpLiteral(stem)}(?!${escapeRegExpLiteral(suffix)})`, 'g'),
+        target,
+      ]);
+    }
+  }
+
+  const dynamicRules: DomainFamilyRule[] = [...canonicalCodes]
+    .sort((a, b) => a.localeCompare(b))
+    .map((canonical) => {
+      const stems = [
+        canonical,
+        ...Array.from(expansionMap.entries())
+          .filter(([, target]) => target === canonical)
+          .map(([stem]) => stem),
+      ];
+      return {
+        familyKey: `FAM_YEAR_CODE_${canonical}`,
+        canonicalName: canonical,
+        shortCode: canonical,
+        confidence: 0.98,
+        matches: ({ leadTitle, normalizedBody }) =>
+          stems.some((s) => leadTitle.includes(s)) || normalizedBody.includes(canonical),
+      };
+    });
+
+  return {
+    expansionMap,
+    extraSynonyms,
+    familyRules: [...dynamicRules, ...DOMAIN_FAMILY_RULES],
+  };
+}
+
+function applyDomainSynonyms(
+  text: string,
+  extraSynonyms?: ReadonlyArray<[RegExp, string]>,
+): string {
   let out = text;
+  if (extraSynonyms) {
+    for (const [pattern, replacement] of extraSynonyms) {
+      out = out.replace(pattern, replacement);
+    }
+  }
   for (const [pattern, replacement] of DOMAIN_SYNONYM_REPLACEMENTS) {
     out = out.replace(pattern, replacement);
   }
@@ -476,6 +581,7 @@ function applyDomainSynonyms(text: string): string {
 function extractExplicitCodes(
   item: RawWorkItem,
   leadTitle: string,
+  yearCodeExpansionMap?: ReadonlyMap<string, string>,
 ): {
   explicitCodes: string[];
   guillemetTitles: string[];
@@ -487,7 +593,8 @@ function extractExplicitCodes(
   const english = new Set<string>();
 
   for (const m of fullText.matchAll(/【([^】]{2,24})】/gu)) {
-    codes.add(m[1].trim());
+    const rawBracket = m[1].trim();
+    codes.add(yearCodeExpansionMap?.get(rawBracket) ?? rawBracket);
   }
   for (const m of fullText.matchAll(/《([^》]{2,40})》/gu)) {
     const title = m[1].trim();
@@ -495,13 +602,21 @@ function extractExplicitCodes(
     codes.add(`STD:${title}`);
   }
 
-  // 年份前缀纵向课题简称（如 22超声、23球管可靠性）：要求出现在去动作前缀后的标题起始处，且非量词/英文后缀（排除 SWG26、22个产品）
+  // 年份前缀纵向课题简称：要求出现在去动作前缀后的标题起始处，且非量词/英文后缀（排除 SWG26、22个产品）
   const yearPrefixMatch = leadTitle.match(/^(2[0-9])([\u4e00-\u9fa5]{2,10})/u);
   if (yearPrefixMatch) {
     const tail = yearPrefixMatch[2];
     if (!MEASURE_OR_DATE_CHAR_RE.test(tail)) {
       const rawCode = `${yearPrefixMatch[1]}${tail}`;
-      const normalizedCode = rawCode.startsWith('23球管') ? '23球管可靠性' : rawCode;
+      let normalizedCode = yearCodeExpansionMap?.get(rawCode) ?? rawCode;
+      if (yearCodeExpansionMap && normalizedCode === rawCode) {
+        for (const [stem, target] of yearCodeExpansionMap.entries()) {
+          if (rawCode.startsWith(stem)) {
+            normalizedCode = target;
+            break;
+          }
+        }
+      }
       codes.add(normalizedCode);
     }
   }
@@ -555,8 +670,11 @@ function extractExplicitCodes(
   };
 }
 
-function extractCjkBigramsAndTokens(text: string): string[] {
-  const normalized = applyDomainSynonyms(text.toLowerCase());
+function extractCjkBigramsAndTokens(
+  text: string,
+  extraSynonyms?: ReadonlyArray<[RegExp, string]>,
+): string[] {
+  const normalized = applyDomainSynonyms(text.toLowerCase(), extraSynonyms);
   const grams: string[] = [];
 
   for (const m of normalized.matchAll(/[a-z][a-z0-9_-]{1,24}|(?:^|[^a-z0-9])\d{2}[\u4e00-\u9fa5]{2,6}/gu)) {
@@ -581,17 +699,24 @@ function extractCjkBigramsAndTokens(text: string): string[] {
   return grams;
 }
 
-function extractFeatures(item: RawWorkItem): ExtractedItemFeatures {
+function extractFeatures(
+  item: RawWorkItem,
+  yearCtx?: DynamicYearCodeContext,
+): ExtractedItemFeatures {
   const rawLead = extractLeadTitle(item);
   const strippedLead = stripActionAndNoise(rawLead) || rawLead;
-  const normalizedLead = applyDomainSynonyms(strippedLead);
-  const normalizedBody = applyDomainSynonyms(cleanSurfaceText(item.cleanedText || item.rawText));
+  const normalizedLead = applyDomainSynonyms(strippedLead, yearCtx?.extraSynonyms);
+  const normalizedBody = applyDomainSynonyms(
+    cleanSurfaceText(item.cleanedText || item.rawText),
+    yearCtx?.extraSynonyms,
+  );
   const { explicitCodes, guillemetTitles, englishTokens } = extractExplicitCodes(
     item,
     strippedLead,
+    yearCtx?.expansionMap,
   );
-  const titleGrams = extractCjkBigramsAndTokens(normalizedLead);
-  const bodyGrams = extractCjkBigramsAndTokens(normalizedBody);
+  const titleGrams = extractCjkBigramsAndTokens(normalizedLead, yearCtx?.extraSynonyms);
+  const bodyGrams = extractCjkBigramsAndTokens(normalizedBody, yearCtx?.extraSynonyms);
 
   return {
     item,
@@ -937,8 +1062,11 @@ function chooseRepresentativeName(
   };
 }
 
-function matchDomainFamily(feat: ExtractedItemFeatures): DomainFamilyRule | undefined {
-  for (const rule of DOMAIN_FAMILY_RULES) {
+function matchDomainFamily(
+  feat: ExtractedItemFeatures,
+  rules: readonly DomainFamilyRule[] = DOMAIN_FAMILY_RULES,
+): DomainFamilyRule | undefined {
+  for (const rule of rules) {
     if (rule.matches(feat)) {
       return rule;
     }
@@ -950,10 +1078,11 @@ function clusterMaxAffinityToPlan(
   cluster: WorkingCluster,
   planFeat: ExtractedItemFeatures,
   idf: Map<string, number>,
+  familyRules: readonly DomainFamilyRule[] = DOMAIN_FAMILY_RULES,
 ): number {
   if (
     cluster.familyRule &&
-    matchDomainFamily(planFeat)?.familyKey === cluster.familyRule.familyKey
+    matchDomainFamily(planFeat, familyRules)?.familyKey === cluster.familyRule.familyKey
   ) {
     return 0.95;
   }
@@ -1328,6 +1457,91 @@ function buildClusterArbitrations(clusters: DisambiguatedCluster[]): Arbitration
   return arbitrations;
 }
 
+function fnv1aHash6(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0').slice(0, 6);
+}
+
+export interface DisambiguationPatchInput extends LlmDisambiguationPatch {
+  merges?: Array<
+    NonNullable<LlmDisambiguationPatch['merges']>[number] & {
+      anchorSpanIds?: string[];
+      sourceAnchorSpanIds?: Record<string, string[]> | string[][];
+      canonicalName?: string;
+    }
+  >;
+  renames?: Array<
+    NonNullable<LlmDisambiguationPatch['renames']>[number] & {
+      anchorSpanIds?: string[];
+      previousCanonicalName?: string;
+    }
+  >;
+  fissions?: Array<
+    NonNullable<LlmDisambiguationPatch['fissions']>[number] & {
+      anchorSpanIds?: string[];
+      parentAnchorSpanIds?: string[];
+      childAnchorSpanIds?: Record<string, string[]> | string[][];
+      parentCanonicalName?: string;
+    }
+  >;
+}
+
+export function resolveClusterProjectId(
+  clusters: ReadonlyArray<{
+    projectId: string;
+    canonicalName: string;
+    shortCode?: string;
+    aliases: string[];
+    actualSpans: ReadonlyArray<{ spanId: string }>;
+  }>,
+  lookup: {
+    projectId?: string;
+    anchorSpanIds?: string[];
+    canonicalName?: string;
+  },
+): string | null {
+  if (lookup.projectId) {
+    const exact = clusters.find((c) => c.projectId === lookup.projectId);
+    if (exact) return exact.projectId;
+  }
+
+  if (lookup.anchorSpanIds && lookup.anchorSpanIds.length > 0) {
+    const anchorSet = new Set(lookup.anchorSpanIds.filter(Boolean));
+    if (anchorSet.size > 0) {
+      let bestId: string | null = null;
+      let bestOverlap = 0;
+      for (const c of clusters) {
+        let overlap = 0;
+        for (const s of c.actualSpans) {
+          if (anchorSet.has(s.spanId)) {
+            overlap += 1;
+          }
+        }
+        if (overlap > bestOverlap) {
+          bestOverlap = overlap;
+          bestId = c.projectId;
+        }
+      }
+      if (bestOverlap > 0 && bestId !== null) {
+        return bestId;
+      }
+    }
+  }
+
+  if (lookup.canonicalName) {
+    const byCanonical = clusters.find((c) => c.canonicalName === lookup.canonicalName);
+    if (byCanonical) return byCanonical.projectId;
+    const byAlias = clusters.find((c) => c.aliases.includes(lookup.canonicalName!));
+    if (byAlias) return byAlias.projectId;
+  }
+
+  return null;
+}
+
 // ============================================================================
 // 5. 主流程：确定性跨月实体消歧、下月计划桥接与原型裂变 DAG 构建
 // ============================================================================
@@ -1368,8 +1582,9 @@ export function disambiguateProjects(
     }
   }
 
-  const actualFeatures = validActualItems.map(extractFeatures);
-  const planFeatures = validPlanItems.map(extractFeatures);
+  const yearCtx = buildDynamicYearCodeContext(bundle, priorBaseline, validActualItems);
+  const actualFeatures = validActualItems.map((item) => extractFeatures(item, yearCtx));
+  const planFeatures = validPlanItems.map((item) => extractFeatures(item, yearCtx));
   const idf = buildIdfMap([...actualFeatures, ...planFeatures]);
 
   // Phase 1: 基于领域词干族（Domain Stem Family）与 Signal A / Signal B 的跨类别全局聚类
@@ -1378,7 +1593,7 @@ export function disambiguateProjects(
   const SIMILARITY_MERGE_THRESHOLD = 0.42;
 
   for (const feat of actualFeatures) {
-    const matchedRule = matchDomainFamily(feat);
+    const matchedRule = matchDomainFamily(feat, yearCtx.familyRules);
     if (matchedRule) {
       let existing = familyClusterMap.get(matchedRule.familyKey);
       if (!existing) {
@@ -1476,7 +1691,7 @@ export function disambiguateProjects(
         const months = wc.actualFeatures.map((f) => f.item.month);
         const minM = Math.min(...months);
         const maxM = Math.max(...months);
-        const affinity = clusterMaxAffinityToPlan(wc, pFeat, idf);
+        const affinity = clusterMaxAffinityToPlan(wc, pFeat, idf, yearCtx.familyRules);
         if (affinity < 0.36) continue;
 
         if (minM <= planMonth) {
@@ -1536,7 +1751,7 @@ export function disambiguateProjects(
     let secondAffinity = 0;
 
     for (const wc of workingClusters) {
-      const affinity = clusterMaxAffinityToPlan(wc, pFeat, idf);
+      const affinity = clusterMaxAffinityToPlan(wc, pFeat, idf, yearCtx.familyRules);
       if (affinity > topAffinity) {
         secondAffinity = topAffinity;
         topAffinity = affinity;
@@ -1580,10 +1795,29 @@ export function disambiguateProjects(
       .replace(/[^\u4e00-\u9fa5A-Za-z0-9]+/gu, '_')
       .replace(/^_+|_+$/g, '')
       .slice(0, 20);
-    let candidateId = `proj_${String(i + 1).padStart(2, '0')}_${slugBase || 'item'}`;
+    const nonBroadShortCode =
+      wc.shortCode && !/^(?:swg26|nqi)$/i.test(wc.shortCode) ? wc.shortCode : '';
+    const primaryIdentity = (
+      wc.familyRule?.familyKey ||
+      nonBroadShortCode ||
+      (wc.canonicalName && wc.canonicalName !== '未命名工作项' ? wc.canonicalName : '')
+    )
+      .trim()
+      .replace(/\s+/g, ' ')
+      .toLowerCase();
+    const sortedActualForKey = sortSpansDeterministically(wc.actualFeatures.map((f) => f.item));
+    const firstActual = sortedActualForKey[0];
+    const fallbackIdentity = `${(firstActual?.cleanedText ?? '')
+      .trim()
+      .replace(/\s+/g, ' ')
+      .toLowerCase()}:${firstActual?.categoryId ?? 8}`;
+    const hash6 = fnv1aHash6(primaryIdentity || fallbackIdentity);
+
+    const baseId = `proj_${slugBase || 'item'}_${hash6}`;
+    let candidateId = baseId;
     let suffix = 2;
     while (usedIds.has(candidateId)) {
-      candidateId = `${candidateId}_${suffix++}`;
+      candidateId = `${baseId}_${suffix++}`;
     }
     usedIds.add(candidateId);
     wc.id = candidateId;
@@ -1768,15 +2002,74 @@ function wouldIntroduceCycle(
 
 export function applyLlmDisambiguationPatch(
   base: DisambiguationResult,
-  patch: LlmDisambiguationPatch,
+  patch: DisambiguationPatchInput,
 ): DisambiguationResult {
   let clusters = base.clusters.map(cloneCluster);
   const redirectMap = new Map<string, string>();
 
   if (patch.merges && patch.merges.length > 0) {
     for (const merge of patch.merges) {
+      const mergeExtra = merge as {
+        anchorSpanIds?: string[];
+        sourceAnchorSpanIds?: Record<string, string[]> | string[][];
+        canonicalName?: string;
+      };
+      const resolvedByIndex: Array<string | null> = new Array(
+        merge.sourceProjectIds.length,
+      ).fill(null);
+      const claimedIds = new Set<string>();
+      const pendingSlots: Array<{ rawId: string; redirectedId: string; index: number }> = [];
+
+      for (let idx = 0; idx < merge.sourceProjectIds.length; idx++) {
+        const rawId = merge.sourceProjectIds[idx];
+        const redirectedId = resolveRedirectId(rawId, redirectMap);
+        if (clusters.some((c) => c.projectId === redirectedId)) {
+          claimedIds.add(redirectedId);
+          resolvedByIndex[idx] = redirectedId;
+        } else {
+          pendingSlots.push({ rawId, redirectedId, index: idx });
+        }
+      }
+
+      for (const slot of pendingSlots) {
+        let perSourceSpans: string[] | undefined;
+        if (Array.isArray(mergeExtra.sourceAnchorSpanIds)) {
+          perSourceSpans = mergeExtra.sourceAnchorSpanIds[slot.index];
+        } else if (
+          mergeExtra.sourceAnchorSpanIds &&
+          typeof mergeExtra.sourceAnchorSpanIds === 'object'
+        ) {
+          perSourceSpans = mergeExtra.sourceAnchorSpanIds[slot.rawId];
+        }
+        const candidateAnchorSpans = perSourceSpans ?? mergeExtra.anchorSpanIds;
+        const candidateCanonicalName =
+          merge.sourceProjectIds.length === 1 ? mergeExtra.canonicalName : undefined;
+
+        if (
+          (candidateAnchorSpans && candidateAnchorSpans.length > 0) ||
+          candidateCanonicalName
+        ) {
+          const unclaimedClusters = clusters.filter((c) => !claimedIds.has(c.projectId));
+          const fallbackResolved = resolveClusterProjectId(unclaimedClusters, {
+            projectId: slot.redirectedId,
+            anchorSpanIds: candidateAnchorSpans,
+            canonicalName: candidateCanonicalName,
+          });
+          if (fallbackResolved) {
+            const finalId = resolveRedirectId(fallbackResolved, redirectMap);
+            if (clusters.some((c) => c.projectId === finalId)) {
+              if (slot.rawId !== finalId) {
+                redirectMap.set(slot.rawId, finalId);
+              }
+              claimedIds.add(finalId);
+              resolvedByIndex[slot.index] = finalId;
+            }
+          }
+        }
+      }
+
       const resolvedSourceIds = Array.from(
-        new Set(merge.sourceProjectIds.map((id) => resolveRedirectId(id, redirectMap))),
+        new Set(resolvedByIndex.filter((id): id is string => id !== null)),
       );
       const sourceClusters = resolvedSourceIds
         .map((id) => clusters.find((c) => c.projectId === id))
@@ -1884,8 +2177,30 @@ export function applyLlmDisambiguationPatch(
 
   if (patch.renames && patch.renames.length > 0) {
     for (const ren of patch.renames) {
-      const targetId = resolveRedirectId(ren.projectId, redirectMap);
-      const target = clusters.find((c) => c.projectId === targetId);
+      const renExtra = ren as {
+        anchorSpanIds?: string[];
+        previousCanonicalName?: string;
+      };
+      let targetId = resolveRedirectId(ren.projectId, redirectMap);
+      let target = clusters.find((c) => c.projectId === targetId);
+      if (
+        !target &&
+        ((renExtra.anchorSpanIds && renExtra.anchorSpanIds.length > 0) ||
+          renExtra.previousCanonicalName)
+      ) {
+        const fallbackResolved = resolveClusterProjectId(clusters, {
+          projectId: targetId,
+          anchorSpanIds: renExtra.anchorSpanIds,
+          canonicalName: renExtra.previousCanonicalName,
+        });
+        if (fallbackResolved) {
+          targetId = resolveRedirectId(fallbackResolved, redirectMap);
+          target = clusters.find((c) => c.projectId === targetId);
+          if (target && ren.projectId !== target.projectId) {
+            redirectMap.set(ren.projectId, target.projectId);
+          }
+        }
+      }
       if (!target) continue;
       if (
         target.canonicalName !== ren.canonicalName &&
@@ -1903,12 +2218,82 @@ export function applyLlmDisambiguationPatch(
   if (patch.fissions && patch.fissions.length > 0) {
     const clusterMap = new Map(clusters.map((c) => [c.projectId, c]));
     for (const fis of patch.fissions) {
-      const parentId = resolveRedirectId(fis.parentProjectId, redirectMap);
-      const parent = clusterMap.get(parentId);
+      const fisExtra = fis as {
+        anchorSpanIds?: string[];
+        parentAnchorSpanIds?: string[];
+        childAnchorSpanIds?: Record<string, string[]> | string[][];
+        parentCanonicalName?: string;
+      };
+      let parentId = resolveRedirectId(fis.parentProjectId, redirectMap);
+      let parent = clusterMap.get(parentId);
+      if (!parent) {
+        const parentSpans = fisExtra.parentAnchorSpanIds ?? fisExtra.anchorSpanIds;
+        if ((parentSpans && parentSpans.length > 0) || fisExtra.parentCanonicalName) {
+          const fallbackParent = resolveClusterProjectId(clusters, {
+            projectId: parentId,
+            anchorSpanIds: parentSpans,
+            canonicalName: fisExtra.parentCanonicalName,
+          });
+          if (fallbackParent) {
+            parentId = resolveRedirectId(fallbackParent, redirectMap);
+            parent = clusterMap.get(parentId);
+          }
+        }
+      }
       if (!parent) continue;
 
-      for (const rawChildId of fis.childProjectIds) {
-        const childId = resolveRedirectId(rawChildId, redirectMap);
+      const claimedFissionIds = new Set<string>([parent.projectId]);
+      const resolvedChildByIndex: Array<string | null> = new Array(
+        fis.childProjectIds.length,
+      ).fill(null);
+      const pendingChildren: Array<{
+        rawChildId: string;
+        redirectedChildId: string;
+        index: number;
+      }> = [];
+
+      for (let idx = 0; idx < fis.childProjectIds.length; idx++) {
+        const rawChildId = fis.childProjectIds[idx];
+        const redirectedChildId = resolveRedirectId(rawChildId, redirectMap);
+        if (clusterMap.has(redirectedChildId)) {
+          claimedFissionIds.add(redirectedChildId);
+          resolvedChildByIndex[idx] = redirectedChildId;
+        } else {
+          pendingChildren.push({ rawChildId, redirectedChildId, index: idx });
+        }
+      }
+
+      for (const slot of pendingChildren) {
+        let perChildSpans: string[] | undefined;
+        if (Array.isArray(fisExtra.childAnchorSpanIds)) {
+          perChildSpans = fisExtra.childAnchorSpanIds[slot.index];
+        } else if (
+          fisExtra.childAnchorSpanIds &&
+          typeof fisExtra.childAnchorSpanIds === 'object'
+        ) {
+          perChildSpans = fisExtra.childAnchorSpanIds[slot.rawChildId];
+        }
+        const candidateChildSpans = perChildSpans ?? fisExtra.anchorSpanIds;
+        if (candidateChildSpans && candidateChildSpans.length > 0) {
+          const unclaimed = clusters.filter((c) => !claimedFissionIds.has(c.projectId));
+          const fallbackChild = resolveClusterProjectId(unclaimed, {
+            projectId: slot.redirectedChildId,
+            anchorSpanIds: candidateChildSpans,
+          });
+          if (fallbackChild) {
+            const finalChildId = resolveRedirectId(fallbackChild, redirectMap);
+            if (clusterMap.has(finalChildId) && !claimedFissionIds.has(finalChildId)) {
+              claimedFissionIds.add(finalChildId);
+              resolvedChildByIndex[slot.index] = finalChildId;
+            }
+          }
+        }
+      }
+
+      const resolvedChildIds = Array.from(
+        new Set(resolvedChildByIndex.filter((id): id is string => id !== null)),
+      );
+      for (const childId of resolvedChildIds) {
         const child = clusterMap.get(childId);
         if (!child || wouldIntroduceCycle(parent.projectId, child.projectId, clusterMap)) {
           continue;

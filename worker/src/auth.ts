@@ -27,6 +27,7 @@ export type AuthResult =
       method: AuthMethod;
       subject: string;
       email?: string;
+      name?: string;
     }
   | {
       ok: false;
@@ -38,6 +39,55 @@ export type AuthResult =
 export interface AuthVerifyOptions {
   fetchImpl?: typeof fetch;
   now?: () => number;
+  contextUser?: unknown;
+  verifyTimeoutMs?: number;
+}
+
+export interface ValidatedContextUser {
+  subject: string;
+  email?: string;
+  name?: string;
+}
+
+export function extractContextUser(raw: unknown): ValidatedContextUser | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const rec = raw as Record<string, unknown>;
+  const id = typeof rec.id === 'string' && rec.id.trim().length > 0 ? rec.id.trim() : undefined;
+  const email =
+    typeof rec.email === 'string' && rec.email.trim().length > 0 ? rec.email.trim() : undefined;
+  const name =
+    typeof rec.name === 'string' && rec.name.trim().length > 0 ? rec.name.trim() : undefined;
+  if (!id && !email) {
+    return null;
+  }
+  return {
+    subject: email ?? id!,
+    ...(email ? { email } : {}),
+    ...(name ? { name } : {}),
+  };
+}
+
+export function isDevBypassAllowed(
+  request: Request,
+  env: Pick<AuthEnv, 'DEV_BYPASS_AUTH' | 'ENVIRONMENT'>,
+): boolean {
+  if (env.DEV_BYPASS_AUTH !== 'true') {
+    return false;
+  }
+  if (env.ENVIRONMENT === 'production') {
+    return false;
+  }
+  if (env.ENVIRONMENT === 'development') {
+    return true;
+  }
+  try {
+    const hostname = new URL(request.url).hostname.toLowerCase();
+    return hostname === 'localhost' || hostname === '127.0.0.1';
+  } catch {
+    return false;
+  }
 }
 
 interface JwkRecord {
@@ -404,11 +454,14 @@ export async function verifyBetterAuthCookie(
   return { ok: true, tokenId: tokenValue.slice(0, 24) };
 }
 
+const DEFAULT_AUTH_VERIFY_TIMEOUT_MS = 5_000;
+
 async function verifyBetterAuthViaEndpoint(
   cookieHeader: string | null,
   verifyUrl: string,
   fetchImpl: typeof fetch,
-): Promise<{ ok: true; subject: string; email?: string } | { ok: false }> {
+  timeoutMs = DEFAULT_AUTH_VERIFY_TIMEOUT_MS,
+): Promise<{ ok: true; subject: string; email?: string; name?: string } | { ok: false }> {
   if (!cookieHeader) {
     return { ok: false };
   }
@@ -418,33 +471,70 @@ async function verifyBetterAuthViaEndpoint(
     return { ok: false };
   }
 
+  const boundedTimeoutMs =
+    typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : DEFAULT_AUTH_VERIFY_TIMEOUT_MS;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
   try {
-    const res = await fetchImpl(verifyUrl, {
-      method: 'GET',
-      headers: {
-        accept: 'application/json',
-        cookie: cookieHeader,
-      },
+    const fetchTask = (async () => {
+      const res = await fetchImpl(verifyUrl, {
+        method: 'GET',
+        headers: {
+          accept: 'application/json',
+          cookie: cookieHeader,
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        return { ok: false as const };
+      }
+      const payload = (await res.json()) as {
+        user?: { id?: string; email?: string; name?: string };
+        session?: { userId?: string; id?: string };
+      } | null;
+      const userId =
+        typeof payload?.user?.id === 'string' && payload.user.id.trim()
+          ? payload.user.id.trim()
+          : typeof payload?.session?.userId === 'string' && payload.session.userId.trim()
+            ? payload.session.userId.trim()
+            : undefined;
+      const email =
+        typeof payload?.user?.email === 'string' && payload.user.email.trim()
+          ? payload.user.email.trim()
+          : undefined;
+      const name =
+        typeof payload?.user?.name === 'string' && payload.user.name.trim()
+          ? payload.user.name.trim()
+          : undefined;
+      if (!userId && !email) {
+        return { ok: false as const };
+      }
+      return {
+        ok: true as const,
+        subject: email ?? userId ?? 'iteinav-user',
+        ...(email ? { email } : {}),
+        ...(name ? { name } : {}),
+      };
+    })();
+    fetchTask.catch(() => undefined);
+
+    const timeoutTask = new Promise<{ ok: false }>((resolve) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve({ ok: false });
+      }, boundedTimeoutMs);
     });
-    if (!res.ok) {
-      return { ok: false };
-    }
-    const payload = (await res.json()) as {
-      user?: { id?: string; email?: string };
-      session?: { userId?: string; id?: string };
-    } | null;
-    const userId = payload?.user?.id ?? payload?.session?.userId;
-    const email = payload?.user?.email;
-    if (!userId && !email) {
-      return { ok: false };
-    }
-    return {
-      ok: true,
-      subject: email ?? userId ?? 'iteinav-user',
-      email,
-    };
+
+    return await Promise.race([fetchTask, timeoutTask]);
   } catch {
     return { ok: false };
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
   }
 }
 
@@ -453,8 +543,20 @@ export async function verifyZeroTrustRequest(
   env: AuthEnv,
   options: AuthVerifyOptions = {},
 ): Promise<AuthResult> {
-  // 1. Local dev explicit bypass (strictly disabled in production environment)
-  if (env.DEV_BYPASS_AUTH === 'true' && env.ENVIRONMENT !== 'production') {
+  // 0. Upstream ITEINav Hono pre-authenticated context user (c.get('user'))
+  const contextUser = extractContextUser(options.contextUser);
+  if (contextUser) {
+    return {
+      ok: true,
+      method: 'iteinav-session',
+      subject: contextUser.subject,
+      ...(contextUser.email ? { email: contextUser.email } : {}),
+      ...(contextUser.name ? { name: contextUser.name } : {}),
+    };
+  }
+
+  // 1. Local dev explicit bypass (disabled in production; non-localhost requires ENVIRONMENT === 'development')
+  if (isDevBypassAllowed(request, env)) {
     return {
       ok: true,
       method: 'dev-bypass',
@@ -480,28 +582,43 @@ export async function verifyZeroTrustRequest(
   // 3. ITEINav Better Auth session cookie verification
   const cookieHeader = request.headers.get('cookie');
   const betterAuthSecret = env.BETTER_AUTH_SECRET?.trim();
-  if (cookieHeader && betterAuthSecret) {
-    const cookieCheck = await verifyBetterAuthCookie(cookieHeader, betterAuthSecret);
-    if (cookieCheck.ok) {
-      return {
-        ok: true,
-        method: 'iteinav-session',
-        subject: `iteinav:${cookieCheck.tokenId}`,
-      };
-    }
-  }
-
   const verifyUrl = env.ITEINAV_AUTH_VERIFY_URL?.trim();
-  if (cookieHeader && verifyUrl) {
-    const fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
-    const remoteCheck = await verifyBetterAuthViaEndpoint(cookieHeader, verifyUrl, fetchImpl);
-    if (remoteCheck.ok) {
-      return {
-        ok: true,
-        method: 'iteinav-session',
-        subject: remoteCheck.subject,
-        email: remoteCheck.email,
-      };
+
+  if (cookieHeader) {
+    let cookieCheck: { ok: true; tokenId: string } | { ok: false } | null = null;
+    if (betterAuthSecret) {
+      cookieCheck = await verifyBetterAuthCookie(cookieHeader, betterAuthSecret);
+    }
+
+    // Fail cookie auth immediately when BETTER_AUTH_SECRET is configured and HMAC fails
+    const hmacPassedOrUnconfigured = !betterAuthSecret || Boolean(cookieCheck?.ok);
+
+    if (hmacPassedOrUnconfigured) {
+      if (verifyUrl) {
+        const fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+        const remoteCheck = await verifyBetterAuthViaEndpoint(
+          cookieHeader,
+          verifyUrl,
+          fetchImpl,
+          options.verifyTimeoutMs,
+        );
+        if (remoteCheck.ok) {
+          return {
+            ok: true,
+            method: 'iteinav-session',
+            subject: remoteCheck.subject,
+            ...(remoteCheck.email ? { email: remoteCheck.email } : {}),
+            ...(remoteCheck.name ? { name: remoteCheck.name } : {}),
+          };
+        }
+      } else if (env.ENVIRONMENT !== 'production' && cookieCheck?.ok) {
+        // Bare offline HMAC verification without live verifyUrl is permitted ONLY outside production
+        return {
+          ok: true,
+          method: 'iteinav-session',
+          subject: `iteinav:${cookieCheck.tokenId}`,
+        };
+      }
     }
   }
 
@@ -526,7 +643,7 @@ export function verifyRequestOrigin(
 
   const isLocalHostTarget =
     reqUrl.hostname === 'localhost' || reqUrl.hostname === '127.0.0.1';
-  if (isLocalHostTarget || (env.DEV_BYPASS_AUTH === 'true' && env.ENVIRONMENT !== 'production')) {
+  if (isLocalHostTarget || isDevBypassAllowed(request, env)) {
     for (const devOrigin of LOCAL_DEV_ORIGINS) {
       allowed.add(devOrigin);
     }

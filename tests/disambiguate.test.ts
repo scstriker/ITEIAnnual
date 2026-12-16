@@ -12,8 +12,10 @@ import type {
 import {
   applyLlmDisambiguationPatch,
   disambiguateProjects,
+  resolveClusterProjectId,
 } from '../src/core/disambiguate';
 import { ingestMonthlyFiles } from '../src/core/ingest';
+import { runAnnualSynthesisPipeline } from '../src/core/pipeline';
 import { parsePriorAnnualDocx } from '../src/core/priorDocxParser';
 
 interface QuickItemSpec {
@@ -1605,5 +1607,390 @@ describe('AC-004: Entity Disambiguation, Plan-Bridging & Prototype Fission DAG',
     const proto = res.clusters.find((c) => c.canonicalName === '高质量专项管理系统原型');
     expect(proto).toBeDefined();
     expect(proto!.childProjectIds).toHaveLength(4);
+  });
+
+  it('[P1-D] generates content-stable order-independent projectIds when earlier months are backfilled with new projects', () => {
+    const { bundle: fullFixture, priorBaseline } = buildChenShi2026RealFixture();
+    const reports3to10 = fullFixture.reports.filter((r) => r.month >= 3);
+    const anomalies3to10 = fullFixture.allAnomalies.filter((a) => (a.month ?? 3) >= 3);
+
+    const bundle3to10: IngestionBundle = {
+      year: 2026,
+      employeeName: '陈实',
+      coveredMonths: [3, 4, 5, 6, 7, 8, 9, 10],
+      missingMonths: [1, 2, 11, 12],
+      reports: reports3to10,
+      allAnomalies: anomalies3to10,
+    };
+
+    const res3to10 = disambiguateProjects(bundle3to10, priorBaseline);
+    expect(res3to10.clusters.length).toBeGreaterThan(15);
+
+    for (const c of res3to10.clusters) {
+      expect(c.projectId).not.toMatch(/^proj_\d{2}_/);
+      expect(c.projectId).toMatch(/^proj_.+_[0-9a-f]{6}(?:_\d+)?$/);
+    }
+
+    const backfilledEarlyBundle = buildBundleFromSpecs([
+      {
+        month: 1,
+        section: 'actual',
+        categoryId: 1,
+        itemIndex: 0,
+        extractedTitleHint: '超快激光微纳加工预研',
+        cleanedText: '超快激光微纳加工预研：完成飞秒光路选型论证与实验台调研',
+        itemizedDays: 6,
+        categoryCellDays: 10,
+      },
+      {
+        month: 1,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 0,
+        extractedTitleHint: '洁净室温湿度监控脚本',
+        cleanedText: '洁净室温湿度监控脚本：编写温湿度异常告警守护进程',
+        itemizedDays: 4,
+        categoryCellDays: 10,
+      },
+      {
+        month: 2,
+        section: 'actual',
+        categoryId: 3,
+        itemIndex: 0,
+        extractedTitleHint: '低温真空测试舱校准合同',
+        cleanedText: '低温真空测试舱校准合同：完成真空度曲线标定与复测记录',
+        itemizedDays: 8,
+        categoryCellDays: 8,
+      },
+    ]);
+
+    const combinedBundle: IngestionBundle = {
+      year: 2026,
+      employeeName: '陈实',
+      coveredMonths: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+      missingMonths: [11, 12],
+      reports: [...backfilledEarlyBundle.reports, ...reports3to10],
+      allAnomalies: anomalies3to10,
+    };
+
+    const res1to10 = disambiguateProjects(combinedBundle, priorBaseline);
+    expect(res1to10.clusters.length).toBe(res3to10.clusters.length + 3);
+
+    const idByCanonicalInCombined = new Map(
+      res1to10.clusters.map((c) => [c.canonicalName, c.projectId]),
+    );
+
+    for (const c3 of res3to10.clusters) {
+      expect(idByCanonicalInCombined.get(c3.canonicalName)).toBe(c3.projectId);
+    }
+  });
+
+  it('[P1-D] resolves cluster projectId via anchorSpanIds and preserves manual renames, merges, and fissions when new monthly spans shift representative names', () => {
+    const initialBundle = buildBundleFromSpecs([
+      {
+        month: 2,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 0,
+        extractedTitleHint: '工业网关采集程序',
+        cleanedText: '工业网关采集程序：完成Modbus协议解析与边缘缓存模块开发',
+        itemizedDays: 4,
+      },
+      {
+        month: 2,
+        section: 'actual',
+        categoryId: 5,
+        itemIndex: 0,
+        extractedTitleHint: '半导体设备早期调研',
+        cleanedText: '半导体设备早期调研：收集光刻与刻蚀供应链清单',
+        itemizedDays: 3,
+      },
+      {
+        month: 2,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 1,
+        extractedTitleHint: '晶圆缺陷标注小工具',
+        cleanedText: '晶圆缺陷标注小工具：完成前端画布框选功能',
+        itemizedDays: 2,
+      },
+      {
+        month: 2,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 2,
+        extractedTitleHint: '刻蚀工艺参数原型',
+        cleanedText: '刻蚀工艺参数原型：搭建腔体射频参数录入界面',
+        itemizedDays: 3,
+      },
+    ]);
+
+    const baseInitial = disambiguateProjects(initialBundle, null);
+    const gatewayInitial = baseInitial.clusters.find((c) =>
+      c.canonicalName.includes('工业网关采集程序'),
+    )!;
+    const semiInitial = baseInitial.clusters.find((c) =>
+      c.canonicalName.includes('半导体设备早期调研'),
+    )!;
+    const defectInitial = baseInitial.clusters.find((c) =>
+      c.canonicalName.includes('晶圆缺陷标注小工具'),
+    )!;
+    const etchInitial = baseInitial.clusters.find((c) =>
+      c.canonicalName.includes('刻蚀工艺参数原型'),
+    )!;
+
+    // Direct unit checks on resolveClusterProjectId 4-tier priority
+    expect(
+      resolveClusterProjectId(baseInitial.clusters, {
+        projectId: gatewayInitial.projectId,
+        anchorSpanIds: semiInitial.actualSpans.map((s) => s.spanId),
+        canonicalName: etchInitial.canonicalName,
+      }),
+    ).toBe(gatewayInitial.projectId);
+
+    expect(
+      resolveClusterProjectId(baseInitial.clusters, {
+        projectId: 'proj_stale_nonexistent_000000',
+        anchorSpanIds: semiInitial.actualSpans.map((s) => s.spanId),
+        canonicalName: etchInitial.canonicalName,
+      }),
+    ).toBe(semiInitial.projectId);
+
+    expect(
+      resolveClusterProjectId(baseInitial.clusters, {
+        projectId: 'proj_stale_nonexistent_000000',
+        anchorSpanIds: ['M99#actual.cat1.i9'],
+        canonicalName: '刻蚀工艺参数原型',
+      }),
+    ).toBe(etchInitial.projectId);
+
+    expect(
+      resolveClusterProjectId(baseInitial.clusters, {
+        projectId: 'proj_stale_nonexistent_000000',
+        anchorSpanIds: ['M99#actual.cat1.i9'],
+        canonicalName: '不存在的项目名称',
+      }),
+    ).toBeNull();
+
+    // Saved user patch recorded at Month 2 with anchorSpanIds attached
+    const savedUserPatch = {
+      renames: [
+        {
+          projectId: gatewayInitial.projectId,
+          canonicalName: '智能边缘网关平台（人工核定）',
+          shortCode: 'SmartEdge',
+          anchorSpanIds: gatewayInitial.actualSpans.map((s) => s.spanId),
+        },
+      ],
+      merges: [
+        {
+          sourceProjectIds: [semiInitial.projectId, defectInitial.projectId],
+          targetCanonicalName: '半导体装备与检测情报平台',
+          shortCode: 'ChipScope',
+          primaryCategoryId: 6 as ITEICategoryId,
+          rationale: '用户手动合并半导体调研与晶圆标注模块',
+          anchorSpanIds: [
+            ...semiInitial.actualSpans.map((s) => s.spanId),
+            ...defectInitial.actualSpans.map((s) => s.spanId),
+          ],
+        },
+      ],
+      fissions: [
+        {
+          parentProjectId: semiInitial.projectId,
+          childProjectIds: [etchInitial.projectId],
+          rationale: '用户指定刻蚀参数子系统继承自半导体情报平台',
+          parentAnchorSpanIds: semiInitial.actualSpans.map((s) => s.spanId),
+          childAnchorSpanIds: [etchInitial.actualSpans.map((s) => s.spanId)],
+        },
+      ],
+    };
+
+    // Now Month 1 is backfilled AND Month 2 plans + Month 3 actuals introduce newer aliases
+    // that shift chooseRepresentativeName (and therefore change base cluster projectIds!)
+    const expandedBundle = buildBundleFromSpecs([
+      {
+        month: 1,
+        section: 'actual',
+        categoryId: 1,
+        itemIndex: 0,
+        extractedTitleHint: '年初独立纵向预研',
+        cleanedText: '年初独立纵向预研：完成立项论证材料',
+        itemizedDays: 5,
+      },
+      {
+        month: 2,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 0,
+        extractedTitleHint: '工业网关采集程序',
+        cleanedText: '工业网关采集程序：完成Modbus协议解析与边缘缓存模块开发',
+        itemizedDays: 4,
+      },
+      {
+        month: 2,
+        section: 'actual',
+        categoryId: 5,
+        itemIndex: 0,
+        extractedTitleHint: '半导体设备早期调研',
+        cleanedText: '半导体设备早期调研：收集光刻与刻蚀供应链清单',
+        itemizedDays: 3,
+      },
+      {
+        month: 2,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 1,
+        extractedTitleHint: '晶圆缺陷标注小工具',
+        cleanedText: '晶圆缺陷标注小工具：完成前端画布框选功能',
+        itemizedDays: 2,
+      },
+      {
+        month: 2,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 2,
+        extractedTitleHint: '刻蚀工艺参数原型',
+        cleanedText: '刻蚀工艺参数原型：搭建腔体射频参数录入界面',
+        itemizedDays: 3,
+      },
+      {
+        month: 2,
+        section: 'plan',
+        categoryId: 6,
+        itemIndex: 0,
+        cleanedText: '工业网关采集程序（EdgeLink边缘总线）：完成现场联调与云端数据接入',
+      },
+      {
+        month: 2,
+        section: 'plan',
+        categoryId: 5,
+        itemIndex: 0,
+        cleanedText: '半导体设备早期调研（ChipScope情报中心）：上线供应链检索库',
+      },
+      {
+        month: 2,
+        section: 'plan',
+        categoryId: 6,
+        itemIndex: 1,
+        cleanedText: '刻蚀工艺参数原型（EtchParam刻蚀参数库）：完成正式版部署',
+      },
+      {
+        month: 3,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 0,
+        extractedTitleHint: 'EdgeLink边缘总线',
+        cleanedText: 'EdgeLink边缘总线：完成现场联调与云端数据接入',
+        itemizedDays: 5,
+      },
+      {
+        month: 3,
+        section: 'actual',
+        categoryId: 5,
+        itemIndex: 0,
+        extractedTitleHint: 'ChipScope情报中心',
+        cleanedText: 'ChipScope情报中心：上线光刻与刻蚀供应链检索库',
+        itemizedDays: 6,
+      },
+      {
+        month: 3,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 1,
+        extractedTitleHint: 'EtchParam刻蚀参数库',
+        cleanedText: 'EtchParam刻蚀参数库：完成正式版射频参数库部署',
+        itemizedDays: 4,
+      },
+    ]);
+
+    const baseExpanded = disambiguateProjects(expandedBundle, null);
+    // Confirm representative names evolved in Month 3, changing the base projectIds
+    expect(
+      baseExpanded.clusters.some((c) => c.projectId === gatewayInitial.projectId),
+    ).toBe(false);
+    expect(
+      baseExpanded.clusters.some((c) => c.projectId === semiInitial.projectId),
+    ).toBe(false);
+    expect(
+      baseExpanded.clusters.some((c) => c.projectId === etchInitial.projectId),
+    ).toBe(false);
+    // While defectInitial had no Month 3 alias change, so its content-stable projectId stayed identical!
+    expect(
+      baseExpanded.clusters.some((c) => c.projectId === defectInitial.projectId),
+    ).toBe(true);
+
+    const patchedExpanded = applyLlmDisambiguationPatch(baseExpanded, savedUserPatch);
+
+    const renamedGateway = patchedExpanded.clusters.find(
+      (c) => c.canonicalName === '智能边缘网关平台（人工核定）',
+    );
+    expect(renamedGateway).toBeDefined();
+    expect(renamedGateway!.shortCode).toBe('SmartEdge');
+    expect(renamedGateway!.actualSpans.map((s) => s.month)).toEqual([2, 3]);
+
+    const mergedPlatform = patchedExpanded.clusters.find(
+      (c) => c.canonicalName === '半导体装备与检测情报平台',
+    );
+    expect(mergedPlatform).toBeDefined();
+    expect(mergedPlatform!.primaryCategoryId).toBe(6);
+    // Includes 2 spans from semi/ChipScope (M02 + M03) + 1 span from defectInitial (M02) = 3 spans!
+    expect(mergedPlatform!.actualSpans).toHaveLength(3);
+
+    const etchChild = patchedExpanded.clusters.find((c) =>
+      c.canonicalName.includes('EtchParam刻蚀参数库'),
+    );
+    expect(etchChild).toBeDefined();
+    expect(etchChild!.parentProjectId).toBe(mergedPlatform!.projectId);
+    expect(mergedPlatform!.childProjectIds).toContain(etchChild!.projectId);
+  });
+
+  it('[P2-F] preserves pre-parsed priorBaseline in runAnnualSynthesisPipeline when priorDocxBuffer is null on subsequent month appends', async () => {
+    const fixturesDir = path.resolve(process.cwd(), 'tests/fixtures');
+    const priorBuf = new Uint8Array(
+      fs.readFileSync(path.join(fixturesDir, 'chenshi_2025_annual.docx')),
+    );
+    const parsedBaseline = await parsePriorAnnualDocx(priorBuf);
+    const customBaseline: PriorDocxBaseline = {
+      ...parsedBaseline,
+      department: '智能传感与仪器创新中心',
+      jobTitle: '高级工程师',
+    };
+
+    const m01File = {
+      filename: 'monthly_01.xlsx',
+      buffer: new Uint8Array(fs.readFileSync(path.join(fixturesDir, 'monthly_01.xlsx'))),
+    };
+    const m02File = {
+      filename: 'monthly_02.xlsx',
+      buffer: new Uint8Array(fs.readFileSync(path.join(fixturesDir, 'monthly_02.xlsx'))),
+    };
+
+    // Step 1: Initial build producing seedReports
+    const initialBundle = await ingestMonthlyFiles([m01File], 2026);
+
+    // Step 2: Simulate snapshot/IndexedDB-restored workspace (seedReports + priorBaseline, but priorDocxBuffer is null)
+    // appending Month 2
+    const rebuiltState = await runAnnualSynthesisPipeline({
+      monthlyFiles: [m02File],
+      seedReports: initialBundle.reports,
+      priorDocxBuffer: null,
+      priorBaseline: customBaseline,
+      metaOverrides: {
+        year: 2026,
+      },
+    });
+
+    expect(rebuiltState.priorBaseline).not.toBeNull();
+    expect(rebuiltState.priorBaseline).toEqual(customBaseline);
+    expect(rebuiltState.bundle.coveredMonths).toEqual([1, 2]);
+    expect(rebuiltState.resolvedMeta.department).toBe('智能传感与仪器创新中心');
+    expect(rebuiltState.resolvedMeta.jobTitle).toBe('高级工程师');
+
+    // Prior-year baseline continuity rationale is preserved on continuing projects (e.g. 22超声 / 医养康一体化)
+    const alignedCluster = rebuiltState.disambiguation.clusters.find((c) =>
+      c.mergeRationale.includes('年度考核表延续项目基线'),
+    );
+    expect(alignedCluster).toBeDefined();
   });
 });

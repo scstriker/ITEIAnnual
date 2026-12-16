@@ -665,7 +665,7 @@ function buildProjectRationale(
   );
   if (otherAliases.length > 0) {
     parts.push(
-      `跨月实体归并：将曾用名“${otherAliases.join('”、“')}”统一归并至终态名称“${project.canonicalName}”`,
+      `跨月项目归并：将曾用名“${otherAliases.join('”、“')}”统一归并至终态名称“${project.canonicalName}”`,
     );
   }
 
@@ -682,7 +682,7 @@ function buildProjectRationale(
     const parent = allProjectsById.get(project.parentProjectId);
     const parentLabel = parent?.canonicalName ?? project.parentProjectId;
     parts.push(
-      `裂变溯源：由早期母体项目“${parentLabel}”裂变独立演进`,
+      `由早期原型项目“${parentLabel}”拆分独立推进`,
     );
   }
 
@@ -691,7 +691,7 @@ function buildProjectRationale(
       (cid) => allProjectsById.get(cid)?.canonicalName ?? cid,
     );
     parts.push(
-      `裂变派生：后续派生裂变出“${childLabels.join('”、“')}”等专项子任务`,
+      `拆分衍生：后续拆分衍生出“${childLabels.join('”、“')}”等专项子任务`,
     );
   }
 
@@ -1080,12 +1080,43 @@ function synthesizeCategoryIntro(
         ledgerCore.meta.horizontalContractCount ?? (projCount || 1);
       let revenueWan = ledgerCore.meta.horizontalRevenueWan;
       if (revenueWan === undefined) {
-        const sheetSum = ledgerCore.projectSheetRecords
-          .filter((r) => r.tableType === 'horizontal')
-          .reduce(
-            (sum, r) => sum + (r.receivedAmountWan ?? r.contractAmountWan ?? 0),
-            0,
-          );
+        // 按归一化项目名称跨月去重，取各月到款/合同额最大值，避免同一横向合同跨月重复累加
+        const dedupByProject = new Map<
+          string,
+          { contractAmountWan: number | null; receivedAmountWan: number | null }
+        >();
+        for (const r of ledgerCore.projectSheetRecords) {
+          if (r.tableType !== 'horizontal') continue;
+          const normKey = r.name
+            .toLowerCase()
+            .replace(/[\s【】[\]()（）《》“”"'：:、，,。·\-_/]/g, '')
+            .trim();
+          if (!normKey) continue;
+          const existing = dedupByProject.get(normKey);
+          if (!existing) {
+            dedupByProject.set(normKey, {
+              contractAmountWan: r.contractAmountWan ?? null,
+              receivedAmountWan: r.receivedAmountWan ?? null,
+            });
+          } else {
+            if (r.contractAmountWan !== null && r.contractAmountWan !== undefined) {
+              existing.contractAmountWan = Math.max(
+                existing.contractAmountWan ?? 0,
+                r.contractAmountWan,
+              );
+            }
+            if (r.receivedAmountWan !== null && r.receivedAmountWan !== undefined) {
+              existing.receivedAmountWan = Math.max(
+                existing.receivedAmountWan ?? 0,
+                r.receivedAmountWan,
+              );
+            }
+          }
+        }
+        let sheetSum = 0;
+        for (const entry of dedupByProject.values()) {
+          sheetSum += entry.receivedAmountWan ?? entry.contractAmountWan ?? 0;
+        }
         if (sheetSum > 0) revenueWan = sheetSum;
       }
       if (revenueWan !== undefined && revenueWan > 0) {
@@ -1135,7 +1166,7 @@ function buildFallbackNonProjectSegment(
     provenance: [],
     aliasesMerged: [],
     phaseBadge: '持续运维(全年)',
-    rationale: `归集${catLedger.fullLabel}未单列项目之核定工时（${daysStr}天），按所内考核表规范生成兜底述职表述。`,
+    rationale: `归集${catLedger.fullLabel}未单列项目之核定工时（${daysStr}天），按所内考核表规范生成常规述职表述。`,
   };
 }
 

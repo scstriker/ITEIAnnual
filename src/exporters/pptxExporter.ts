@@ -297,6 +297,17 @@ function formatMonthSpan(months: number[]): string {
   return `${sorted[0]}月-${sorted[sorted.length - 1]}月（${sorted.length}个月）`;
 }
 
+function getDistinctAliases(proj: CanonicalProject): string[] {
+  const canonical = sanitizeText(proj.canonicalName);
+  return Array.from(
+    new Set(
+      (proj.aliases ?? [])
+        .map((a) => sanitizeText(a))
+        .filter((a) => a.length > 0 && a !== canonical),
+    ),
+  );
+}
+
 // ============================================================================
 // 公共母版装饰：内容页顶栏标题 + 底栏页脚（严格锚定 bg-content 几何安全区）
 // ============================================================================
@@ -531,7 +542,7 @@ function renderOverviewSlide(
     slide.addText(
       [
         {
-          text: `${kpi.label}: \n`,
+          text: `${kpi.label}\n`,
           options: { fontFace: FONT_SANS, fontSize: 10.5, color: COLOR.INK_MUTED, bold: false },
         },
         {
@@ -1310,11 +1321,12 @@ function renderCategoryExecutionSlide(
 
     // Col 1: 项目名称 / 简称（完整保留 canonicalName 绝不截断）
     const cleanName = sanitizeText(proj.canonicalName);
+    const distinctAliases = getDistinctAliases(proj);
     const shortTag =
       proj.shortCode && sanitizeText(proj.shortCode) !== cleanName
         ? `\n简称：${sanitizeText(proj.shortCode)}`
-        : proj.aliases.length > 0
-          ? `\n归并曾用名：${proj.aliases.length}项`
+        : distinctAliases.length > 0
+          ? `\n归并曾用名：${distinctAliases.length}项`
           : '';
 
     const nameRuns: PptxTextProps[] = [
@@ -1417,15 +1429,16 @@ function renderCategoryExecutionSlide(
 function describeLineageHighlight(proj: CanonicalProject): string {
   const tags: string[] = [];
   if (proj.parentProjectId) {
-    tags.push('原型裂变子项');
+    tags.push('原型拆分子项');
   } else if (proj.childProjectIds.length > 0) {
-    tags.push(`裂变${proj.childProjectIds.length}子系统`);
+    tags.push(`拆分${proj.childProjectIds.length}项子系统`);
   }
   if (proj.observedCategories.length > 1) {
     tags.push('跨类归口');
   }
-  if (proj.aliases.length > 0) {
-    tags.push(`归并别名×${proj.aliases.length}`);
+  const distinctAliases = getDistinctAliases(proj);
+  if (distinctAliases.length > 0) {
+    tags.push(`归并别名×${distinctAliases.length}`);
   }
   if (tags.length === 0) {
     return `${PHASE_SHORT_LABEL[proj.startPhase]}→${PHASE_SHORT_LABEL[proj.currentPhase]}`;
@@ -1534,7 +1547,7 @@ function renderLifecycleMatrixSlide(
       },
       ...monthHeaders,
       {
-        text: '消歧与裂变特征',
+        text: '归并与演进标注',
         options: {
           bold: true,
           color: COLOR.SURFACE,
@@ -1620,7 +1633,7 @@ function renderLifecycleMatrixSlide(
           },
         },
         {
-          text: `${formatDays(proj.totalDays)}d`,
+          text: `${formatDays(proj.totalDays)}天`,
           options: {
             bold: true,
             color: COLOR.INK,
@@ -1661,8 +1674,8 @@ function renderLifecycleMatrixSlide(
     margin: [2, 3, 2, 3],
   });
 
-  // 底部跨月语义归并与裂变溯源摘要栏（y=6.00, h=0.78）
-  const aliasProjects = ledger.projects.filter((p) => p.aliases.length > 0);
+  // 底部跨月项目归并与工时核对说明栏（y=6.00, h=0.78）
+  const aliasProjects = ledger.projects.filter((p) => getDistinctAliases(p).length > 0);
   const fissionProjects = ledger.projects.filter(
     (p) => Boolean(p.parentProjectId) || p.childProjectIds.length > 0,
   );
@@ -1671,18 +1684,19 @@ function renderLifecycleMatrixSlide(
   const summarySegments: string[] = [];
   if (aliasProjects.length > 0) {
     const sample = aliasProjects[0];
+    const sampleAliases = getDistinctAliases(sample);
     summarySegments.push(
-      `更名归并 ${aliasProjects.length} 项（如“${sample.aliases.slice(0, 2).join(' / ')}”统一归并至“${sample.canonicalName}”）`,
+      `更名归并 ${aliasProjects.length} 项（如“${sampleAliases.slice(0, 2).join(' / ')}”统一归并至“${sample.canonicalName}”）`,
     );
   }
   if (fissionProjects.length > 0) {
-    summarySegments.push(`原型裂变谱系关联 ${fissionProjects.length} 项（确保早期原型工时不重复计件）`);
+    summarySegments.push(`子项目拆分关联 ${fissionProjects.length} 项（确保早期原型工时不重复计入）`);
   }
   if (driftProjects.length > 0) {
-    summarySegments.push(`跨业务大类游移归口 ${driftProjects.length} 项`);
+    summarySegments.push(`跨业务大类归口调整 ${driftProjects.length} 项`);
   }
   if (summarySegments.length === 0) {
-    summarySegments.push('全部项目跨月演进轨迹单调连续，账实工时与分类小计已完成确定性闭环核验');
+    summarySegments.push('全部项目跨月推进轨迹连续清晰，账面工时与分类小计已完成分类核对校验');
   }
 
   addSharpCard(slide, {
@@ -1704,7 +1718,7 @@ function renderLifecycleMatrixSlide(
   slide.addText(
     [
       {
-        text: '跨月实体消歧与台账治理摘要：',
+        text: '跨月项目归并与工时核对说明：',
         options: { fontFace: FONT_SANS, fontSize: 10.5, bold: true, color: COLOR.NAVY },
       },
       {
@@ -1773,14 +1787,14 @@ function renderSelfEvalAndDirectionsSlide(
     margin: 0,
   });
 
-  const selfEvalPoints = splitStructuredPoints(ledger.document?.selfEvaluation, 4, 125);
+  const selfEvalPoints = splitStructuredPoints(ledger.document?.selfEvaluation, 4, 105);
   const selfEvalText =
     selfEvalPoints.length > 1
-      ? selfEvalPoints.map((p, i) => `${i + 1}. ${p}`).join('\n\n')
+      ? selfEvalPoints.map((p, i) => `${i + 1}. ${p}`).join('\n')
       : trimClauseCleanly(
           ledger.document?.selfEvaluation ||
             '本年度严格落实研究所及部门各项重点部署，科研攻关与平台工程建设协同推进，按期保质完成年度考核目标。',
-          280,
+          260,
         );
 
   addSharpCard(slide, {
@@ -1793,15 +1807,16 @@ function renderSelfEvalAndDirectionsSlide(
   });
   slide.addText(selfEvalText, {
     x: 0.97,
-    y: 2.02,
+    y: 2.0,
     w: 5.14,
-    h: 4.34,
+    h: 4.38,
     fontFace: FONT_SANS,
-    fontSize: 12.5,
+    fontSize: 11.5,
     color: COLOR.INK,
     align: 'left',
     valign: 'top',
-    lineSpacingMultiple: 1.45,
+    lineSpacingMultiple: 1.35,
+    paraSpaceAfter: 8,
     margin: 0,
   });
 

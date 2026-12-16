@@ -55,7 +55,7 @@ async function main() {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ITEIAnnual · 仪综所年度总结自动归并与三端生成工作台</title>
+  <title>年度总结工作台 · 机械工业仪器仪表综合技术经济研究所（ITEI）</title>
   <style>${cssContent}</style>
 </head>
 <body>

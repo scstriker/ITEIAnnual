@@ -30,6 +30,7 @@ export interface LlmEnv {
   LLM_BASE_URL?: string;
   LLM_API_KEY?: string;
   LLM_MODEL?: string;
+  LLM_TIMEOUT_MS?: string;
 }
 
 export class LlmInputValidationError extends Error {
@@ -52,6 +53,69 @@ export class LlmUpstreamError extends Error {
 const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
 const DEFAULT_OPENAI_MODEL = 'Qwen2.5-72B-Instruct';
+const DEFAULT_LLM_TIMEOUT_MS = 25_000;
+const LLM_TIMEOUT_ERROR_MESSAGE = '上游大模型响应超时，请稍后重试或使用本地确定性引擎。';
+
+class UpstreamTimeoutAbort extends Error {
+  constructor() {
+    super('upstream_timeout');
+    this.name = 'UpstreamTimeoutAbort';
+  }
+}
+
+function resolveLlmTimeoutMs(env: LlmEnv): number {
+  const parsed = Number(env.LLM_TIMEOUT_MS);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_LLM_TIMEOUT_MS;
+}
+
+async function fetchUpstreamTextWithTimeout(
+  endpointUrl: string,
+  init: RequestInit,
+  env: LlmEnv,
+  fetchImpl: typeof fetch,
+): Promise<{ res: Response; rawBody: string }> {
+  const timeoutMs = resolveLlmTimeoutMs(env);
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  try {
+    const fetchTask = (async () => {
+      const res = await fetchImpl(endpointUrl, {
+        ...init,
+        signal: controller.signal,
+      });
+      const rawBody = await res.text();
+      return { res, rawBody };
+    })();
+    fetchTask.catch(() => undefined);
+
+    const timeoutTask = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new UpstreamTimeoutAbort());
+      }, timeoutMs);
+    });
+
+    return await Promise.race([fetchTask, timeoutTask]);
+  } catch (err) {
+    if (
+      err instanceof UpstreamTimeoutAbort ||
+      controller.signal.aborted ||
+      (err instanceof Error && err.name === 'AbortError')
+    ) {
+      throw new LlmUpstreamError(LLM_TIMEOUT_ERROR_MESSAGE, 504);
+    }
+    if (err instanceof LlmUpstreamError) {
+      throw err;
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new LlmUpstreamError(redactSecrets(`上游大模型网络请求异常: ${detail}`, env), 502);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
 
 const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -584,31 +648,35 @@ async function callGeminiStructuredJson(
   const endpointUrl = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`;
 
   // SECURITY INVARIANT: GEMINI_API_KEY is transmitted ONLY via `x-goog-api-key` header, NEVER in URL!
-  const res = await fetchImpl(endpointUrl, {
-    method: 'POST',
-    headers: {
-      accept: 'application/json',
-      'content-type': 'application/json',
-      'x-goog-api-key': apiKey,
-    },
-    body: JSON.stringify({
-      systemInstruction: {
-        parts: [{ text: systemPrompt }],
+  const { res, rawBody } = await fetchUpstreamTextWithTimeout(
+    endpointUrl,
+    {
+      method: 'POST',
+      headers: {
+        accept: 'application/json',
+        'content-type': 'application/json',
+        'x-goog-api-key': apiKey,
       },
-      contents: [
-        {
-          role: 'user',
-          parts: [{ text: userPrompt }],
+      body: JSON.stringify({
+        systemInstruction: {
+          parts: [{ text: systemPrompt }],
         },
-      ],
-      generationConfig: {
-        temperature: 0.2,
-        responseMimeType: 'application/json',
-      },
-    }),
-  });
+        contents: [
+          {
+            role: 'user',
+            parts: [{ text: userPrompt }],
+          },
+        ],
+        generationConfig: {
+          temperature: 0.2,
+          responseMimeType: 'application/json',
+        },
+      }),
+    },
+    env,
+    fetchImpl,
+  );
 
-  const rawBody = await res.text();
   if (!res.ok) {
     throw new LlmUpstreamError(
       redactSecrets(`Gemini 上游请求失败 (HTTP ${res.status})`, env),
@@ -682,21 +750,25 @@ async function callOpenAiCompatibleStructuredJson(
     headers.authorization = `Bearer ${apiKey}`;
   }
 
-  const res = await fetchImpl(endpointUrl, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      model,
-      temperature: 0.2,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-    }),
-  });
+  const { res, rawBody } = await fetchUpstreamTextWithTimeout(
+    endpointUrl,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model,
+        temperature: 0.2,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+      }),
+    },
+    env,
+    fetchImpl,
+  );
 
-  const rawBody = await res.text();
   if (!res.ok) {
     throw new LlmUpstreamError(
       redactSecrets(`本地大模型上游请求失败 (HTTP ${res.status})`, env),
@@ -766,10 +838,10 @@ function buildSynthesisPrompts(req: WorkerSynthesizeRequest): {
     '只输出严格符合 LlmSynthesisPatch 的 JSON 对象。',
   ].join('\n');
 
+  // Privacy invariant (Link-P1-04): NEVER send employeeName (PII) to upstream LLM providers.
   const userPrompt = JSON.stringify({
     task: 'synthesize_annual_assessment',
     year: req.year,
-    employeeName: req.employeeName,
     department: req.department,
     totalAnnualDays: req.totalAnnualDays,
     categories: req.categories,

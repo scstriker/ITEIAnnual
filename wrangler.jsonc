@@ -42,6 +42,7 @@
   ],
 
   "vars": {
+    "ENVIRONMENT": "production",
     "CF_ACCESS_TEAM_DOMAIN": "",
     "CF_ACCESS_AUD": "",
     "GEMINI_MODEL": "gemini-2.5-flash",

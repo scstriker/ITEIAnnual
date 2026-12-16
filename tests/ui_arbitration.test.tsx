@@ -3,22 +3,20 @@ import React from 'react';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import {
-  render,
-  screen,
-  fireEvent,
-  cleanup,
-  within,
-  waitFor,
-} from '@testing-library/react';
+import { render, screen, fireEvent, cleanup, within, waitFor } from '@testing-library/react';
 import { AppHeader } from '../src/ui/AppHeader';
-import { StepUploadAndMeta } from '../src/ui/StepUploadAndMeta';
-import { StepArbitrationDesk } from '../src/ui/StepArbitrationDesk';
+import { EmptyImportLanding } from '../src/ui/EmptyImportLanding';
+import { WorkbenchSidebar } from '../src/ui/WorkbenchSidebar';
+import { ingestMonthlyFiles } from '../src/core/ingest';
 import {
   ITEI_CATEGORIES,
   type ArbitrationItem,
+  type CanonicalAnnualLedger,
+  type CategoryLedger,
   type IngestionBundle,
+  type ITEICategoryId,
   type MonthlyFileInput,
+  type RevisionSegment,
   type UserMetaSupplement,
 } from '../src/core/contract';
 
@@ -51,56 +49,36 @@ const SAMPLE_BUNDLE: IngestionBundle = {
       month: 7,
       categoryId: 6,
       cellRef: 'B8',
-      message: '7月 B8 分项工时之和 12 天与 C8 分类小计 5 天不一致',
+      message: '7 月 B8 分项工时之和 12 天与 C8 分类小计 5 天不一致',
       cellDays: 5,
       itemizedSumDays: 12,
       recommendedDays: 12,
     },
-    {
-      id: 'anom-2',
-      type: 'MISSING_MONTHS',
-      severity: 'warning',
-      message: '全年缺失 11、12 月份考评表',
-    },
   ],
 };
-
-const SAMPLE_CATEGORIES_SUMMARY = ITEI_CATEGORIES.map((cat, idx) => ({
-  categoryId: cat.id,
-  name: cat.name,
-  reportedDays: idx === 0 ? 60 : idx === 5 ? 45 : 10,
-  reconciledDays: idx === 0 ? 60 : idx === 5 ? 52 : 10,
-}));
-
-const SAMPLE_TOTAL_DAYS = SAMPLE_CATEGORIES_SUMMARY.reduce(
-  (acc, item) => acc + item.reconciledDays,
-  0,
-);
 
 const SAMPLE_ARBITRATIONS: ArbitrationItem[] = [
   {
     id: 'arb-hours-1',
     kind: 'HOURS_CONFLICT',
-    title: '7 月实验室和平台运维工时账实冲突',
-    summary: 'B8 分项累计 12 天，C8 账面填报 5 天，请核定采信口径。',
+    title: '7 月实验室和平台运维工时差异',
+    summary: 'B8 分项累计 12 天，C8 账面填报 5 天，请确认核定口径。',
     confidence: 0.92,
     month: 7,
     categoryId: 6,
-    evidenceSpans: ['M07#actual.cat6.i0', 'M07#actual.cat6.i1'],
-    evidenceQuotes: [
-      '[7月 B8] (1) 传感器专项管理系统迭代 - 7；(2) MDES 数据清洗 - 5（C8 小计：5 天）',
-    ],
+    evidenceSpans: ['M07#actual.cat6.i0'],
+    evidenceQuotes: ['[7 月 B8] (1) 传感器专项管理系统迭代 - 7；(2) MDES 数据清洗 - 5'],
     options: [
       {
         optionId: 'opt-itemized',
-        label: '采信 B 列分项合计（12 天）',
-        description: '按各子项显式标注工时求和核定该类别当月工作量',
+        label: '按分项合计核定（12 天）',
+        description: '按各子项标注工时求和核定当月工作量',
         payload: { days: 12 },
       },
       {
         optionId: 'opt-cell',
-        label: '采信 C 列分类小计（5 天）',
-        description: '保留月报 C8 单元格账面小计并按比例折算子项工时',
+        label: '按分类小计核定（5 天）',
+        description: '保留原表 C8 小计并按比例折算子项工时',
         payload: { days: 5 },
       },
     ],
@@ -111,457 +89,662 @@ const SAMPLE_ARBITRATIONS: ArbitrationItem[] = [
     id: 'arb-merge-1',
     kind: 'ENTITY_MERGE',
     title: '医疗器械产业数据系统（MDES）跨月更名归并',
-    summary: '检测到 5-10 月多处简称与全称指代同一平台建设任务。',
+    summary: '5–10 月多处简称与全称指代同一平台建设任务。',
     confidence: 0.88,
     categoryId: 6,
     projectId: 'proj-mdes',
-    evidenceSpans: ['M05#actual.cat5.i0', 'M09#actual.cat6.i0'],
-    evidenceQuotes: [
-      '[5月 B7] 医疗装备数据调研：梳理 227 项指标 - 6',
-      '[9月 B8] 医疗器械产业数据系统/MDES v1.2 部署 - 8',
-    ],
+    evidenceSpans: ['M05#actual.cat5.i0'],
+    evidenceQuotes: ['[5 月 B7] 医疗装备数据调研 - 6'],
     options: [
       {
         optionId: 'opt-merge',
-        label: '归并为同一年度项目实体',
-        description: '合并历史曾用名并以年末终态名称输出',
+        label: '归并为同一年度项目',
+        description: '合并历史曾用名并以年末名称输出',
         payload: { merge: true },
       },
       {
         optionId: 'opt-split',
         label: '拆分为独立项目条目',
-        description: '保留各月原始项目名称分别列示',
+        description: '保留各月原始名称分别列示',
         payload: { merge: false },
       },
     ],
     recommendedOptionId: 'opt-merge',
     selectedOptionId: 'opt-merge',
   },
-  {
-    id: 'arb-drift-1',
-    kind: 'CATEGORY_DRIFT',
-    title: 'MDES 项目跨业务类别游移归口',
-    summary: '该项目在 5-6 月填报于政府支撑，7-10 月填报于实验室和平台运维。',
-    confidence: 0.85,
-    categoryId: 6,
-    projectId: 'proj-mdes',
-    evidenceSpans: ['M06#actual.cat5.i0', 'M10#actual.cat6.i0'],
-    evidenceQuotes: ['[6月 B7] 注册数据调研 - 5', '[10月 B8] MDES 平台运维 - 6'],
-    options: [
-      {
-        optionId: 'opt-cat6',
-        label: '统一归口至（6）实验室和平台运维',
-        description: '早期调研工时随项目主归属划转，保持项目叙事完整',
-        payload: { targetCategoryId: 6 },
-      },
-      {
-        optionId: 'opt-keep-cat',
-        label: '保留各月原填报类别工时',
-        description: '工时留存原类别，正文在主归属类别集中叙述',
-        payload: { targetCategoryId: 0 },
-      },
-    ],
-    recommendedOptionId: 'opt-cat6',
-    selectedOptionId: 'opt-cat6',
-  },
-  {
-    id: 'arb-frag-1',
-    kind: 'FRAGMENT_DISCARD',
-    title: '7 月政府支撑残缺半截废片清理',
-    summary: '检测到疑似未写完的残缺短语“(1) 原子级”，无关联工时与后续下文。',
-    confidence: 0.96,
-    month: 7,
-    categoryId: 5,
-    evidenceSpans: ['M07#actual.cat5.i0'],
-    evidenceQuotes: ['[7月 B7] (1) 原子级'],
-    options: [
-      {
-        optionId: 'opt-discard',
-        label: '作为残缺废片剔除',
-        description: '不纳入年度考核表正文，记入审计溯源日志',
-        payload: { discard: true },
-      },
-      {
-        optionId: 'opt-retain',
-        label: '保留原始文本片段',
-        description: '原样保留至政府支撑草稿段供人工补全',
-        payload: { discard: false },
-      },
-    ],
-    recommendedOptionId: 'opt-discard',
-    selectedOptionId: 'opt-discard',
-  },
 ];
 
-describe('AppHeader (ITEI Design System Banner & Numbered Navigation)', () => {
-  it('renders institutional header, numbered steps 01/02/03, and respects step guards', () => {
-    const onStepChange = vi.fn();
-    const onTriggerLlmEnhance = vi.fn();
+function makeTestLedger(totalOverride?: number): CanonicalAnnualLedger {
+  const categories = {} as Record<ITEICategoryId, CategoryLedger>;
+  const categoryGoals = {} as Record<ITEICategoryId, string>;
+  const categorySegments = {} as Record<ITEICategoryId, RevisionSegment[]>;
+
+  for (const def of ITEI_CATEGORIES) {
+    const reported = def.id === 1 ? 60 : def.id === 6 ? 45 : 10;
+    const reconciled = def.id === 1 ? 60 : def.id === 6 ? 52 : 10;
+    categories[def.id] = {
+      categoryId: def.id,
+      categoryName: def.name,
+      fullLabel: def.fullLabel,
+      reportedDaysSum: reported,
+      itemizedDaysSum: reconciled,
+      reconciledDays: reconciled,
+      projects: [],
+      nonProjectDaysAdjustment: 0,
+    };
+    categoryGoals[def.id] = '';
+    categorySegments[def.id] = [];
+  }
+
+  const totalAnnualDays =
+    totalOverride ??
+    ITEI_CATEGORIES.reduce((sum, c) => sum + categories[c.id].reconciledDays, 0);
+
+  return {
+    meta: SAMPLE_META,
+    coveredMonths: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    missingMonths: [11, 12],
+    totalAnnualDays,
+    categories,
+    projects: [
+      {
+        projectId: 'p1',
+        canonicalName: '医疗装备行业数据调研',
+        aliases: ['医疗装备行业数据调研'],
+        categoryId: 5,
+        observedCategories: [5],
+        childProjectIds: [],
+        activeMonths: [5, 6],
+        startPhase: '调研设计',
+        currentPhase: '调研设计',
+        phaseTrajectory: [{ month: 5, phase: '调研设计' }],
+        hasPhaseRegression: false,
+        totalDays: 9,
+        monthlyMatrix: {},
+        latestStateMetrics: [],
+        accumulatedDeliverables: [],
+        supersededMilestones: [],
+        finalMilestoneSummary: '梳理指标体系',
+        allSourceSpanIds: ['M05#1'],
+      },
+      {
+        projectId: 'p2',
+        canonicalName: '医疗器械产业数据系统',
+        shortCode: 'MDES',
+        aliases: ['医疗器械产业数据系统', '医疗装备数据调研'],
+        categoryId: 6,
+        observedCategories: [6],
+        childProjectIds: [],
+        activeMonths: [9, 10],
+        startPhase: '系统迭代',
+        currentPhase: '系统迭代',
+        phaseTrajectory: [{ month: 10, phase: '系统迭代' }],
+        hasPhaseRegression: false,
+        totalDays: 14,
+        monthlyMatrix: {},
+        latestStateMetrics: [],
+        accumulatedDeliverables: [],
+        supersededMilestones: [],
+        finalMilestoneSummary: '完成 8 类指标簇系统开发',
+        allSourceSpanIds: ['M10#1'],
+      },
+    ],
+    arbitrations: SAMPLE_ARBITRATIONS,
+    anomalies: SAMPLE_BUNDLE.allAnomalies,
+    ipRecords: [],
+    projectSheetRecords: [],
+    document: {
+      coverYear: 2026,
+      employeeName: '陈实',
+      department: '传感与仪器中心',
+      jobTitle: '工程师',
+      goalsOverview: '推进高端仪器科研与数字化平台建设。',
+      categoryGoals,
+      reportOverviewIntro: '全年累计工作量 172 天。',
+      reportOverviewPillars: '全年重点完成：1）纵向课题执行；2）MDES 平台研发。',
+      flagshipSupportAchievements: '（1）支撑类：完成行业数据体系梳理。',
+      flagshipTechAchievements: '（2）技术类：建成医疗器械产业数据系统。',
+      categoryExecutionIntro: {},
+      categorySegments,
+      selfEvaluation: '工作扎实严谨。',
+      effortDirections: '深化平台化推广。',
+      suggestions: '加强工具底座协同。',
+      lintFixesApplied: [],
+    },
+  };
+}
+
+describe('AppHeader (ITEI 56px Brand Banner, Theme Toggle & Inline Export Strip)', () => {
+  it('renders official ITEI logo, theme toggle, LLM trigger, and expandable 5-format export strip', async () => {
+    const onToggleTheme = vi.fn();
+    const onTriggerLlm = vi.fn();
+    const onToggleExport = vi.fn();
+    const fnXlsx = vi.fn(async () => {});
+    const fnClean = vi.fn(async () => {});
+    const fnTrack = vi.fn(async () => {});
+    const fnPptx = vi.fn(async () => {});
+    const fnZip = vi.fn(async () => {});
 
     render(
       <AppHeader
-        activeStep={1}
-        onStepChange={onStepChange}
-        canEnterStep2={true}
-        canEnterStep3={false}
+        ledger={makeTestLedger()}
+        theme="light"
+        onToggleTheme={onToggleTheme}
         llmStatus="ready"
-        onTriggerLlmEnhance={onTriggerLlmEnhance}
+        onTriggerLlmEnhance={onTriggerLlm}
+        onExportWorkspaceJson={vi.fn()}
+        isExportOpen={true}
+        onToggleExport={onToggleExport}
+        onExportXlsx={fnXlsx}
+        onExportCleanDocx={fnClean}
+        onExportTrackChangesDocx={fnTrack}
+        onExportPptx={fnPptx}
+        onExportAllZip={fnZip}
+        busyExport={null}
       />,
     );
 
     expect(screen.getByRole('banner')).toBeTruthy();
-    expect(screen.getByText('ITEI')).toBeTruthy();
-    expect(screen.getByText(/月报导入与元数据补录/)).toBeTruthy();
-    expect(screen.getByText(/语义消歧与工时仲裁/)).toBeTruthy();
-    expect(screen.getByText(/修订溯源预览与三端导出/)).toBeTruthy();
-    expect(screen.getByText('01')).toBeTruthy();
-    expect(screen.getByText('02')).toBeTruthy();
-    expect(screen.getByText('03')).toBeTruthy();
+    expect(screen.getByAltText(/机械工业仪器仪表综合技术经济研究所/)).toBeTruthy();
+    expect(screen.getByText('年度总结工作台')).toBeTruthy();
 
-    const step2Btn = screen.getByRole('button', {
-      name: /02.*语义消歧与工时仲裁/,
-    });
-    const step3Btn = screen.getByRole('button', {
-      name: /03.*修订溯源预览与三端导出/,
-    });
+    fireEvent.click(screen.getByRole('button', { name: /切换深色主题/ }));
+    expect(onToggleTheme).toHaveBeenCalledTimes(1);
 
-    expect((step2Btn as HTMLButtonElement).disabled).toBe(false);
-    expect((step3Btn as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: /智能润色/ }));
+    expect(onTriggerLlm).toHaveBeenCalledTimes(1);
 
-    fireEvent.click(step2Btn);
-    expect(onStepChange).toHaveBeenCalledWith(2);
+    fireEvent.click(screen.getByRole('button', { name: /考核表（正式清稿 \.docx）/ }));
+    fireEvent.click(screen.getByRole('button', { name: /考核表（含修订批注 \.docx）/ }));
+    fireEvent.click(screen.getByRole('button', { name: /年度台账（\.xlsx）/ }));
+    fireEvent.click(screen.getByRole('button', { name: /述职报告（\.pptx）/ }));
+    fireEvent.click(screen.getByRole('button', { name: /打包四件套（\.zip）/ }));
 
-    fireEvent.click(step3Btn);
-    expect(onStepChange).toHaveBeenCalledTimes(1);
-
-    const llmBtn = screen.getByRole('button', { name: /语义增强/ });
-    fireEvent.click(llmBtn);
-    expect(onTriggerLlmEnhance).toHaveBeenCalledTimes(1);
+    expect(fnClean).toHaveBeenCalledTimes(1);
+    expect(fnTrack).toHaveBeenCalledTimes(1);
+    expect(fnXlsx).toHaveBeenCalledTimes(1);
+    expect(fnPptx).toHaveBeenCalledTimes(1);
+    expect(fnZip).toHaveBeenCalledTimes(1);
   });
 
-  it('marks completed and active steps properly when activeStep is 2', () => {
+  it('renders authenticated ITEINav viewer badge and multi-tenant partition switcher when multiple workspaces exist', () => {
+    const onSelectPartition = vi.fn();
+
     render(
       <AppHeader
-        activeStep={2}
-        onStepChange={vi.fn()}
-        canEnterStep2={true}
-        canEnterStep3={true}
+        ledger={makeTestLedger()}
+        theme="light"
+        onToggleTheme={vi.fn()}
         llmStatus="offline"
+        isExportOpen={false}
+        onToggleExport={vi.fn()}
+        onExportXlsx={vi.fn(async () => {})}
+        onExportCleanDocx={vi.fn(async () => {})}
+        onExportTrackChangesDocx={vi.fn(async () => {})}
+        onExportPptx={vi.fn(async () => {})}
+        onExportAllZip={vi.fn(async () => {})}
+        busyExport={null}
+        viewer={{ authenticated: true, subject: 'lin@itei.cn', name: '林远航', email: 'lin@itei.cn' }}
+        partitions={[
+          { key: '林远航::2026', label: '林远航 · 2026 年度' },
+          { key: '周明轩::2026', label: '周明轩 · 2026 年度' },
+        ]}
+        activePartitionKey="林远航::2026"
+        onSelectPartition={onSelectPartition}
       />,
     );
 
-    const step2Btn = screen.getByRole('button', {
-      name: /02.*语义消歧与工时仲裁/,
-    });
-    expect(step2Btn.getAttribute('aria-current')).toBe('step');
-    expect(screen.getByText(/离线确定性引擎/)).toBeTruthy();
+    expect(screen.getByLabelText('当前已登录账号').textContent).toBe('林远航');
+    const switcher = screen.getByLabelText('切换人员与年度工作区') as HTMLSelectElement;
+    expect(switcher.value).toBe('林远航::2026');
+    fireEvent.change(switcher, { target: { value: '周明轩::2026' } });
+    expect(onSelectPartition).toHaveBeenCalledWith('周明轩::2026');
   });
 });
 
-describe('StepUploadAndMeta (Step 01 Ingestion & Structured Metadata)', () => {
-  it('renders 1..12 month coverage grid, demo loader button, anomalies, and edits metadata fields', () => {
+describe('EmptyImportLanding (Focused Zero-Slop Import Screen)', () => {
+  it('supports demo sample load, xlsx upload, prior docx upload, and inline single-month entry', async () => {
     const onUploadMonthly = vi.fn();
     const onUploadPriorDocx = vi.fn();
     const onLoadDemoSample = vi.fn();
-    const onChangeMeta = vi.fn();
-    const onProceed = vi.fn();
-
-    const files: MonthlyFileInput[] = [
-      { filename: '2026-01-陈实.xlsx', buffer: new Uint8Array([1, 2, 3]) },
-    ];
+    const onImportWorkspaceJson = vi.fn();
 
     render(
-      <StepUploadAndMeta
-        files={files}
-        priorFileName="陈实2025年度年终总结.docx"
-        meta={SAMPLE_META}
-        bundle={SAMPLE_BUNDLE}
+      <EmptyImportLanding
+        defaultYear={2026}
+        priorFileName={null}
+        isProcessing={false}
         onUploadMonthly={onUploadMonthly}
         onUploadPriorDocx={onUploadPriorDocx}
         onLoadDemoSample={onLoadDemoSample}
-        onChangeMeta={onChangeMeta}
-        onProceed={onProceed}
-        isProcessing={false}
+        onImportWorkspaceJson={onImportWorkspaceJson}
       />,
     );
 
-    for (let m = 1; m <= 12; m += 1) {
-      expect(screen.getByText(`${m}月`)).toBeTruthy();
-    }
-
-    expect(screen.getByText(/陈实2025年度年终总结\.docx/)).toBeTruthy();
-    expect(screen.getByText(/错误：/)).toBeTruthy();
-    expect(screen.getByText(/待确认：/)).toBeTruthy();
-
-    const demoBtn = screen.getByRole('button', {
-      name: /加载陈实 2026（1-10月）实测样本/,
-    });
-    fireEvent.click(demoBtn);
+    fireEvent.click(screen.getByRole('button', { name: /载入示例数据/ }));
     expect(onLoadDemoSample).toHaveBeenCalledTimes(1);
 
-    const nameInput = screen.getByLabelText(/姓名/) as HTMLInputElement;
-    expect(nameInput.value).toBe('陈实');
-    fireEvent.change(nameInput, { target: { value: '陈实（核定）' } });
-    expect(onChangeMeta).toHaveBeenCalledWith(
-      expect.objectContaining({
-        employeeName: '陈实（核定）',
-      }),
-    );
-
-    const deptInput = screen.getByLabelText(/部门/) as HTMLInputElement;
-    fireEvent.change(deptInput, { target: { value: '标准与检测中心' } });
-    expect(onChangeMeta).toHaveBeenCalledWith(
-      expect.objectContaining({
-        department: '标准与检测中心',
-      }),
-    );
-
-    const titleInput = screen.getByLabelText(/技术职务/) as HTMLInputElement;
-    fireEvent.change(titleInput, { target: { value: '高级工程师' } });
-    expect(onChangeMeta).toHaveBeenCalledWith(
-      expect.objectContaining({
-        jobTitle: '高级工程师',
-      }),
-    );
-
-    const yearInput = screen.getByLabelText(/年度/) as HTMLInputElement;
-    fireEvent.change(yearInput, { target: { value: '2027' } });
-    expect(onChangeMeta).toHaveBeenCalledWith(
-      expect.objectContaining({
-        year: 2027,
-      }),
-    );
-
-    const goalsInput = screen.getByLabelText(
-      /年初重点目标覆写/,
-    ) as HTMLTextAreaElement;
-    fireEvent.change(goalsInput, { target: { value: '完成新年度重点建设任务' } });
-    expect(onChangeMeta).toHaveBeenCalledWith(
-      expect.objectContaining({
-        annualGoalsOverviewOverride: '完成新年度重点建设任务',
-      }),
-    );
-
-    const contractCountInput = screen.getByLabelText(
-      /横向项目项数/,
-    ) as HTMLInputElement;
-    fireEvent.change(contractCountInput, { target: { value: '5' } });
-    expect(onChangeMeta).toHaveBeenCalledWith(
-      expect.objectContaining({
-        horizontalContractCount: 5,
-      }),
-    );
-
-    const revenueInput = screen.getByLabelText(/合同到款额/) as HTMLInputElement;
-    fireEvent.change(revenueInput, { target: { value: '126.8' } });
-    expect(onChangeMeta).toHaveBeenCalledWith(
-      expect.objectContaining({
-        horizontalRevenueWan: 126.8,
-      }),
-    );
-
-    const proceedBtn = screen.getByRole('button', {
-      name: /进入语义消歧与工时仲裁/,
-    });
-    fireEvent.click(proceedBtn);
-    expect(onProceed).toHaveBeenCalledTimes(1);
-  });
-
-  it('handles monthly .xlsx, prior .docx, and PNG/JPG screenshot attachment uploads and edits', async () => {
-    const onUploadMonthly = vi.fn();
-    const onUploadPriorDocx = vi.fn();
-    const onChangeMeta = vi.fn();
-
-    const metaWithAttachment: UserMetaSupplement = {
-      ...SAMPLE_META,
-      attachments: [
-        {
-          filename: 'mdes-dashboard.png',
-          mimeType: 'image/png',
-          data: new Uint8Array([137, 80, 78, 71]),
-          caption: 'MDES 系统界面',
-        },
-      ],
-    };
-
-    render(
-      <StepUploadAndMeta
-        files={[]}
-        priorFileName={null}
-        meta={metaWithAttachment}
-        bundle={null}
-        onUploadMonthly={onUploadMonthly}
-        onUploadPriorDocx={onUploadPriorDocx}
-        onChangeMeta={onChangeMeta}
-        onProceed={vi.fn()}
-        isProcessing={false}
-      />,
-    );
-
-    const xlsxInput = screen.getByLabelText(/选择月度考评表 \.xlsx 文件/);
-    const mockXlsx = new File([new Uint8Array([80, 75, 3, 4])], '2026年3月陈实.xlsx', {
+    const xlsxInput = screen.getByLabelText('选择月度考评表 .xlsx 文件');
+    const mockXlsx = new File([new Uint8Array([80, 75, 3, 4])], '2026年3月.xlsx', {
       type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     });
     fireEvent.change(xlsxInput, { target: { files: [mockXlsx] } });
-    await waitFor(() => {
-      expect(onUploadMonthly).toHaveBeenCalledTimes(1);
-    });
-    expect(onUploadMonthly.mock.calls[0][0][0].filename).toBe('2026年3月陈实.xlsx');
+    await waitFor(() => expect(onUploadMonthly).toHaveBeenCalledTimes(1));
 
-    const docxInput = screen.getByLabelText(/选择上年考核表 \.docx 基线文件/);
-    const mockDocx = new File([new Uint8Array([80, 75, 3, 4])], '陈实2025.docx', {
+    const docxInput = screen.getByLabelText(/选择上年考核表 \.docx 文件/);
+    const mockDocx = new File([new Uint8Array([80, 75, 3, 4])], '2025考核表.docx', {
       type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     });
     fireEvent.change(docxInput, { target: { files: [mockDocx] } });
-    await waitFor(() => {
-      expect(onUploadPriorDocx).toHaveBeenCalledWith(
-        '陈实2025.docx',
-        expect.any(Uint8Array),
-      );
-    });
+    await waitFor(() =>
+      expect(onUploadPriorDocx).toHaveBeenCalledWith('2025考核表.docx', expect.any(Uint8Array)),
+    );
+  });
 
-    const imgInput = screen.getByLabelText(/上传软件截图附件 PNG 或 JPG/);
-    const mockImg = new File([new Uint8Array([255, 216, 255])], 'screen2.jpg', {
-      type: 'image/jpeg',
+  it('supports staging multiple business categories on first-screen online entry and enforces file size limit (PR-P2-2 & Link-P1-09)', async () => {
+    const onUploadMonthly = vi.fn();
+    const onUploadError = vi.fn();
+
+    render(
+      <EmptyImportLanding
+        defaultYear={2026}
+        priorFileName={null}
+        isProcessing={false}
+        onUploadMonthly={onUploadMonthly}
+        onUploadPriorDocx={vi.fn()}
+        onLoadDemoSample={vi.fn()}
+        onImportWorkspaceJson={vi.fn()}
+        onUploadError={onUploadError}
+      />,
+    );
+
+    // Oversized >20MB xlsx is rejected before reading bytes
+    const xlsxInput = screen.getByLabelText('选择月度考评表 .xlsx 文件');
+    const oversizedFile = new File([new Uint8Array([1, 2, 3])], 'oversized.xlsx', {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     });
-    fireEvent.change(imgInput, { target: { files: [mockImg] } });
-    await waitFor(() => {
-      expect(onChangeMeta).toHaveBeenCalledWith(
-        expect.objectContaining({
-          attachments: expect.arrayContaining([
-            expect.objectContaining({ filename: 'mdes-dashboard.png' }),
-            expect.objectContaining({
-              filename: 'screen2.jpg',
-              mimeType: 'image/jpeg',
-            }),
-          ]),
+    Object.defineProperty(oversizedFile, 'size', { value: 21 * 1024 * 1024 });
+    fireEvent.change(xlsxInput, { target: { files: [oversizedFile] } });
+    expect(onUploadError).toHaveBeenCalledWith(expect.stringContaining('超过 20 MB 大小上限'));
+    expect(onUploadMonthly).not.toHaveBeenCalled();
+
+    // Open online entry and stage category 1 + enter category 6
+    fireEvent.click(screen.getByRole('button', { name: /在线录入单月工作/ }));
+    fireEvent.change(screen.getByLabelText('姓名'), { target: { value: '林远航' } });
+    fireEvent.change(screen.getByLabelText('业务类别'), { target: { value: '1' } });
+    fireEvent.change(screen.getByLabelText('投入天数'), { target: { value: '8' } });
+    fireEvent.change(screen.getByLabelText(/本月工作内容/), {
+      target: { value: '【24工业MEMS】完成可靠性试验数据分析 - 8' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '暂存并续添他类' }));
+
+    expect(screen.getByText('纵向项目执行 · 8 天')).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText('业务类别'), { target: { value: '6' } });
+    fireEvent.change(screen.getByLabelText('投入天数'), { target: { value: '12' } });
+    fireEvent.change(screen.getByLabelText(/本月工作内容/), {
+      target: { value: '传感器可靠性数据平台 v1.3 联调上线 - 12' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /纳入 11 月记录并进入工作台/ }));
+
+    await waitFor(() => expect(onUploadMonthly).toHaveBeenCalledTimes(1));
+    const submittedFiles = onUploadMonthly.mock.calls[0][0] as MonthlyFileInput[];
+    expect(submittedFiles.length).toBe(1);
+
+    const parsedBundle = await ingestMonthlyFiles(submittedFiles, 2026);
+    expect(parsedBundle.employeeName).toBe('林远航');
+    expect(parsedBundle.coveredMonths).toEqual([11]);
+    expect(parsedBundle.reports[0].categoryActualDays[1]).toBe(8);
+    expect(parsedBundle.reports[0].categoryActualDays[6]).toBe(12);
+    expect(parsedBundle.reports[0].computedCategorySumDays).toBe(20);
+  });
+
+  it('captures guard token synchronously before async file read and aborts upload if guard invalidates ([P1-C])', async () => {
+    const onUploadMonthly = vi.fn();
+    let tokenValid = true;
+    const onCaptureGuardToken = vi.fn(() => 'acct:alice::epoch-0');
+    const onIsGuardTokenValid = vi.fn(() => tokenValid);
+
+    render(
+      <EmptyImportLanding
+        defaultYear={2026}
+        priorFileName={null}
+        isProcessing={false}
+        onUploadMonthly={onUploadMonthly}
+        onUploadPriorDocx={vi.fn()}
+        onLoadDemoSample={vi.fn()}
+        onImportWorkspaceJson={vi.fn()}
+        onCaptureGuardToken={onCaptureGuardToken}
+        onIsGuardTokenValid={onIsGuardTokenValid}
+      />,
+    );
+
+    let resolveBuffer!: (buf: ArrayBuffer) => void;
+    const slowFile = new File([new Uint8Array([80, 75, 3, 4])], '2026年3月.xlsx', {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+    Object.defineProperty(slowFile, 'arrayBuffer', {
+      value: () =>
+        new Promise<ArrayBuffer>((res) => {
+          resolveBuffer = res;
         }),
-      );
     });
 
-    const captionInput = screen.getByLabelText('附件图注 mdes-dashboard.png');
-    fireEvent.change(captionInput, { target: { value: 'MDES 2026 年度总览大屏' } });
-    expect(onChangeMeta).toHaveBeenCalledWith(
-      expect.objectContaining({
-        attachments: [
-          expect.objectContaining({
-            filename: 'mdes-dashboard.png',
-            caption: 'MDES 2026 年度总览大屏',
-          }),
-        ],
-      }),
-    );
+    const xlsxInput = screen.getByLabelText('选择月度考评表 .xlsx 文件');
+    fireEvent.change(xlsxInput, { target: { files: [slowFile] } });
 
-    const removeBtn = screen.getByRole('button', {
-      name: '移除附件 mdes-dashboard.png',
-    });
-    fireEvent.click(removeBtn);
-    expect(onChangeMeta).toHaveBeenCalledWith(
-      expect.objectContaining({
-        attachments: [],
-      }),
-    );
+    // Token must already be captured synchronously BEFORE arrayBuffer() resolves
+    expect(onCaptureGuardToken).toHaveBeenCalledTimes(1);
+    tokenValid = false;
+
+    resolveBuffer(new Uint8Array([80, 75, 3, 4]).buffer);
+    await waitFor(() => expect(onIsGuardTokenValid).toHaveBeenCalledWith('acct:alice::epoch-0'));
+    expect(onUploadMonthly).not.toHaveBeenCalled();
   });
 });
 
-describe('StepArbitrationDesk (Step 02 KPI Conservation, Filtering & Arbitration)', () => {
-  it('renders KPI conservation strip, 8-category table, filter tabs, radio options, and accept-all action', () => {
-    const onSelectOption = vi.fn();
-    const onAcceptAllRecommended = vi.fn();
-    const onBack = vi.fn();
-    const onProceedToPreview = vi.fn();
+describe('WorkbenchSidebar (Data, Pending Checks & Project Ledger)', () => {
+  it('renders 1-12 month grid, file removal, metadata editing, and conservation error state', () => {
+    const onRemoveMonthlyFile = vi.fn();
+    const onChangeMeta = vi.fn();
+    const files: MonthlyFileInput[] = [
+      { filename: '2026年1月.xlsx', buffer: new Uint8Array([1, 2, 3]) },
+    ];
 
     render(
-      <StepArbitrationDesk
-        arbitrations={SAMPLE_ARBITRATIONS}
-        categoriesSummary={SAMPLE_CATEGORIES_SUMMARY}
-        totalAnnualDays={SAMPLE_TOTAL_DAYS}
-        onSelectOption={onSelectOption}
-        onAcceptAllRecommended={onAcceptAllRecommended}
-        onBack={onBack}
-        onProceedToPreview={onProceedToPreview}
+      <WorkbenchSidebar
+        activeTab="data"
+        onTabChange={vi.fn()}
+        ledger={makeTestLedger(999)}
+        bundle={SAMPLE_BUNDLE}
+        monthlyFiles={files}
+        priorFileName="2025考核表.docx"
+        meta={SAMPLE_META}
+        canMutateDisambiguation={true}
+        canUndoProjectPatch={false}
+        onUploadMonthly={vi.fn()}
+        onRemoveMonthlyFile={onRemoveMonthlyFile}
+        onUploadPriorDocx={vi.fn()}
+        onChangeMeta={onChangeMeta}
+        onSelectArbitration={vi.fn()}
+        onAcceptAllRecommended={vi.fn()}
+        onManualMerge={vi.fn()}
+        onManualRename={vi.fn()}
+        onManualRecategorize={vi.fn()}
+        onUndoProjectPatch={vi.fn()}
+        onImportWorkspaceJson={vi.fn()}
+        onResetWorkspace={vi.fn()}
       />,
     );
 
-    expect(screen.getByText(/核定全年总工作量/)).toBeTruthy();
-    expect(screen.getByText(/100% 算术守恒/)).toBeTruthy();
-    expect(
-      screen.getAllByText(new RegExp(`${SAMPLE_TOTAL_DAYS}`)).length,
-    ).toBeGreaterThan(0);
-
-    for (const cat of ITEI_CATEGORIES) {
-      expect(screen.getAllByText(new RegExp(cat.name)).length).toBeGreaterThan(0);
+    const monthGrid = screen.getByRole('list', { name: '全年月份覆盖状态' });
+    for (let m = 1; m <= 12; m += 1) {
+      expect(within(monthGrid).getByText(`${m} 月`)).toBeTruthy();
     }
+    expect(screen.getByText('错误：总工时不平')).toBeTruthy();
 
-    const acceptAllBtn = screen.getByRole('button', {
-      name: /全部采用推荐裁决/,
-    });
-    fireEvent.click(acceptAllBtn);
-    expect(onAcceptAllRecommended).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: '移除文件 2026年1月.xlsx' }));
+    expect(onRemoveMonthlyFile).toHaveBeenCalledWith(0);
 
-    const arbCard = screen.getByTestId('arb-item-arb-hours-1');
-    const recommendedRadio = within(arbCard).getByRole('radio', {
-      name: /采信 B 列分项合计（12 天）/,
-    });
-    fireEvent.click(recommendedRadio);
-    expect(onSelectOption).toHaveBeenCalledWith('arb-hours-1', 'opt-itemized');
-
-    const mergeTab = screen.getByRole('tab', { name: /跨月更名归并/ });
-    fireEvent.click(mergeTab);
-    expect(
-      screen.getByText('医疗器械产业数据系统（MDES）跨月更名归并'),
-    ).toBeTruthy();
-    expect(screen.queryByText('7 月实验室和平台运维工时账实冲突')).toBeNull();
-
-    const driftTab = screen.getByRole('tab', { name: /跨类别游移/ });
-    fireEvent.click(driftTab);
-    expect(screen.getByText('MDES 项目跨业务类别游移归口')).toBeTruthy();
-
-    const fragTab = screen.getByRole('tab', { name: /残缺废片/ });
-    fireEvent.click(fragTab);
-    expect(screen.getByText('7 月政府支撑残缺半截废片清理')).toBeTruthy();
-
-    const conflictTab = screen.getByRole('tab', { name: /工时账实冲突/ });
-    fireEvent.click(conflictTab);
-    expect(screen.getByText('7 月实验室和平台运维工时账实冲突')).toBeTruthy();
-
-    const allTab = screen.getByRole('tab', { name: /^全部/ });
-    fireEvent.click(allTab);
-    expect(screen.getAllByTestId(/^arb-item-/).length).toBe(4);
-
-    fireEvent.click(screen.getByRole('button', { name: /返回月报导入/ }));
-    expect(onBack).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(screen.getByRole('button', { name: /进入修订溯源预览/ }));
-    expect(onProceedToPreview).toHaveBeenCalledTimes(1);
+    const nameInput = screen.getByLabelText(/姓名/) as HTMLInputElement;
+    fireEvent.change(nameInput, { target: { value: '张明' } });
+    expect(onChangeMeta).toHaveBeenCalledWith(expect.objectContaining({ employeeName: '张明' }));
   });
 
-  it('surfaces explicit error status when category reconciled sum deviates from totalAnnualDays', () => {
+  it('handles arbitration filtering, radio selection, and accept-all in check tab', () => {
+    const onSelectArbitration = vi.fn();
+    const onAcceptAll = vi.fn();
+
     render(
-      <StepArbitrationDesk
-        arbitrations={[]}
-        categoriesSummary={SAMPLE_CATEGORIES_SUMMARY}
-        totalAnnualDays={SAMPLE_TOTAL_DAYS + 5}
-        onSelectOption={vi.fn()}
-        onAcceptAllRecommended={vi.fn()}
-        onBack={vi.fn()}
-        onProceedToPreview={vi.fn()}
+      <WorkbenchSidebar
+        activeTab="check"
+        onTabChange={vi.fn()}
+        ledger={makeTestLedger()}
+        bundle={SAMPLE_BUNDLE}
+        monthlyFiles={[]}
+        priorFileName={null}
+        meta={SAMPLE_META}
+        canMutateDisambiguation={true}
+        canUndoProjectPatch={false}
+        onUploadMonthly={vi.fn()}
+        onRemoveMonthlyFile={vi.fn()}
+        onUploadPriorDocx={vi.fn()}
+        onChangeMeta={vi.fn()}
+        onSelectArbitration={onSelectArbitration}
+        onAcceptAllRecommended={onAcceptAll}
+        onManualMerge={vi.fn()}
+        onManualRename={vi.fn()}
+        onManualRecategorize={vi.fn()}
+        onUndoProjectPatch={vi.fn()}
+        onImportWorkspaceJson={vi.fn()}
+        onResetWorkspace={vi.fn()}
       />,
     );
 
-    expect(screen.getByText(/错误：分类核定加总/)).toBeTruthy();
-    expect(screen.getByText(/错误：总工时未闭合/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /全部采用推荐/ }));
+    expect(onAcceptAll).toHaveBeenCalledTimes(1);
+
+    const card = screen.getByTestId('arb-item-arb-hours-1');
+    const radio = within(card).getByRole('radio', { name: /按分项合计核定/ });
+    fireEvent.click(radio);
+    expect(onSelectArbitration).toHaveBeenCalledWith('arb-hours-1', 'opt-itemized');
+  });
+
+  it('handles project merge, inline rename with save/cancel, recategorize, and undo in projects tab', () => {
+    const onMerge = vi.fn();
+    const onRename = vi.fn();
+    const onRecat = vi.fn();
+    const onUndo = vi.fn();
+
+    render(
+      <WorkbenchSidebar
+        activeTab="projects"
+        onTabChange={vi.fn()}
+        ledger={makeTestLedger()}
+        bundle={SAMPLE_BUNDLE}
+        monthlyFiles={[]}
+        priorFileName={null}
+        meta={SAMPLE_META}
+        canMutateDisambiguation={true}
+        canUndoProjectPatch={true}
+        onUploadMonthly={vi.fn()}
+        onRemoveMonthlyFile={vi.fn()}
+        onUploadPriorDocx={vi.fn()}
+        onChangeMeta={vi.fn()}
+        onSelectArbitration={vi.fn()}
+        onAcceptAllRecommended={vi.fn()}
+        onManualMerge={onMerge}
+        onManualRename={onRename}
+        onManualRecategorize={onRecat}
+        onUndoProjectPatch={onUndo}
+        onImportWorkspaceJson={vi.fn()}
+        onResetWorkspace={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByLabelText('选择项目 医疗装备行业数据调研'));
+    fireEvent.click(screen.getByLabelText('选择项目 医疗器械产业数据系统'));
+    fireEvent.click(screen.getByRole('button', { name: /合并选中项目/ }));
+    expect(onMerge).toHaveBeenCalledWith(['p1', 'p2'], '医疗装备行业数据调研', 5);
+
+    fireEvent.change(screen.getByLabelText('调整 医疗装备行业数据调研 业务类别'), {
+      target: { value: '6' },
+    });
+    expect(onRecat).toHaveBeenCalledWith('p1', 6);
+
+    fireEvent.click(screen.getByRole('button', { name: /撤销上次调整/ }));
+    expect(onUndo).toHaveBeenCalledTimes(1);
+  });
+
+  it('isolates inline drafts per month so staging in Month 11 never leaks into Month 12 (PR-P2-1)', async () => {
+    const onUploadMonthly = vi.fn();
+
+    render(
+      <WorkbenchSidebar
+        activeTab="data"
+        onTabChange={vi.fn()}
+        ledger={makeTestLedger()}
+        bundle={SAMPLE_BUNDLE}
+        monthlyFiles={[]}
+        priorFileName={null}
+        meta={{ ...SAMPLE_META, employeeName: '林远航' }}
+        canMutateDisambiguation={true}
+        canUndoProjectPatch={false}
+        onUploadMonthly={onUploadMonthly}
+        onRemoveMonthlyFile={vi.fn()}
+        onUploadPriorDocx={vi.fn()}
+        onChangeMeta={vi.fn()}
+        onSelectArbitration={vi.fn()}
+        onAcceptAllRecommended={vi.fn()}
+        onManualMerge={vi.fn()}
+        onManualRename={vi.fn()}
+        onManualRecategorize={vi.fn()}
+        onUndoProjectPatch={vi.fn()}
+        onImportWorkspaceJson={vi.fn()}
+        onResetWorkspace={vi.fn()}
+      />,
+    );
+
+    const monthGrid = screen.getByRole('list', { name: '全年月份覆盖状态' });
+
+    // Select Month 11 and stage a Category 1 entry
+    fireEvent.click(within(monthGrid).getByText('11 月'));
+    fireEvent.change(screen.getByLabelText('补录所属业务类别'), { target: { value: '1' } });
+    fireEvent.change(screen.getByLabelText('补录投入天数'), { target: { value: '7' } });
+    fireEvent.change(screen.getByLabelText('补录工作内容'), {
+      target: { value: '【24工业MEMS】11月阶段试验数据整理 - 7' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '暂存并续添他类' }));
+    expect(screen.getByText('纵向项目执行 · 7 天')).toBeTruthy();
+
+    // Switch directly to Month 12: Month 11 staged draft must NOT appear in Month 12
+    fireEvent.click(within(monthGrid).getByText('12 月'));
+    expect(screen.queryByText('纵向项目执行 · 7 天')).toBeNull();
+    expect((screen.getByLabelText('补录工作内容') as HTMLTextAreaElement).value).toBe('');
+
+    // Enter Month 12 Category 7 work and commit Month 12
+    fireEvent.change(screen.getByLabelText('补录所属业务类别'), { target: { value: '7' } });
+    fireEvent.change(screen.getByLabelText('补录投入天数'), { target: { value: '9' } });
+    fireEvent.change(screen.getByLabelText('补录工作内容'), {
+      target: { value: '完成《工业智能传感器数字接口通用技术要求》报批稿归档 - 9' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '保存 12 月' }));
+
+    await waitFor(() => expect(onUploadMonthly).toHaveBeenCalledTimes(1));
+    const m12Files = onUploadMonthly.mock.calls[0][0] as MonthlyFileInput[];
+    const m12Bundle = await ingestMonthlyFiles(m12Files, 2026);
+    expect(m12Bundle.coveredMonths).toEqual([12]);
+    expect(m12Bundle.reports[0].categoryActualDays[1]).toBe(0);
+    expect(m12Bundle.reports[0].categoryActualDays[7]).toBe(9);
+
+    // Re-opening Month 11 still preserves Month 11's uncommitted staged entry
+    fireEvent.click(within(monthGrid).getByText('11 月'));
+    expect(screen.getByText('纵向项目执行 · 7 天')).toBeTruthy();
+  });
+
+  it('isolates controlled draftsByMonth across workspaceKey switches and resets open entryMonth ([P1-B])', () => {
+    let draftsA: Record<number, import('../src/ui/WorkbenchSidebar').MonthInlineDraft> = {};
+    let draftsB: Record<number, import('../src/ui/WorkbenchSidebar').MonthInlineDraft> = {};
+
+    const setDraftsA: React.Dispatch<
+      React.SetStateAction<Record<number, import('../src/ui/WorkbenchSidebar').MonthInlineDraft>>
+    > = (updater) => {
+      draftsA = typeof updater === 'function' ? updater(draftsA) : updater;
+    };
+    const setDraftsB: React.Dispatch<
+      React.SetStateAction<Record<number, import('../src/ui/WorkbenchSidebar').MonthInlineDraft>>
+    > = (updater) => {
+      draftsB = typeof updater === 'function' ? updater(draftsB) : updater;
+    };
+
+    const baseProps = {
+      activeTab: 'data' as const,
+      onTabChange: vi.fn(),
+      ledger: makeTestLedger(),
+      bundle: SAMPLE_BUNDLE,
+      monthlyFiles: [],
+      priorFileName: null,
+      meta: { ...SAMPLE_META, employeeName: '林远航' },
+      canMutateDisambiguation: true,
+      canUndoProjectPatch: false,
+      onUploadMonthly: vi.fn(),
+      onRemoveMonthlyFile: vi.fn(),
+      onUploadPriorDocx: vi.fn(),
+      onChangeMeta: vi.fn(),
+      onSelectArbitration: vi.fn(),
+      onAcceptAllRecommended: vi.fn(),
+      onManualMerge: vi.fn(),
+      onManualRename: vi.fn(),
+      onManualRecategorize: vi.fn(),
+      onUndoProjectPatch: vi.fn(),
+      onImportWorkspaceJson: vi.fn(),
+      onResetWorkspace: vi.fn(),
+    };
+
+    const { rerender } = render(
+      <WorkbenchSidebar
+        {...baseProps}
+        workspaceKey="林远航::2026"
+        draftsByMonth={draftsA}
+        onChangeDraftsByMonth={setDraftsA}
+      />,
+    );
+
+    const monthGrid = screen.getByRole('list', { name: '全年月份覆盖状态' });
+    fireEvent.click(within(monthGrid).getByText('11 月'));
+    fireEvent.change(screen.getByLabelText('补录工作内容'), {
+      target: { value: '林远航 11 月专属草稿 - 6' },
+    });
+    rerender(
+      <WorkbenchSidebar
+        {...baseProps}
+        workspaceKey="林远航::2026"
+        draftsByMonth={draftsA}
+        onChangeDraftsByMonth={setDraftsA}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '暂存并续添他类' }));
+
+    // Switch workspaceKey to Employee B: inline entry closes and Month 11 has zero drafts from Employee A
+    rerender(
+      <WorkbenchSidebar
+        {...baseProps}
+        meta={{ ...SAMPLE_META, employeeName: '周明轩' }}
+        workspaceKey="周明轩::2026"
+        draftsByMonth={draftsB}
+        onChangeDraftsByMonth={setDraftsB}
+      />,
+    );
+    expect(screen.queryByLabelText('补录工作内容')).toBeNull();
+    fireEvent.click(within(monthGrid).getByText('11 月'));
+    expect(screen.queryByText(/实验室和平台运维 · 10 天/)).toBeNull();
+
+    // Switch back to Employee A: Employee A's staged Month 11 draft is restored
+    rerender(
+      <WorkbenchSidebar
+        {...baseProps}
+        workspaceKey="林远航::2026"
+        draftsByMonth={draftsA}
+        onChangeDraftsByMonth={setDraftsA}
+      />,
+    );
+    fireEvent.click(within(monthGrid).getByText('11 月'));
+    expect(screen.getByText('实验室和平台运维 · 10 天')).toBeTruthy();
   });
 });
 
 describe('CSP & ITEI Design System Source Audit (NFR-002 & NFR-003)', () => {
   const uiFiles = [
+    'src/App.tsx',
     'src/ui/AppHeader.tsx',
-    'src/ui/StepUploadAndMeta.tsx',
-    'src/ui/StepArbitrationDesk.tsx',
+    'src/ui/EmptyImportLanding.tsx',
+    'src/ui/WorkbenchSidebar.tsx',
+    'src/ui/AssessmentWordView.tsx',
+    'src/ui/SlideAndLedgerPreview.tsx',
+    'src/ui/labels.ts',
   ];
 
-  it('contains ZERO inline style={{...}} attributes, ZERO emojis, and ZERO fullwidth exclamation marks', () => {
+  it('enforces ZERO inline style= attributes, ZERO emojis, and ZERO fullwidth exclamation marks', () => {
     const rootDir = path.resolve(__dirname, '..');
     const emojiRegex = /\p{Extended_Pictographic}/u;
 
@@ -574,8 +757,6 @@ describe('CSP & ITEI Design System Source Audit (NFR-002 & NFR-003)', () => {
       expect(source).not.toMatch(/\bstyle\s*=/);
       expect(emojiRegex.test(source)).toBe(false);
       expect(source).not.toContain('！');
-      expect(source).toContain('itei-');
-      expect(source).toContain('@tabler/icons-react');
     }
   });
 });

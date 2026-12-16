@@ -382,20 +382,20 @@ function buildCommentLinesForSegment(seg: RevisionSegment): string[] {
   const lines: string[] = [];
   if (seg.provenance && seg.provenance.length > 0) {
     const chain = seg.provenance.map((p) => `[${p.month}月 ${p.cellRef}]`).join(' → ');
-    lines.push(`【跨月溯源】${chain}`);
+    lines.push(`【月报出处】${chain}`);
   }
   if (seg.phaseBadge && seg.phaseBadge.trim().length > 0) {
     lines.push(`【阶段演进】${seg.phaseBadge.trim()}`);
   }
   if (seg.aliasesMerged && seg.aliasesMerged.length > 0) {
-    lines.push(`【曾用名归并】${seg.aliasesMerged.join(' / ')}`);
+    lines.push(`【归并曾用名】${seg.aliasesMerged.join(' / ')}`);
   }
   if (seg.rationale && seg.rationale.trim().length > 0) {
     lines.push(`【归并说明】${seg.rationale.trim()}`);
   }
   if (seg.provenance && seg.provenance.length > 0) {
     for (const p of seg.provenance) {
-      lines.push(`· [${p.month}月 ${p.cellRef} | ${p.spanId}] ${p.quote}`);
+      lines.push(`· [${p.month}月 ${p.cellRef}] ${p.quote}`);
     }
   }
   if (lines.length === 0) {
@@ -412,7 +412,8 @@ function normalizeSegmentPrefixAndBody(seg: RevisionSegment): {
   const rawPrefix = (seg.titlePrefix ?? '').trim();
   const isWrappedBold = /^\*\*(.+)\*\*$/s.test(rawPrefix);
   const prefixText = isWrappedBold ? rawPrefix.slice(2, -2).trim() : rawPrefix;
-  const prefixBold = isWrappedBold || prefixText.startsWith('[');
+  const prefixBold =
+    isWrappedBold || prefixText.startsWith('[') || prefixText.startsWith('【');
 
   let bodyText = resolveActiveSegmentText(seg);
   if (rawPrefix.length > 0 && bodyText.startsWith(rawPrefix)) {

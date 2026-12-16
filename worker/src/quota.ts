@@ -12,6 +12,19 @@ export interface QuotaCheckResult {
   used: number;
   remaining: number;
   retryAfterSeconds: number;
+  scope?: string;
+}
+
+export interface QuotaScopeSpec {
+  scopeKey: string;
+  limit: number;
+}
+
+export class QuotaConfigurationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'QuotaConfigurationError';
+  }
 }
 
 export interface DurableObjectSqlCursor {
@@ -42,8 +55,11 @@ export interface DurableObjectNamespaceLike {
 export interface QuotaEnv {
   QUOTA_GUARD?: DurableObjectNamespaceLike;
   ANNUAL_DAILY_QUOTA?: string;
+  ANNUAL_USER_DAILY_QUOTA?: string;
   QUOTA_DAILY_LIMIT?: string;
   DAILY_QUOTA_LIMIT?: string;
+  ENVIRONMENT?: string;
+  ALLOW_MEMORY_QUOTA_FALLBACK?: string;
 }
 
 const DEFAULT_DAILY_QUOTA = 200;
@@ -80,6 +96,43 @@ export function resolveDailyQuotaLimit(env: QuotaEnv): number {
     return DEFAULT_DAILY_QUOTA;
   }
   return parsed;
+}
+
+export function resolveUserDailyQuotaLimit(
+  env: QuotaEnv,
+  fallbackGlobalLimit = resolveDailyQuotaLimit(env),
+): number {
+  const raw = env.ANNUAL_USER_DAILY_QUOTA;
+  if (!raw || !String(raw).trim()) {
+    return fallbackGlobalLimit;
+  }
+  const parsed = Number.parseInt(String(raw).trim(), 10);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return fallbackGlobalLimit;
+  }
+  return parsed;
+}
+
+function normalizeQuotaScopes(
+  rawScopes: QuotaScopeSpec[] | undefined,
+  fallbackScopeKey: string,
+  fallbackLimit: number,
+): QuotaScopeSpec[] {
+  const source =
+    Array.isArray(rawScopes) && rawScopes.length > 0
+      ? rawScopes
+      : [{ scopeKey: fallbackScopeKey, limit: fallbackLimit }];
+  const deduped = new Map<string, number>();
+  for (const item of source) {
+    const key = typeof item.scopeKey === 'string' && item.scopeKey.trim() ? item.scopeKey.trim() : 'global';
+    const lim =
+      typeof item.limit === 'number' && Number.isFinite(item.limit) && item.limit >= 0
+        ? item.limit
+        : DEFAULT_DAILY_QUOTA;
+    const prev = deduped.get(key);
+    deduped.set(key, prev === undefined ? lim : Math.min(prev, lim));
+  }
+  return Array.from(deduped.entries()).map(([scopeKey, limit]) => ({ scopeKey, limit }));
 }
 
 /**
@@ -174,44 +227,73 @@ export class QuotaGuardDO {
         dayKey?: string;
         scopeKey?: string;
         limit?: number;
+        scopes?: QuotaScopeSpec[];
         nowMs?: number;
       };
       const nowMs = typeof body.nowMs === 'number' ? body.nowMs : Date.now();
       const window = getBeijingDayWindow(nowMs);
       const dayKey = body.dayKey ?? window.dayKey;
-      const scopeKey = body.scopeKey ?? 'global';
-      const limit =
+      const fallbackScopeKey = body.scopeKey ?? 'global';
+      const fallbackLimit =
         typeof body.limit === 'number' && Number.isFinite(body.limit) && body.limit >= 0
           ? body.limit
           : DEFAULT_DAILY_QUOTA;
+      const scopes = normalizeQuotaScopes(body.scopes, fallbackScopeKey, fallbackLimit);
 
-      const currentUsed = await this.readCurrentCount(dayKey, scopeKey);
-      if (currentUsed >= limit) {
-        const deniedResult: QuotaCheckResult = {
-          allowed: false,
-          day: dayKey,
-          limit,
-          used: currentUsed,
-          remaining: 0,
-          retryAfterSeconds: window.retryAfterSeconds,
-        };
-        return new Response(JSON.stringify(deniedResult), {
-          status: 429,
-          headers: { 'content-type': 'application/json; charset=utf-8' },
+      // Phase 1: Atomically inspect all scopes BEFORE mutating any counter
+      const snapshots: Array<{ scopeKey: string; limit: number; currentUsed: number }> = [];
+      for (const spec of scopes) {
+        const currentUsed = await this.readCurrentCount(dayKey, spec.scopeKey);
+        snapshots.push({
+          scopeKey: spec.scopeKey,
+          limit: spec.limit,
+          currentUsed,
         });
       }
 
-      const nextUsed = currentUsed + 1;
-      await this.writeCount(dayKey, scopeKey, nextUsed, nowMs);
-      const okResult: QuotaCheckResult = {
-        allowed: true,
-        day: dayKey,
-        limit,
-        used: nextUsed,
-        remaining: Math.max(0, limit - nextUsed),
-        retryAfterSeconds: window.retryAfterSeconds,
-      };
-      return new Response(JSON.stringify(okResult), {
+      for (const snap of snapshots) {
+        if (snap.currentUsed >= snap.limit) {
+          const deniedResult: QuotaCheckResult = {
+            allowed: false,
+            day: dayKey,
+            limit: snap.limit,
+            used: snap.currentUsed,
+            remaining: 0,
+            retryAfterSeconds: window.retryAfterSeconds,
+            scope: snap.scopeKey,
+          };
+          return new Response(JSON.stringify(deniedResult), {
+            status: 429,
+            headers: { 'content-type': 'application/json; charset=utf-8' },
+          });
+        }
+      }
+
+      // Phase 2: All scopes have available capacity -> atomically increment each scope
+      let bottleneck: QuotaCheckResult | null = null;
+      for (const snap of snapshots) {
+        const nextUsed = snap.currentUsed + 1;
+        await this.writeCount(dayKey, snap.scopeKey, nextUsed, nowMs);
+        const remaining = Math.max(0, snap.limit - nextUsed);
+        const candidate: QuotaCheckResult = {
+          allowed: true,
+          day: dayKey,
+          limit: snap.limit,
+          used: nextUsed,
+          remaining,
+          retryAfterSeconds: window.retryAfterSeconds,
+          scope: snap.scopeKey,
+        };
+        if (
+          !bottleneck ||
+          candidate.remaining < bottleneck.remaining ||
+          (candidate.remaining === bottleneck.remaining && candidate.limit < bottleneck.limit)
+        ) {
+          bottleneck = candidate;
+        }
+      }
+
+      return new Response(JSON.stringify(bottleneck!), {
         status: 200,
         headers: { 'content-type': 'application/json; charset=utf-8' },
       });
@@ -230,16 +312,12 @@ export function resetInMemoryQuotaStore(): void {
   inMemoryCounters.clear();
 }
 
-/**
- * Checks and atomically consumes 1 request unit against `QuotaGuardDO` (when bound)
- * or isolate-level memory fallback (when mounted without DO binding).
- */
-export async function checkAndConsumeQuota(
+async function consumeQuotaScopes(
   env: QuotaEnv,
-  scopeKey = 'global',
-  nowMs = Date.now(),
+  scopes: QuotaScopeSpec[],
+  nowMs: number,
 ): Promise<QuotaCheckResult> {
-  const limit = resolveDailyQuotaLimit(env);
+  const normalizedScopes = normalizeQuotaScopes(scopes, 'global', resolveDailyQuotaLimit(env));
   const { dayKey, retryAfterSeconds } = getBeijingDayWindow(nowMs);
 
   if (env.QUOTA_GUARD) {
@@ -248,32 +326,102 @@ export async function checkAndConsumeQuota(
     const res = await stub.fetch('https://quota-guard.internal/consume', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ dayKey, scopeKey, limit, nowMs }),
+      body: JSON.stringify({
+        dayKey,
+        scopeKey: normalizedScopes[0].scopeKey,
+        limit: normalizedScopes[0].limit,
+        scopes: normalizedScopes,
+        nowMs,
+      }),
     });
     return (await res.json()) as QuotaCheckResult;
   }
 
-  const memKey = `${dayKey}::${scopeKey}`;
-  const currentUsed = inMemoryCounters.get(memKey) ?? 0;
-  if (currentUsed >= limit) {
-    return {
-      allowed: false,
-      day: dayKey,
-      limit,
-      used: currentUsed,
-      remaining: 0,
-      retryAfterSeconds,
-    };
+  // Link-P2-09: Fail-closed in production when QUOTA_GUARD DO binding is missing unless explicitly allowed
+  if (env.ENVIRONMENT === 'production' && env.ALLOW_MEMORY_QUOTA_FALLBACK !== 'true') {
+    throw new QuotaConfigurationError(
+      '生产环境未绑定 QUOTA_GUARD 持久化配额熔断器（如需单实例内存降级请显式配置 ALLOW_MEMORY_QUOTA_FALLBACK=true），已安全阻断上游大模型调用。',
+    );
   }
 
-  const nextUsed = currentUsed + 1;
-  inMemoryCounters.set(memKey, nextUsed);
-  return {
-    allowed: true,
-    day: dayKey,
-    limit,
-    used: nextUsed,
-    remaining: Math.max(0, limit - nextUsed),
-    retryAfterSeconds,
-  };
+  const snapshots = normalizedScopes.map((spec) => ({
+    ...spec,
+    memKey: `${dayKey}::${spec.scopeKey}`,
+    currentUsed: inMemoryCounters.get(`${dayKey}::${spec.scopeKey}`) ?? 0,
+  }));
+
+  for (const snap of snapshots) {
+    if (snap.currentUsed >= snap.limit) {
+      return {
+        allowed: false,
+        day: dayKey,
+        limit: snap.limit,
+        used: snap.currentUsed,
+        remaining: 0,
+        retryAfterSeconds,
+        scope: snap.scopeKey,
+      };
+    }
+  }
+
+  let bottleneck: QuotaCheckResult | null = null;
+  for (const snap of snapshots) {
+    const nextUsed = snap.currentUsed + 1;
+    inMemoryCounters.set(snap.memKey, nextUsed);
+    const remaining = Math.max(0, snap.limit - nextUsed);
+    const candidate: QuotaCheckResult = {
+      allowed: true,
+      day: dayKey,
+      limit: snap.limit,
+      used: nextUsed,
+      remaining,
+      retryAfterSeconds,
+      scope: snap.scopeKey,
+    };
+    if (
+      !bottleneck ||
+      candidate.remaining < bottleneck.remaining ||
+      (candidate.remaining === bottleneck.remaining && candidate.limit < bottleneck.limit)
+    ) {
+      bottleneck = candidate;
+    }
+  }
+
+  return bottleneck!;
+}
+
+/**
+ * Checks and atomically consumes 1 request unit against `QuotaGuardDO` (when bound)
+ * or isolate-level memory fallback (when mounted without DO binding outside strict production).
+ */
+export async function checkAndConsumeQuota(
+  env: QuotaEnv,
+  scopeKey = 'global',
+  nowMs = Date.now(),
+): Promise<QuotaCheckResult> {
+  const limit = resolveDailyQuotaLimit(env);
+  return consumeQuotaScopes(env, [{ scopeKey, limit }], nowMs);
+}
+
+/**
+ * Enforces BOTH global circuit-breaker quota (`'global'`) AND per-account daily quota (`user:<subject>`)
+ * in a single atomic check-then-increment pass so one employee exhausting their personal quota never
+ * blocks other authenticated ITEINav employees.
+ */
+export async function checkAndConsumeAccountQuota(
+  env: QuotaEnv,
+  subject: string,
+  nowMs = Date.now(),
+): Promise<QuotaCheckResult> {
+  const globalLimit = resolveDailyQuotaLimit(env);
+  const userLimit = resolveUserDailyQuotaLimit(env, globalLimit);
+  const cleanSubject = subject.trim() || 'anonymous';
+  return consumeQuotaScopes(
+    env,
+    [
+      { scopeKey: 'global', limit: globalLimit },
+      { scopeKey: `user:${cleanSubject}`, limit: userLimit },
+    ],
+    nowMs,
+  );
 }
