@@ -1568,4 +1568,150 @@ describe('Interactive Single-Page Workbench Flows', () => {
       });
     }
   });
+
+  it('preserves active workspace intact when importing a malformed snapshot missing document.categorySegments ([R4-P1-2])', async () => {
+    render(<App />);
+
+    const fileM5 = await makeCustomWorkbookFile({
+      filename: '2026年5月_林远航.xlsx',
+      periodHeader: '2026年5月工作考评表',
+      employeeName: '林远航',
+      entries: { 1: { content: '【24工业MEMS】5月中期验证测试 - 13', days: 13 } },
+    });
+    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
+      target: { files: [fileM5] },
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/核定 13 天/)).toBeTruthy();
+    });
+
+    // Malformed JSON: has ledger.document and ledger.categories objects, but misses categorySegments
+    const brokenSnap = JSON.stringify({
+      version: 2,
+      ledger: {
+        document: { coverYear: 2026 },
+        categories: {},
+      },
+    });
+    const badFile = new File([brokenSnap], '损坏快照.json', { type: 'application/json' });
+    fireEvent.change(screen.getByLabelText('恢复工作区快照 .json'), {
+      target: { files: [badFile] },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('快照文件缺少年度汇总结构');
+    });
+    // Existing workspace MUST remain intact!
+    expect(screen.getByText(/核定 13 天/)).toBeTruthy();
+    expect(screen.getByLabelText('仪综所年度考核表正文').textContent).toContain('24工业MEMS');
+  });
+
+  it('does not overwrite unsaved local draft during debounce window on cross-tab ACCOUNT_UPDATED ([R4-P1-3])', async () => {
+    installInMemoryIndexedDb();
+    const origBC = globalThis.BroadcastChannel;
+    const listeners = new Set<(ev: MessageEvent) => void>();
+    class MockBC {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      private handler = (ev: MessageEvent) => this.onmessage?.(ev);
+      constructor(_name: string) {
+        listeners.add(this.handler);
+      }
+      postMessage(data: unknown) {
+        for (const fn of listeners) {
+          fn(new MessageEvent('message', { data }));
+        }
+      }
+      close() {
+        listeners.delete(this.handler);
+      }
+    }
+    Object.defineProperty(globalThis, 'BroadcastChannel', {
+      configurable: true,
+      writable: true,
+      value: MockBC,
+    });
+
+    try {
+      render(<App />);
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Write stale empty state into IDB as if another tab saved it
+      const remoteEmptyState: PersistedAccountState = {
+        schemaVersion: 1,
+        accountScope: 'local-offline',
+        activePartitionKey: null,
+        partitionsByKey: {},
+        landingDraftsByMonth: {},
+        updatedAt: Date.now() + 9000,
+      };
+      await saveAccountWorkspaceState(remoteEmptyState);
+
+      // User starts typing a fresh local landing draft (now inside 180ms debounce window)
+      fireEvent.click(screen.getByRole('button', { name: '在线录入单月工作' }));
+      const textarea = screen.getByLabelText(/本月工作内容/) as HTMLTextAreaElement;
+      fireEvent.change(textarea, {
+        target: { value: '正在本地输入尚未落盘的草稿内容 - 6' },
+      });
+
+      // Immediately receive ACCOUNT_UPDATED from remote tab before 180ms debounce fires
+      const remoteChannel = new MockBC('itei_annual_account_sync_v1');
+      remoteChannel.postMessage({
+        type: 'ACCOUNT_UPDATED',
+        accountScope: 'local-offline',
+        updatedAt: remoteEmptyState.updatedAt,
+        senderId: 'other-tab-id',
+      });
+
+      await new Promise((r) => setTimeout(r, 40));
+      expect((screen.getByLabelText(/本月工作内容/) as HTMLTextAreaElement).value).toBe(
+        '正在本地输入尚未落盘的草稿内容 - 6',
+      );
+    } finally {
+      Object.defineProperty(globalThis, 'BroadcastChannel', {
+        configurable: true,
+        writable: true,
+        value: origBC,
+      });
+    }
+  });
+
+  it('preserves boundaries and itemized workdays of unnumbered items when supplementing a (1)-numbered item ([R4-P2-2])', async () => {
+    const baseFile = await makeCustomWorkbookFile({
+      filename: '2026年8月_林远航.xlsx',
+      periodHeader: '2026年8月工作考评表',
+      employeeName: '林远航',
+      entries: {
+        6: {
+          content: '传感器测试台账整理 - 4\n可靠性数据归档校验 - 5',
+          days: 9,
+        },
+      },
+    });
+    const baseBundle = await ingestMonthlyFiles(
+      [{ filename: baseFile.name, buffer: new Uint8Array(await baseFile.arrayBuffer()) }],
+      2026,
+    );
+    expect(baseBundle.reports[0].actualItems).toHaveLength(2);
+
+    const mergedFile = await buildMonthlyWorkbookFromOnlineDraft({
+      year: 2026,
+      month: 8,
+      employeeName: '林远航',
+      baseReport: baseBundle.reports[0],
+      mergeMode: 'merge',
+      entries: {
+        6: {
+          content: '(1) 实验室年度计量巡检 - 3',
+          days: 3,
+        },
+      },
+    });
+
+    const mergedBundle = await ingestMonthlyFiles([mergedFile], 2026);
+    const cat6Items = mergedBundle.reports[0].actualItems.filter((i) => i.categoryId === 6);
+    expect(cat6Items).toHaveLength(3);
+    expect(cat6Items.map((i) => i.itemizedDays)).toEqual([4, 5, 3]);
+    expect(mergedBundle.reports[0].categoryActualDays[6]).toBe(12);
+    expect(mergedBundle.reports[0].anomalies.some((a) => a.type === 'HOURS_MISMATCH')).toBe(false);
+  });
 });

@@ -43,12 +43,23 @@ function formatMergedCategoryAddition(params: {
   }
 
   const existingUsesNumbering = existingRawLines.some((l) => LINE_NUMBER_PREFIX_RE.test(l));
-  let nextNumber = existingRawLines.length + 1;
+  const incomingUsesNumbering = incomingLines.some((l) => LINE_NUMBER_PREFIX_RE.test(l));
+  const shouldNumberAll =
+    existingUsesNumbering || (incomingUsesNumbering && existingRawLines.length > 0);
+
+  const normalizedExisting = shouldNumberAll
+    ? existingRawLines.map((line, idx) =>
+        LINE_NUMBER_PREFIX_RE.test(line) ? line : `(${idx + 1}) ${line}`,
+      )
+    : existingRawLines;
+
+  let nextNumber = normalizedExisting.length + 1;
 
   const formattedIncoming = incomingLines.map((line, idx) => {
     let out = line;
-    if (existingUsesNumbering && !LINE_NUMBER_PREFIX_RE.test(out)) {
-      out = `(${nextNumber++}) ${out}`;
+    if (shouldNumberAll) {
+      const stripped = out.replace(LINE_NUMBER_PREFIX_RE, '').trim();
+      out = `(${nextNumber++}) ${stripped}`;
     }
     if (
       existingHasItemizedDays &&
@@ -62,7 +73,7 @@ function formatMergedCategoryAddition(params: {
     return out;
   });
 
-  return [...existingRawLines, ...formattedIncoming].join('\n');
+  return [...normalizedExisting, ...formattedIncoming].join('\n');
 }
 
 function appendPreservedAttachSheets(

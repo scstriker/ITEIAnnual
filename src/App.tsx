@@ -1233,14 +1233,22 @@ export function App(): JSX.Element {
         clearWorkspaceStateInternal();
         setToastMessage('当前账号的本机工作区缓存已在其他标签页清空。');
       } else if (ev.type === 'ACCOUNT_UPDATED') {
-        if (ev.updatedAt > lastSavedAtRef.current && !isProcessingRef.current) {
+        if (
+          ev.updatedAt > lastSavedAtRef.current &&
+          !isProcessingRef.current &&
+          saveTimerRef.current === null
+        ) {
           const targetScope = accountScopeRef.current;
           const syncEpoch = workspaceEpochRef.current;
+          const syncMutationSeq = userMutationSeqRef.current;
           void loadAccountWorkspaceState(targetScope).then((persisted) => {
             if (
               !persisted ||
               accountScopeRef.current !== targetScope ||
-              workspaceEpochRef.current !== syncEpoch
+              workspaceEpochRef.current !== syncEpoch ||
+              userMutationSeqRef.current !== syncMutationSeq ||
+              saveTimerRef.current !== null ||
+              isProcessingRef.current
             ) {
               return;
             }
@@ -1927,13 +1935,11 @@ export function App(): JSX.Element {
             );
           }
         } finally {
-          pendingUploadCountRef.current = Math.max(0, pendingUploadCountRef.current - 1);
-          if (
-            pendingUploadCountRef.current === 0 &&
-            workspaceEpochRef.current === reqEpoch &&
-            isGuardTokenValid(guardToken)
-          ) {
-            setIsProcessing(false);
+          if (workspaceEpochRef.current === reqEpoch) {
+            pendingUploadCountRef.current = Math.max(0, pendingUploadCountRef.current - 1);
+            if (pendingUploadCountRef.current === 0) {
+              setIsProcessing(false);
+            }
           }
         }
       };
@@ -1961,6 +1967,8 @@ export function App(): JSX.Element {
       }
 
       workspaceEpochRef.current += 1;
+      pendingUploadCountRef.current = 0;
+      setIsProcessing(false);
       setLlmStatus((prev) => (prev === 'running' ? 'ready' : prev));
       setErrorMessage(null);
       setIsExportOpen(false);
@@ -2521,17 +2529,28 @@ export function App(): JSX.Element {
           segmentOverrides?: Record<string, SegmentOverridePatch>;
           draftsByMonth?: Record<number, PersistedMonthInlineDraft>;
         };
-        if (!parsed?.ledger?.document || !parsed?.ledger?.categories) {
+        const candidateLedger = parsed?.ledger;
+        if (
+          !candidateLedger ||
+          typeof candidateLedger !== 'object' ||
+          !candidateLedger.meta ||
+          typeof candidateLedger.meta !== 'object' ||
+          !candidateLedger.document ||
+          typeof candidateLedger.document !== 'object' ||
+          !candidateLedger.document.categorySegments ||
+          typeof candidateLedger.document.categorySegments !== 'object' ||
+          !candidateLedger.categories ||
+          typeof candidateLedger.categories !== 'object' ||
+          !Array.isArray(candidateLedger.coveredMonths) ||
+          !Array.isArray(candidateLedger.projects) ||
+          !Array.isArray(candidateLedger.arbitrations) ||
+          !ITEI_CATEGORIES.every((cat) => Boolean(candidateLedger.categories[cat.id]))
+        ) {
           setErrorMessage('快照文件缺少年度汇总结构，请检查文件是否完整');
           return;
         }
 
-        // Completely reset prior workspace state so zero previous employee/attachment/LLM state leaks
-        accountEpochRef.current += 1;
-        userMutationSeqRef.current += 1;
-        clearWorkspaceStateInternal();
-
-        const normalizedInputLedger = normalizeSnapshotLedgerAttachments(parsed.ledger);
+        const normalizedInputLedger = normalizeSnapshotLedgerAttachments(candidateLedger);
         const restoredDocOverrides = parsed.docFieldOverrides ?? {};
         const restoredSegOverrides: Record<string, SegmentOverridePatch> = {
           ...extractSegmentOverridesFromLedger(normalizedInputLedger),
@@ -2592,6 +2611,11 @@ export function App(): JSX.Element {
           ledger: restoredLedger,
         };
 
+        // Commit state swap ONLY after full validation and workspace reconstruction succeeded
+        cancelPendingAutoSave();
+        accountEpochRef.current += 1;
+        userMutationSeqRef.current += 1;
+        clearWorkspaceStateInternal();
         applyPartitionToActiveState(restoredWs);
         setPartitionsByKey({ [partKey]: restoredWs });
         setCanvasView('word');
@@ -2602,7 +2626,12 @@ export function App(): JSX.Element {
         setErrorMessage('快照 JSON 格式无效，请确认文件未损坏后重试');
       }
     },
-    [isGuardTokenValid, clearWorkspaceStateInternal, applyPartitionToActiveState],
+    [
+      isGuardTokenValid,
+      cancelPendingAutoSave,
+      clearWorkspaceStateInternal,
+      applyPartitionToActiveState,
+    ],
   );
 
   const handleResetWorkspace = useCallback(() => {
