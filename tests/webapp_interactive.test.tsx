@@ -9,6 +9,10 @@ import { buildMonthlyWorkbookFromOnlineDraft } from '../src/core/manualEntry';
 import { ingestMonthlyFiles } from '../src/core/ingest';
 import { loadBuiltinDemoMonthlyFiles } from '../src/core/demoDataset';
 import { runAnnualSynthesisPipeline } from '../src/core/pipeline';
+import {
+  saveAccountWorkspaceState,
+  type PersistedAccountState,
+} from '../src/core/accountStore';
 import { App } from '../src/App';
 
 const ORIGINAL_INDEXED_DB = globalThis.indexedDB;
@@ -1265,6 +1269,303 @@ describe('Interactive Single-Page Workbench Flows', () => {
     } finally {
       URL.createObjectURL = origCreateObjectUrl;
       URL.revokeObjectURL = origRevokeObjectUrl;
+    }
+  });
+
+  it('merges inline category supplement into an existing covered month by default, while supporting explicit whole-month replacement ([R3-P1-1])', async () => {
+    render(<App />);
+
+    const fileM10 = await makeCustomWorkbookFile({
+      filename: '2026年10月_林远航.xlsx',
+      periodHeader: '2026年10月工作考评表',
+      employeeName: '林远航',
+      entries: {
+        1: { content: '【24工业MEMS】10月寿命试验数据汇交 - 12', days: 12 },
+        6: { content: '(1) 传感器可靠性数据平台（SRDP）10月运维巡检 - 6', days: 6 },
+      },
+    });
+    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
+      target: { files: [fileM10] },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/核定 18 天/)).toBeTruthy();
+    });
+
+    // Click already-covered Month 10 and supplement Category 7 (4 days) via default merge
+    const monthGrid = screen.getByRole('list', { name: '全年月份覆盖状态' });
+    fireEvent.click(within(monthGrid).getByText('10 月'));
+    fireEvent.change(screen.getByLabelText('补录所属业务类别'), { target: { value: '7' } });
+    fireEvent.change(screen.getByLabelText('补录投入天数'), { target: { value: '4' } });
+    fireEvent.change(screen.getByLabelText('补录工作内容'), {
+      target: { value: '完成《工业智能传感器数字接口通用技术要求》10月标准送审修改 - 4' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '合并保存 10 月' }));
+
+    // Original 12 + 6 = 18 days PLUS new 4 days = 22 days, and original longitudinal project survives
+    await waitFor(() => {
+      expect(screen.getByText(/核定 22 天/)).toBeTruthy();
+    });
+    const mergedPaperText = screen.getByLabelText('仪综所年度考核表正文').textContent ?? '';
+    expect(mergedPaperText).toContain('24工业MEMS');
+    expect(mergedPaperText).toContain('传感器可靠性数据平台');
+    expect(mergedPaperText).toContain('工业智能传感器数字接口通用技术要求');
+
+    // Now test explicit whole-month replacement via dedicated button
+    const monthGridAfter = screen.getByRole('list', { name: '全年月份覆盖状态' });
+    fireEvent.click(within(monthGridAfter).getByText('10 月'));
+    fireEvent.change(screen.getByLabelText('补录所属业务类别'), { target: { value: '8' } });
+    fireEvent.change(screen.getByLabelText('补录投入天数'), { target: { value: '5' } });
+    fireEvent.change(screen.getByLabelText('补录工作内容'), {
+      target: { value: '10月专项安全生产整月脱产轮训 - 5' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '整月替换 10 月' }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/核定 5 天/)).toBeTruthy();
+    });
+  });
+
+  it('preserves assigned year of yearless reports in an established 2025 workspace when a 2026 same-month report is appended ([R3-P1-2])', async () => {
+    render(<App />);
+
+    const m1_2025 = await makeCustomWorkbookFile({
+      filename: '2025年1月_林远航.xlsx',
+      periodHeader: '2025年1月工作考评表',
+      employeeName: '林远航',
+      entries: { 1: { content: '【24工业MEMS】2025年1月基线测试 - 10', days: 10 } },
+    });
+    const m2_yearless = await makeCustomWorkbookFile({
+      filename: '林远航_2月考评表.xlsx',
+      periodHeader: '2月工作考评表',
+      employeeName: '林远航',
+      entries: { 3: { content: '[2025年2月老横向传感器标定]：完成样机联调 - 11', days: 11 } },
+    });
+
+    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
+      target: { files: [m1_2025, m2_yearless] },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/2025 年度 · 2 个月 · 核定 21 天/)).toBeTruthy();
+    });
+
+    // Now append an explicitly-labeled 2026 February report
+    const m2_2026 = await makeCustomWorkbookFile({
+      filename: '2026年2月_林远航.xlsx',
+      periodHeader: '2026年2月工作考评表',
+      employeeName: '林远航',
+      entries: { 6: { content: '2026年2月新平台升级迭代 - 9', days: 9 } },
+    });
+
+    fireEvent.change(screen.getByLabelText('追加导入月度考评表 .xlsx 文件'), {
+      target: { files: [m2_2026] },
+    });
+
+    // Active workspace switches to new 2026 partition (1 month, 9 days)
+    await waitFor(() => {
+      expect(screen.getByText(/2026 年度 · 1 个月 · 核定 9 天/)).toBeTruthy();
+    });
+
+    // Switch back to 2025 partition: old yearless February MUST still be intact (2 months, 21 days)!
+    const partitionSwitcher = screen.getByLabelText('切换人员与年度工作区') as HTMLSelectElement;
+    fireEvent.change(partitionSwitcher, { target: { value: '林远航::2025' } });
+
+    await waitFor(() => {
+      expect(screen.getByText(/2025 年度 · 2 个月 · 核定 21 天/)).toBeTruthy();
+    });
+    expect(screen.getByLabelText('仪综所年度考核表正文').textContent).toContain(
+      '2025年2月老横向传感器标定',
+    );
+  });
+
+  it('serializes concurrent append uploads onto the same workspace without losing either batch ([R3-P2-1])', async () => {
+    render(<App />);
+
+    const m1 = await makeCustomWorkbookFile({
+      filename: '2026年1月_林远航.xlsx',
+      periodHeader: '2026年1月工作考评表',
+      employeeName: '林远航',
+      entries: { 1: { content: '【24工业MEMS】1月大纲设计 - 10', days: 10 } },
+    });
+    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
+      target: { files: [m1] },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/1 个月 · 核定 10 天/)).toBeTruthy();
+    });
+
+    const m3 = await makeCustomWorkbookFile({
+      filename: '2026年3月_林远航.xlsx',
+      periodHeader: '2026年3月工作考评表',
+      employeeName: '林远航',
+      entries: { 1: { content: '【24工业MEMS】3月样片老化 - 8', days: 8 } },
+    });
+    const m4 = await makeCustomWorkbookFile({
+      filename: '2026年4月_林远航.xlsx',
+      periodHeader: '2026年4月工作考评表',
+      employeeName: '林远航',
+      entries: { 6: { content: '4月传感器可靠性数据平台迭代 - 7', days: 7 } },
+    });
+
+    const appendInput = screen.getByLabelText('追加导入月度考评表 .xlsx 文件');
+    // Fire two separate append events synchronously in the same tick without awaiting the first
+    fireEvent.change(appendInput, { target: { files: [m3] } });
+    fireEvent.change(appendInput, { target: { files: [m4] } });
+
+    await waitFor(() => {
+      expect(screen.getByText(/3 个月 · 核定 25 天/)).toBeTruthy();
+    });
+  });
+
+  it('encodes 2 MB PNG attachment compactly in exported snapshot and restores genuine Uint8Array on import ([R3-P2-2])', async () => {
+    const origCreateObjectUrl = URL.createObjectURL;
+    const origRevokeObjectUrl = URL.revokeObjectURL;
+    let exportedBlob: Blob | null = null;
+    URL.createObjectURL = vi.fn((obj: Blob | MediaSource) => {
+      if (obj instanceof Blob) {
+        exportedBlob = obj;
+      }
+      return 'blob:itei-compact-snap';
+    });
+    URL.revokeObjectURL = vi.fn();
+
+    try {
+      const firstApp = render(<App />);
+      const m1 = await makeCustomWorkbookFile({
+        filename: '2026年1月_林远航.xlsx',
+        periodHeader: '2026年1月工作考评表',
+        employeeName: '林远航',
+        entries: { 6: { content: '平台架构研发与测试 - 12', days: 12 } },
+      });
+      fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
+        target: { files: [m1] },
+      });
+      await waitFor(() => {
+        expect(screen.getByText(/核定 12 天/)).toBeTruthy();
+      });
+
+      // Upload a 2.1 MB synthetic PNG attachment (starts with PNG magic header)
+      const twoMbBytes = new Uint8Array(2_100_000);
+      twoMbBytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+      for (let i = 8; i < 256; i++) {
+        twoMbBytes[i] = i & 0xff;
+      }
+      const bigPng = new File([twoMbBytes], '平台架构大图.png', { type: 'image/png' });
+      fireEvent.change(screen.getByLabelText('上传考核表附图 PNG 或 JPG'), {
+        target: { files: [bigPng] },
+      });
+      await waitFor(() => {
+        expect(screen.getByLabelText('附件图注 平台架构大图.png')).toBeTruthy();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: /保存快照/ }));
+      expect(exportedBlob).not.toBeNull();
+      // 2.1 MB binary in Base64 is ~2.8 MB (instead of 23+ MB expanded numeric keys)
+      expect(exportedBlob!.size).toBeLessThan(4 * 1024 * 1024);
+
+      const snapshotText = new TextDecoder().decode(await exportedBlob!.arrayBuffer());
+      firstApp.unmount();
+
+      render(<App />);
+      const snapFile = new File([snapshotText], '带大图快照.json', { type: 'application/json' });
+      fireEvent.change(screen.getByLabelText('选择进度快照 .json 文件'), {
+        target: { files: [snapFile] },
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText(/核定 12 天/)).toBeTruthy();
+      });
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(screen.getByLabelText('附件图注 平台架构大图.png')).toBeTruthy();
+
+      // Verify clean DOCX export succeeds with restored genuine Uint8Array attachment
+      const parsedRaw = JSON.parse(snapshotText) as {
+        ledger: import('../src/core/contract').CanonicalAnnualLedger;
+      };
+      expect(parsedRaw.ledger).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: /导出文件/ }));
+      fireEvent.click(screen.getByRole('button', { name: /正式清稿/ }));
+      await waitFor(() => {
+        expect(screen.getByText(/导出完成/)).toBeTruthy();
+      });
+      expect(screen.queryByRole('alert')).toBeNull();
+    } finally {
+      URL.createObjectURL = origCreateObjectUrl;
+      URL.revokeObjectURL = origRevokeObjectUrl;
+    }
+  });
+
+  it('preserves synced landing drafts on cross-tab ACCOUNT_UPDATED when account has no built partitions yet ([R3-P2-3])', async () => {
+    installInMemoryIndexedDb();
+    const origBC = globalThis.BroadcastChannel;
+    const listeners = new Set<(ev: MessageEvent) => void>();
+    class MockBC {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      private handler = (ev: MessageEvent) => this.onmessage?.(ev);
+      constructor(_name: string) {
+        listeners.add(this.handler);
+      }
+      postMessage(data: unknown) {
+        for (const fn of listeners) {
+          fn(new MessageEvent('message', { data }));
+        }
+      }
+      close() {
+        listeners.delete(this.handler);
+      }
+    }
+    Object.defineProperty(globalThis, 'BroadcastChannel', {
+      configurable: true,
+      writable: true,
+      value: MockBC,
+    });
+
+    try {
+      render(<App />);
+      // Wait for initial local-offline hydration to settle
+      await new Promise((r) => setTimeout(r, 30));
+
+      const syncedState: PersistedAccountState = {
+        schemaVersion: 1,
+        accountScope: 'local-offline',
+        activePartitionKey: null,
+        partitionsByKey: {},
+        landingDraftsByMonth: {
+          11: {
+            catId: 1,
+            days: '8',
+            content: '',
+            stagedEntries: {
+              1: { content: '【24工业MEMS】跨标签页同步的首屏暂存草稿 - 8', days: 8 },
+            },
+          },
+        },
+        updatedAt: Date.now() + 5000,
+      };
+      await saveAccountWorkspaceState(syncedState);
+
+      // Simulate another tab broadcasting ACCOUNT_UPDATED
+      const remoteChannel = new MockBC('itei_annual_account_sync_v1');
+      remoteChannel.postMessage({
+        type: 'ACCOUNT_UPDATED',
+        accountScope: 'local-offline',
+        updatedAt: syncedState.updatedAt,
+        senderId: 'other-tab-sender-id',
+      });
+
+      // Open online entry on landing page: synced Month 11 staged draft MUST be visible!
+      fireEvent.click(screen.getByRole('button', { name: '在线录入单月工作' }));
+      await waitFor(() => {
+        expect(screen.getByText('纵向项目执行 · 8 天')).toBeTruthy();
+      });
+    } finally {
+      Object.defineProperty(globalThis, 'BroadcastChannel', {
+        configurable: true,
+        writable: true,
+        value: origBC,
+      });
     }
   });
 });

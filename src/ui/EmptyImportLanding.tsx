@@ -16,7 +16,7 @@ import { buildMonthlyWorkbookFromOnlineDraft } from '../core/manualEntry';
 import { readFileBytes } from './labels';
 
 const MAX_OFFICE_FILE_BYTES = 20 * 1024 * 1024;
-const MAX_SNAPSHOT_JSON_BYTES = 15 * 1024 * 1024;
+const MAX_SNAPSHOT_JSON_BYTES = 50 * 1024 * 1024;
 
 export interface LandingMonthDraft {
   catId: ITEICategoryId;
@@ -141,7 +141,7 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
     const file = e.target.files?.[0];
     if (!file) return;
     if (file.size > MAX_SNAPSHOT_JSON_BYTES) {
-      onUploadError?.(`快照文件「${file.name}」超过 15 MB 大小上限，请检查后重新选择。`);
+      onUploadError?.(`快照文件「${file.name}」超过 50 MB 大小上限，请检查后重新选择。`);
       e.target.value = '';
       return;
     }

@@ -26,6 +26,7 @@ import {
   type UserMetaSupplement,
 } from './core/contract';
 import {
+  hasExplicitReportYear,
   isPlaceholderEmployeeName,
   parseMonthlyWorkbook,
   partitionReportsByEmployeeYear,
@@ -73,9 +74,96 @@ type SegmentOverridePatch = PersistedSegmentOverride;
 
 const DEFAULT_YEAR = 2026;
 const MAX_OFFICE_FILE_BYTES = 20 * 1024 * 1024;
-const MAX_SNAPSHOT_JSON_BYTES = 15 * 1024 * 1024;
+const MAX_SNAPSHOT_JSON_BYTES = 50 * 1024 * 1024;
+const SNAPSHOT_UINT8_TAG = '__itei_uint8_b64__';
 const ACTIVE_SUBJECT_STORAGE_KEY = 'itei-annual-active-subject';
 const AUTO_SAVE_DEBOUNCE_MS = 180;
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+  }
+  const CHUNK = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.byteLength; i += CHUNK) {
+    const sub = bytes.subarray(i, i + CHUNK);
+    parts.push(String.fromCharCode(...sub));
+  }
+  return btoa(parts.join(''));
+}
+
+function base64ToUint8(b64: string): Uint8Array {
+  if (typeof Buffer !== 'undefined') {
+    const buf = Buffer.from(b64, 'base64');
+    return new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
+  }
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function snapshotJsonReplacer(_key: string, value: unknown): unknown {
+  if (value instanceof Uint8Array) {
+    return { [SNAPSHOT_UINT8_TAG]: uint8ToBase64(value) };
+  }
+  if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
+    const view = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    return { [SNAPSHOT_UINT8_TAG]: uint8ToBase64(view) };
+  }
+  return value;
+}
+
+function snapshotJsonReviver(_key: string, value: unknown): unknown {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const rec = value as Record<string, unknown>;
+    if (typeof rec[SNAPSHOT_UINT8_TAG] === 'string' && Object.keys(rec).length === 1) {
+      return base64ToUint8(rec[SNAPSHOT_UINT8_TAG] as string);
+    }
+  }
+  return value;
+}
+
+function coerceSnapshotAttachmentBytes(raw: unknown): Uint8Array {
+  if (raw instanceof Uint8Array) return raw;
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  if (Array.isArray(raw)) return new Uint8Array(raw);
+  if (raw && typeof raw === 'object') {
+    const rec = raw as Record<string, unknown>;
+    if (typeof rec[SNAPSHOT_UINT8_TAG] === 'string') {
+      return base64ToUint8(rec[SNAPSHOT_UINT8_TAG] as string);
+    }
+    const keys = Object.keys(rec);
+    if (keys.length > 0 && keys.every((k) => /^\d+$/.test(k))) {
+      const len = keys.reduce((max, k) => Math.max(max, Number(k) + 1), 0);
+      const out = new Uint8Array(len);
+      for (const k of keys) {
+        out[Number(k)] = Number(rec[k]) & 0xff;
+      }
+      return out;
+    }
+  }
+  return new Uint8Array(0);
+}
+
+function normalizeSnapshotLedgerAttachments(
+  sourceLedger: CanonicalAnnualLedger,
+): CanonicalAnnualLedger {
+  const attachments = sourceLedger.meta?.attachments;
+  if (!attachments || attachments.length === 0) return sourceLedger;
+  return {
+    ...sourceLedger,
+    meta: {
+      ...sourceLedger.meta,
+      attachments: attachments.map((att) => ({
+        ...att,
+        data: coerceSnapshotAttachmentBytes(att.data),
+      })),
+    },
+  };
+}
 
 interface AsyncGuardPayload {
   accountEpoch: number;
@@ -628,6 +716,46 @@ export function App(): JSX.Element {
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingSaveFlushRef = useRef<(() => void) | null>(null);
   const prevHydratedScopeTrackerRef = useRef<string | null>(null);
+  const uploadQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingUploadCountRef = useRef<number>(0);
+
+  const liveUploadContextRef = useRef<{
+    activePartitionKey: string | null;
+    partitionsByKey: Record<string, SavedPartitionWorkspace>;
+    activeSnapshot: SavedPartitionWorkspace | null;
+    bundle: IngestionBundle | null;
+    seedReports: MonthlyReportParsed[];
+    filesByMonth: Record<number, MonthlyFileInput>;
+    priorFileName: string | null;
+    priorBuffer: Uint8Array | null;
+    priorBaseline: PriorDocxBaseline | null;
+    meta: UserMetaSupplement;
+    yearLocked: boolean;
+    selectedOptions: Record<string, string>;
+    userDisambigPatches: LlmDisambiguationPatch[];
+    llmDisambigPatch: LlmDisambiguationPatch | null;
+    llmSynthPatch: LlmSynthesisPatch | null;
+    docFieldOverrides: Partial<Record<EditableDocField, string>>;
+    segmentOverrides: Record<string, SegmentOverridePatch>;
+  }>({
+    activePartitionKey: null,
+    partitionsByKey: {},
+    activeSnapshot: null,
+    bundle: null,
+    seedReports: [],
+    filesByMonth: {},
+    priorFileName: null,
+    priorBuffer: null,
+    priorBaseline: null,
+    meta: createDefaultMeta(),
+    yearLocked: false,
+    selectedOptions: {},
+    userDisambigPatches: [],
+    llmDisambigPatch: null,
+    llmSynthPatch: null,
+    docFieldOverrides: {},
+    segmentOverrides: {},
+  });
 
   isProcessingRef.current = isProcessing;
 
@@ -693,8 +821,29 @@ export function App(): JSX.Element {
 
   const clearWorkspaceStateInternal = useCallback(() => {
     workspaceEpochRef.current += 1;
+    pendingUploadCountRef.current = 0;
     activePartitionKeyRef.current = null;
     activeDraftsByMonthRef.current = {};
+    const cleanMeta = createDefaultMeta();
+    liveUploadContextRef.current = {
+      activePartitionKey: null,
+      partitionsByKey: {},
+      activeSnapshot: null,
+      bundle: null,
+      seedReports: [],
+      filesByMonth: {},
+      priorFileName: null,
+      priorBuffer: null,
+      priorBaseline: null,
+      meta: cleanMeta,
+      yearLocked: false,
+      selectedOptions: {},
+      userDisambigPatches: [],
+      llmDisambigPatch: null,
+      llmSynthPatch: null,
+      docFieldOverrides: {},
+      segmentOverrides: {},
+    };
     setActivePartitionKey(null);
     setPartitionsByKey({});
     setYearLocked(false);
@@ -704,7 +853,7 @@ export function App(): JSX.Element {
     setPriorFileName(null);
     setPriorBuffer(null);
     setPriorBaseline(null);
-    setMeta(createDefaultMeta());
+    setMeta(cleanMeta);
     setBundle(null);
     setBaseDisambiguation(null);
     setDisambiguation(null);
@@ -952,6 +1101,25 @@ export function App(): JSX.Element {
     const nextDrafts = ws.draftsByMonth ?? {};
     activePartitionKeyRef.current = ws.key;
     activeDraftsByMonthRef.current = nextDrafts;
+    liveUploadContextRef.current = {
+      ...liveUploadContextRef.current,
+      activePartitionKey: ws.key,
+      activeSnapshot: ws,
+      bundle: ws.bundle,
+      seedReports: ws.seedReports,
+      filesByMonth: ws.filesByMonth,
+      priorFileName: ws.priorFileName,
+      priorBuffer: ws.priorBuffer,
+      priorBaseline: ws.priorBaseline,
+      meta: ws.meta,
+      yearLocked: ws.yearLocked,
+      selectedOptions: ws.selectedOptions,
+      userDisambigPatches: ws.userDisambigPatches,
+      llmDisambigPatch: ws.llmDisambigPatch,
+      llmSynthPatch: ws.llmSynthPatch,
+      docFieldOverrides: ws.docFieldOverrides,
+      segmentOverrides: ws.segmentOverrides,
+    };
     setActivePartitionKey(ws.key);
     setYearLocked(ws.yearLocked);
     setSeedReports(ws.seedReports);
@@ -1077,12 +1245,15 @@ export function App(): JSX.Element {
               return;
             }
             isApplyingHydrationRef.current = true;
+            queueMicrotask(() => {
+              isApplyingHydrationRef.current = false;
+            });
             lastSavedAtRef.current = persisted.updatedAt;
             const restoredPartitions: Record<string, SavedPartitionWorkspace> = {};
             for (const [k, rec] of Object.entries(persisted.partitionsByKey ?? {})) {
               restoredPartitions[k] = fromPersistedPartitionRecord(rec);
             }
-            setLandingDraftsByMonth(persisted.landingDraftsByMonth ?? {});
+            const restoredLandingDrafts = persisted.landingDraftsByMonth ?? {};
             const restoredKeys = Object.keys(restoredPartitions);
             if (restoredKeys.length > 0) {
               const chosenKey =
@@ -1091,8 +1262,10 @@ export function App(): JSX.Element {
                   : restoredKeys[0];
               setPartitionsByKey(restoredPartitions);
               applyPartitionToActiveState(restoredPartitions[chosenKey]);
+              setLandingDraftsByMonth(restoredLandingDrafts);
             } else {
               clearWorkspaceStateInternal();
+              setLandingDraftsByMonth(restoredLandingDrafts);
             }
           });
         }
@@ -1113,11 +1286,33 @@ export function App(): JSX.Element {
     landingDraftsByMonth: {},
   });
 
+  const activeWorkspaceSnapshotForRefs = snapshotCurrentActiveWorkspace();
+
   latestPersistInputsRef.current = {
     activePartitionKey,
     partitionsByKey,
-    activeSnapshot: snapshotCurrentActiveWorkspace(),
+    activeSnapshot: activeWorkspaceSnapshotForRefs,
     landingDraftsByMonth,
+  };
+
+  liveUploadContextRef.current = {
+    activePartitionKey,
+    partitionsByKey,
+    activeSnapshot: activeWorkspaceSnapshotForRefs,
+    bundle,
+    seedReports,
+    filesByMonth,
+    priorFileName,
+    priorBuffer,
+    priorBaseline,
+    meta,
+    yearLocked,
+    selectedOptions,
+    userDisambigPatches,
+    llmDisambigPatch,
+    llmSynthPatch,
+    docFieldOverrides,
+    segmentOverrides,
   };
 
   // Debounced auto-save to per-account IndexedDB once hydration settles
@@ -1460,276 +1655,294 @@ export function App(): JSX.Element {
 
       userMutationSeqRef.current += 1;
       setErrorMessage(null);
+      pendingUploadCountRef.current += 1;
       setIsProcessing(true);
       const reqEpoch = workspaceEpochRef.current;
 
-      const reportToFile = new Map<MonthlyReportParsed, MonthlyFileInput>();
-      const actualItemsToFile = new Map<RawWorkItem[], MonthlyFileInput>();
+      const runQueuedUpload = async (): Promise<void> => {
+        try {
+          if (workspaceEpochRef.current !== reqEpoch || !isGuardTokenValid(guardToken)) return;
 
-      const registerPair = (report: MonthlyReportParsed, file?: MonthlyFileInput) => {
-        if (!file) return;
-        reportToFile.set(report, file);
-        actualItemsToFile.set(report.actualItems, file);
-      };
+          const reportToFile = new Map<MonthlyReportParsed, MonthlyFileInput>();
+          const actualItemsToFile = new Map<RawWorkItem[], MonthlyFileInput>();
 
-      const incomingReports: MonthlyReportParsed[] = [];
-      try {
-        for (const file of incoming) {
-          const parsed = await parseMonthlyWorkbook(file);
-          registerPair(parsed, file);
-          incomingReports.push(parsed);
-        }
-      } catch (err) {
-        if (workspaceEpochRef.current === reqEpoch && isGuardTokenValid(guardToken)) {
-          setErrorMessage(
-            err instanceof Error ? err.message : '月度考评表解析失败，请检查文件格式',
-          );
-          setIsProcessing(false);
-        }
-        return;
-      }
+          const registerPair = (report: MonthlyReportParsed, file?: MonthlyFileInput) => {
+            if (!file) return;
+            reportToFile.set(report, file);
+            actualItemsToFile.set(report.actualItems, file);
+          };
 
-      if (workspaceEpochRef.current !== reqEpoch || !isGuardTokenValid(guardToken)) return;
-
-      try {
-        const activeSnapshot = snapshotCurrentActiveWorkspace();
-        const savedMapSnapshot: Record<string, SavedPartitionWorkspace> = {
-          ...partitionsByKey,
-          ...(activeSnapshot ? { [activeSnapshot.key]: activeSnapshot } : {}),
-        };
-
-        const existingActiveReports = bundle?.reports ?? seedReports;
-        for (const rep of existingActiveReports) {
-          registerPair(rep, filesByMonth[rep.month]);
-        }
-
-        const combined = [...existingActiveReports, ...incomingReports];
-        const partitions = partitionReportsByEmployeeYear(combined, {
-          fallbackEmployeeName: meta.employeeName,
-          fallbackYear: yearLocked ? meta.year : undefined,
-        });
-
-        if (partitions.length === 0) {
-          setIsProcessing(false);
-          return;
-        }
-
-        const lastIncoming = incomingReports[incomingReports.length - 1];
-        const targetPartition =
-          partitions.find((p) =>
-            p.reports.some(
-              (r) => r === lastIncoming || r.actualItems === lastIncoming.actualItems,
-            ),
-          ) ?? partitions[partitions.length - 1];
-
-        const isSingleWorkspaceContinuation =
-          partitions.length === 1 && Object.keys(savedMapSnapshot).length <= 1;
-
-        const nextPartitionsMap: Record<string, SavedPartitionWorkspace> = {
-          ...savedMapSnapshot,
-        };
-
-        if (
-          isSingleWorkspaceContinuation &&
-          activePartitionKey &&
-          activePartitionKey !== partitions[0].key
-        ) {
-          delete nextPartitionsMap[activePartitionKey];
-        }
-
-        let priorConflictNotice: string | null = null;
-
-        for (const part of partitions) {
-          // Merge with any previously saved inactive partition sharing the exact same key
-          let mergedPartReports = part.reports;
-          const prevSaved = savedMapSnapshot[part.key];
-          if (prevSaved && part.key !== activePartitionKey) {
-            const prevReports = prevSaved.bundle?.reports ?? prevSaved.seedReports;
-            for (const prevRep of prevReports) {
-              registerPair(prevRep, prevSaved.filesByMonth[prevRep.month]);
+          const incomingReports: MonthlyReportParsed[] = [];
+          try {
+            for (const file of incoming) {
+              const parsed = await parseMonthlyWorkbook(file);
+              registerPair(parsed, file);
+              incomingReports.push(parsed);
             }
-            const byMonth = new Map<number, MonthlyReportParsed>();
-            for (const r of prevReports) byMonth.set(r.month, r);
-            for (const r of part.reports) byMonth.set(r.month, r);
-            mergedPartReports = Array.from(byMonth.values()).sort((a, b) => a.month - b.month);
-          }
-
-          const partSeedReports: MonthlyReportParsed[] = [];
-          const partMonthlyFiles: MonthlyFileInput[] = [];
-          const partFilesByMonth: Record<number, MonthlyFileInput> = {};
-
-          for (const rep of mergedPartReports) {
-            const matchedFile =
-              reportToFile.get(rep) ?? actualItemsToFile.get(rep.actualItems);
-            if (matchedFile) {
-              partFilesByMonth[rep.month] = matchedFile;
-              partMonthlyFiles.push(matchedFile);
-            } else {
-              partSeedReports.push(rep);
+          } catch (err) {
+            if (workspaceEpochRef.current === reqEpoch && isGuardTokenValid(guardToken)) {
+              setErrorMessage(
+                err instanceof Error ? err.message : '月度考评表解析失败，请检查文件格式',
+              );
             }
+            return;
           }
 
-          const inheritActiveState =
-            isSingleWorkspaceContinuation ||
-            (activeSnapshot !== null && part.key === activeSnapshot.key);
-          const baseWs = inheritActiveState ? activeSnapshot : prevSaved ?? null;
+          if (workspaceEpochRef.current !== reqEpoch || !isGuardTokenValid(guardToken)) return;
 
-          const candidatePriorFileName = inheritActiveState
-            ? priorFileName
-            : (baseWs?.priorFileName ?? null);
-          const candidatePriorBuf = inheritActiveState
-            ? priorBuffer
-            : (baseWs?.priorBuffer ?? null);
-          let candidatePriorBaseline = inheritActiveState
-            ? priorBaseline
-            : (baseWs?.priorBaseline ?? null);
+          const ctx = liveUploadContextRef.current;
+          const activeSnapshot = ctx.activeSnapshot;
+          const savedMapSnapshot: Record<string, SavedPartitionWorkspace> = {
+            ...ctx.partitionsByKey,
+            ...(activeSnapshot ? { [activeSnapshot.key]: activeSnapshot } : {}),
+          };
 
-          if (!candidatePriorBaseline && candidatePriorBuf) {
-            try {
-              candidatePriorBaseline = await parsePriorAnnualDocx(candidatePriorBuf);
-            } catch {
-              candidatePriorBaseline = null;
-            }
+          const existingActiveReports = ctx.bundle?.reports ?? ctx.seedReports;
+          for (const rep of existingActiveReports) {
+            registerPair(rep, ctx.filesByMonth[rep.month]);
           }
 
-          const priorRealEmp = !isPlaceholderEmployeeName(candidatePriorBaseline?.employeeName)
-            ? candidatePriorBaseline!.employeeName.trim()
-            : '';
-          const partRealEmp = !isPlaceholderEmployeeName(part.employeeName)
-            ? part.employeeName.trim()
-            : '';
-          const hasPriorEmployeeConflict =
-            Boolean(priorRealEmp) && Boolean(partRealEmp) && priorRealEmp !== partRealEmp;
+          const pinnedYears = new Map<MonthlyReportParsed, number>();
+          const pinnedEmployees = new Map<MonthlyReportParsed, string>();
+          const existingHasCommittedYear =
+            activeSnapshot !== null &&
+            (ctx.yearLocked ||
+              activeSnapshot.yearLocked ||
+              existingActiveReports.some((r) => hasExplicitReportYear(r)));
 
-          if (hasPriorEmployeeConflict) {
-            priorConflictNotice = `检测到上年度考核表（${priorRealEmp}）与导入月报人员（${partRealEmp}）不一致，已自动隔离上年基线。`;
-          }
-
-          const baseMeta: UserMetaSupplement = baseWs
-            ? {
-                ...baseWs.meta,
-                year: part.year,
-                employeeName: !isPlaceholderEmployeeName(baseWs.meta.employeeName)
-                  ? baseWs.meta.employeeName
-                  : !isPlaceholderEmployeeName(part.employeeName)
-                    ? part.employeeName
-                    : '',
+          if (existingHasCommittedYear && activeSnapshot) {
+            for (const rep of existingActiveReports) {
+              pinnedYears.set(rep, activeSnapshot.year);
+              if (!isPlaceholderEmployeeName(activeSnapshot.employeeName)) {
+                pinnedEmployees.set(rep, activeSnapshot.employeeName);
               }
-            : {
-                ...createDefaultMeta(part.year),
-                employeeName: !isPlaceholderEmployeeName(part.employeeName)
-                  ? part.employeeName
-                  : !isPlaceholderEmployeeName(meta.employeeName) && isSingleWorkspaceContinuation
-                    ? meta.employeeName
-                    : '',
-                department: meta.department || '传感与仪器中心',
-                jobTitle: meta.jobTitle || '工程师',
-              };
+            }
+          }
 
-          const builtWs = await buildWorkspaceFromInputs({
-            key: part.key,
-            partitionEmployeeName: part.employeeName,
-            partitionYear: part.year,
-            nextSeedReports: partSeedReports,
-            nextMonthlyFiles: partMonthlyFiles,
-            nextFilesByMonth: partFilesByMonth,
-            nextPriorFileName: hasPriorEmployeeConflict ? null : candidatePriorFileName,
-            nextPriorBuf: hasPriorEmployeeConflict ? null : candidatePriorBuf,
-            nextPriorBaseline: hasPriorEmployeeConflict ? null : candidatePriorBaseline,
-            metaHint: baseMeta,
-            nextYearLocked: inheritActiveState ? yearLocked : baseWs?.yearLocked ?? false,
-            existingSelections: inheritActiveState
-              ? selectedOptions
-              : baseWs?.selectedOptions ?? {},
-            manualPatches: inheritActiveState
-              ? userDisambigPatches
-              : baseWs?.userDisambigPatches ?? [],
-            activeLlmDisPatch: inheritActiveState
-              ? llmDisambigPatch
-              : baseWs?.llmDisambigPatch ?? null,
-            activeLlmSynPatch: inheritActiveState
-              ? llmSynthPatch
-              : baseWs?.llmSynthPatch ?? null,
-            activeDocOverrides: inheritActiveState
-              ? docFieldOverrides
-              : baseWs?.docFieldOverrides ?? {},
-            activeSegOverrides: inheritActiveState
-              ? segmentOverrides
-              : baseWs?.segmentOverrides ?? {},
-            activeDrafts: inheritActiveState
-              ? activeDraftsByMonthRef.current
-              : baseWs?.draftsByMonth ?? {},
+          const combined = [...existingActiveReports, ...incomingReports];
+          const partitions = partitionReportsByEmployeeYear(combined, {
+            fallbackEmployeeName: ctx.meta.employeeName,
+            fallbackYear: ctx.yearLocked
+              ? ctx.meta.year
+              : existingHasCommittedYear && activeSnapshot
+                ? activeSnapshot.year
+                : undefined,
+            pinnedYears,
+            pinnedEmployees,
           });
 
-          nextPartitionsMap[part.key] = builtWs;
-        }
+          if (partitions.length === 0) {
+            return;
+          }
 
-        if (workspaceEpochRef.current !== reqEpoch || !isGuardTokenValid(guardToken)) return;
+          const lastIncoming = incomingReports[incomingReports.length - 1];
+          const targetPartition =
+            partitions.find((p) =>
+              p.reports.some(
+                (r) => r === lastIncoming || r.actualItems === lastIncoming.actualItems,
+              ),
+            ) ?? partitions[partitions.length - 1];
 
-        // If the previous active workspace had no remaining reports in this split (e.g. empty placeholder replaced), clean stale key
-        if (
-          activePartitionKey &&
-          !partitions.some((p) => p.key === activePartitionKey) &&
-          !savedMapSnapshot[activePartitionKey]?.ledger
-        ) {
-          delete nextPartitionsMap[activePartitionKey];
-        }
+          const isSingleWorkspaceContinuation =
+            partitions.length === 1 && Object.keys(savedMapSnapshot).length <= 1;
 
-        const nextActiveWs = nextPartitionsMap[targetPartition.key];
-        setPartitionsByKey(nextPartitionsMap);
-        applyPartitionToActiveState(nextActiveWs);
+          const nextPartitionsMap: Record<string, SavedPartitionWorkspace> = {
+            ...savedMapSnapshot,
+          };
 
-        const totalPartitionsCount = Object.keys(nextPartitionsMap).length;
-        const splitOccurred =
-          partitions.length > 1 ||
-          (totalPartitionsCount > 1 &&
-            activePartitionKey !== null &&
-            targetPartition.key !== activePartitionKey);
+          if (
+            isSingleWorkspaceContinuation &&
+            ctx.activePartitionKey &&
+            ctx.activePartitionKey !== partitions[0].key
+          ) {
+            delete nextPartitionsMap[ctx.activePartitionKey];
+          }
 
-        if (priorConflictNotice) {
-          setToastMessage(priorConflictNotice);
-        } else if (splitOccurred) {
-          setToastMessage('检测到不同人员或年度的月报，已按姓名与年度自动分仓隔离。');
-        } else {
-          const totalLoadedMonths =
-            nextActiveWs.bundle?.reports.length ??
-            nextActiveWs.monthlyFiles.length + nextActiveWs.seedReports.length;
-          setToastMessage(`已载入 ${incoming.length} 份月报，当前共 ${totalLoadedMonths} 份。`);
+          let priorConflictNotice: string | null = null;
+
+          for (const part of partitions) {
+            let mergedPartReports = part.reports;
+            const prevSaved = savedMapSnapshot[part.key];
+            if (prevSaved && part.key !== ctx.activePartitionKey) {
+              const prevReports = prevSaved.bundle?.reports ?? prevSaved.seedReports;
+              for (const prevRep of prevReports) {
+                registerPair(prevRep, prevSaved.filesByMonth[prevRep.month]);
+              }
+              const byMonth = new Map<number, MonthlyReportParsed>();
+              for (const r of prevReports) byMonth.set(r.month, r);
+              for (const r of part.reports) byMonth.set(r.month, r);
+              mergedPartReports = Array.from(byMonth.values()).sort((a, b) => a.month - b.month);
+            }
+
+            const partSeedReports: MonthlyReportParsed[] = [];
+            const partMonthlyFiles: MonthlyFileInput[] = [];
+            const partFilesByMonth: Record<number, MonthlyFileInput> = {};
+
+            for (const rep of mergedPartReports) {
+              const matchedFile =
+                reportToFile.get(rep) ?? actualItemsToFile.get(rep.actualItems);
+              if (matchedFile) {
+                partFilesByMonth[rep.month] = matchedFile;
+                partMonthlyFiles.push(matchedFile);
+              } else {
+                partSeedReports.push(rep);
+              }
+            }
+
+            const inheritActiveState =
+              isSingleWorkspaceContinuation ||
+              (activeSnapshot !== null && part.key === activeSnapshot.key);
+            const baseWs = inheritActiveState ? activeSnapshot : prevSaved ?? null;
+
+            const candidatePriorFileName = inheritActiveState
+              ? ctx.priorFileName
+              : (baseWs?.priorFileName ?? null);
+            const candidatePriorBuf = inheritActiveState
+              ? ctx.priorBuffer
+              : (baseWs?.priorBuffer ?? null);
+            let candidatePriorBaseline = inheritActiveState
+              ? ctx.priorBaseline
+              : (baseWs?.priorBaseline ?? null);
+
+            if (!candidatePriorBaseline && candidatePriorBuf) {
+              try {
+                candidatePriorBaseline = await parsePriorAnnualDocx(candidatePriorBuf);
+              } catch {
+                candidatePriorBaseline = null;
+              }
+            }
+
+            const priorRealEmp = !isPlaceholderEmployeeName(candidatePriorBaseline?.employeeName)
+              ? candidatePriorBaseline!.employeeName.trim()
+              : '';
+            const partRealEmp = !isPlaceholderEmployeeName(part.employeeName)
+              ? part.employeeName.trim()
+              : '';
+            const hasPriorEmployeeConflict =
+              Boolean(priorRealEmp) && Boolean(partRealEmp) && priorRealEmp !== partRealEmp;
+
+            if (hasPriorEmployeeConflict) {
+              priorConflictNotice = `检测到上年度考核表（${priorRealEmp}）与导入月报人员（${partRealEmp}）不一致，已自动隔离上年基线。`;
+            }
+
+            const baseMeta: UserMetaSupplement = baseWs
+              ? {
+                  ...baseWs.meta,
+                  year: part.year,
+                  employeeName: !isPlaceholderEmployeeName(baseWs.meta.employeeName)
+                    ? baseWs.meta.employeeName
+                    : !isPlaceholderEmployeeName(part.employeeName)
+                      ? part.employeeName
+                      : '',
+                }
+              : {
+                  ...createDefaultMeta(part.year),
+                  employeeName: !isPlaceholderEmployeeName(part.employeeName)
+                    ? part.employeeName
+                    : !isPlaceholderEmployeeName(ctx.meta.employeeName) &&
+                        isSingleWorkspaceContinuation
+                      ? ctx.meta.employeeName
+                      : '',
+                  department: ctx.meta.department || '传感与仪器中心',
+                  jobTitle: ctx.meta.jobTitle || '工程师',
+                };
+
+            const builtWs = await buildWorkspaceFromInputs({
+              key: part.key,
+              partitionEmployeeName: part.employeeName,
+              partitionYear: part.year,
+              nextSeedReports: partSeedReports,
+              nextMonthlyFiles: partMonthlyFiles,
+              nextFilesByMonth: partFilesByMonth,
+              nextPriorFileName: hasPriorEmployeeConflict ? null : candidatePriorFileName,
+              nextPriorBuf: hasPriorEmployeeConflict ? null : candidatePriorBuf,
+              nextPriorBaseline: hasPriorEmployeeConflict ? null : candidatePriorBaseline,
+              metaHint: baseMeta,
+              nextYearLocked: inheritActiveState ? ctx.yearLocked : baseWs?.yearLocked ?? false,
+              existingSelections: inheritActiveState
+                ? ctx.selectedOptions
+                : baseWs?.selectedOptions ?? {},
+              manualPatches: inheritActiveState
+                ? ctx.userDisambigPatches
+                : baseWs?.userDisambigPatches ?? [],
+              activeLlmDisPatch: inheritActiveState
+                ? ctx.llmDisambigPatch
+                : baseWs?.llmDisambigPatch ?? null,
+              activeLlmSynPatch: inheritActiveState
+                ? ctx.llmSynthPatch
+                : baseWs?.llmSynthPatch ?? null,
+              activeDocOverrides: inheritActiveState
+                ? ctx.docFieldOverrides
+                : baseWs?.docFieldOverrides ?? {},
+              activeSegOverrides: inheritActiveState
+                ? ctx.segmentOverrides
+                : baseWs?.segmentOverrides ?? {},
+              activeDrafts: inheritActiveState
+                ? activeDraftsByMonthRef.current
+                : baseWs?.draftsByMonth ?? {},
+            });
+
+            nextPartitionsMap[part.key] = builtWs;
+          }
+
+          if (workspaceEpochRef.current !== reqEpoch || !isGuardTokenValid(guardToken)) return;
+
+          if (
+            ctx.activePartitionKey &&
+            !partitions.some((p) => p.key === ctx.activePartitionKey) &&
+            !savedMapSnapshot[ctx.activePartitionKey]?.ledger
+          ) {
+            delete nextPartitionsMap[ctx.activePartitionKey];
+          }
+
+          const nextActiveWs = nextPartitionsMap[targetPartition.key];
+          liveUploadContextRef.current = {
+            ...liveUploadContextRef.current,
+            partitionsByKey: nextPartitionsMap,
+          };
+          setPartitionsByKey(nextPartitionsMap);
+          applyPartitionToActiveState(nextActiveWs);
+
+          const totalPartitionsCount = Object.keys(nextPartitionsMap).length;
+          const splitOccurred =
+            partitions.length > 1 ||
+            (totalPartitionsCount > 1 &&
+              ctx.activePartitionKey !== null &&
+              targetPartition.key !== ctx.activePartitionKey);
+
+          if (priorConflictNotice) {
+            setToastMessage(priorConflictNotice);
+          } else if (splitOccurred) {
+            setToastMessage('检测到不同人员或年度的月报，已按姓名与年度自动分仓隔离。');
+          } else {
+            const totalLoadedMonths =
+              nextActiveWs.bundle?.reports.length ??
+              nextActiveWs.monthlyFiles.length + nextActiveWs.seedReports.length;
+            setToastMessage(`已载入 ${incoming.length} 份月报，当前共 ${totalLoadedMonths} 份。`);
+          }
+        } catch (err) {
+          if (workspaceEpochRef.current === reqEpoch && isGuardTokenValid(guardToken)) {
+            setErrorMessage(
+              err instanceof Error ? err.message : '月度考评表解析失败，请检查文件格式',
+            );
+          }
+        } finally {
+          pendingUploadCountRef.current = Math.max(0, pendingUploadCountRef.current - 1);
+          if (
+            pendingUploadCountRef.current === 0 &&
+            workspaceEpochRef.current === reqEpoch &&
+            isGuardTokenValid(guardToken)
+          ) {
+            setIsProcessing(false);
+          }
         }
-      } catch (err) {
-        if (workspaceEpochRef.current === reqEpoch && isGuardTokenValid(guardToken)) {
-          setErrorMessage(
-            err instanceof Error ? err.message : '月度考评表解析失败，请检查文件格式',
-          );
-        }
-      } finally {
-        if (workspaceEpochRef.current === reqEpoch && isGuardTokenValid(guardToken)) {
-          setIsProcessing(false);
-        }
-      }
+      };
+
+      const nextChain = uploadQueueRef.current.then(runQueuedUpload, runQueuedUpload);
+      uploadQueueRef.current = nextChain;
+      await nextChain;
     },
-    [
-      isGuardTokenValid,
-      snapshotCurrentActiveWorkspace,
-      partitionsByKey,
-      bundle,
-      seedReports,
-      filesByMonth,
-      meta,
-      yearLocked,
-      activePartitionKey,
-      buildWorkspaceFromInputs,
-      priorFileName,
-      priorBuffer,
-      priorBaseline,
-      selectedOptions,
-      userDisambigPatches,
-      llmDisambigPatch,
-      llmSynthPatch,
-      docFieldOverrides,
-      segmentOverrides,
-      applyPartitionToActiveState,
-    ],
+    [isGuardTokenValid, buildWorkspaceFromInputs, applyPartitionToActiveState],
   );
 
   const handleSelectPartition = useCallback(
@@ -2252,10 +2465,13 @@ export function App(): JSX.Element {
           segmentOverrides,
           draftsByMonth: activeDraftsByMonthRef.current,
         },
-        null,
-        2,
+        snapshotJsonReplacer,
       );
       const bytes = new TextEncoder().encode(snapshot);
+      if (bytes.byteLength > MAX_SNAPSHOT_JSON_BYTES) {
+        setErrorMessage('快照体积超过 50 MB 大小上限，请适当压缩或精简附图后再保存快照。');
+        return;
+      }
       triggerBrowserDownload(
         bytes,
         `${ledger.meta.employeeName || '年度总结'}_${ledger.meta.year}_工作台快照.json`,
@@ -2284,12 +2500,12 @@ export function App(): JSX.Element {
     (jsonText: string, guardToken?: string) => {
       if (!isGuardTokenValid(guardToken)) return;
       if (new TextEncoder().encode(jsonText).byteLength > MAX_SNAPSHOT_JSON_BYTES) {
-        setErrorMessage('快照文件超过 15 MB 大小上限，请检查后重新选择。');
+        setErrorMessage('快照文件超过 50 MB 大小上限，请检查后重新选择。');
         return;
       }
 
       try {
-        const parsed = JSON.parse(jsonText) as {
+        const parsed = JSON.parse(jsonText, snapshotJsonReviver) as {
           version?: number;
           ledger?: CanonicalAnnualLedger;
           bundle?: IngestionBundle | null;
@@ -2315,13 +2531,14 @@ export function App(): JSX.Element {
         userMutationSeqRef.current += 1;
         clearWorkspaceStateInternal();
 
+        const normalizedInputLedger = normalizeSnapshotLedgerAttachments(parsed.ledger);
         const restoredDocOverrides = parsed.docFieldOverrides ?? {};
         const restoredSegOverrides: Record<string, SegmentOverridePatch> = {
-          ...extractSegmentOverridesFromLedger(parsed.ledger),
+          ...extractSegmentOverridesFromLedger(normalizedInputLedger),
           ...(parsed.segmentOverrides ?? {}),
         };
         const restoredLedger = applyUserDocumentOverrides(
-          parsed.ledger,
+          normalizedInputLedger,
           restoredDocOverrides,
           restoredSegOverrides,
         );
@@ -2875,9 +3092,11 @@ export function App(): JSX.Element {
             onTabChange={setSidebarTab}
             ledger={ledger}
             bundle={bundle}
+            seedReports={seedReports}
             monthlyFiles={monthlyFiles}
             priorFileName={priorFileName}
             meta={meta}
+            isProcessing={isProcessing}
             canMutateDisambiguation={bundle !== null && disambiguation !== null}
             canUndoProjectPatch={userDisambigPatches.length > 0}
             onUploadMonthly={(files, token) => void handleUploadMonthly(files, token)}

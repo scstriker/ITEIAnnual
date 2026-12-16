@@ -991,7 +991,7 @@ function normalizeEmployeeName(name?: string | null): string {
   return (name ?? '').replace(/[\u3000\s]+/g, '').trim();
 }
 
-function hasExplicitReportYear(report: MonthlyReportParsed): boolean {
+export function hasExplicitReportYear(report: MonthlyReportParsed): boolean {
   return /(20\d{2})/.test(report.periodText ?? '') || /(20\d{2})/.test(report.filename ?? '');
 }
 
@@ -1001,7 +1001,12 @@ function hasExplicitReportYear(report: MonthlyReportParsed): boolean {
  */
 export function partitionReportsByEmployeeYear(
   reports: MonthlyReportParsed[],
-  hints?: { fallbackEmployeeName?: string; fallbackYear?: number }
+  hints?: {
+    fallbackEmployeeName?: string;
+    fallbackYear?: number;
+    pinnedYears?: ReadonlyMap<MonthlyReportParsed, number>;
+    pinnedEmployees?: ReadonlyMap<MonthlyReportParsed, string>;
+  }
 ): ReportTenantPartition[] {
   if (reports.length === 0) return [];
 
@@ -1022,6 +1027,8 @@ export function partitionReportsByEmployeeYear(
       : (validHintName ?? '未填姓名');
 
   const resolvedNames = reports.map((r) => {
+    const pinnedEmp = normalizeEmployeeName(hints?.pinnedEmployees?.get(r));
+    if (!isPlaceholderEmployeeName(pinnedEmp)) return pinnedEmp;
     const cleaned = normalizeEmployeeName(r.employeeName);
     return !isPlaceholderEmployeeName(cleaned) ? cleaned : placeholderTargetName;
   });
@@ -1029,7 +1036,17 @@ export function partitionReportsByEmployeeYear(
   const explicitYearsByEmployee = new Map<string, Set<number>>();
   const allExplicitYears = new Set<number>();
   reports.forEach((r, idx) => {
-    if (hasExplicitReportYear(r) && Number.isFinite(r.yearHint) && r.yearHint > 0) {
+    const pinnedYr = hints?.pinnedYears?.get(r);
+    if (typeof pinnedYr === 'number' && Number.isFinite(pinnedYr) && pinnedYr > 0) {
+      const emp = resolvedNames[idx];
+      let set = explicitYearsByEmployee.get(emp);
+      if (!set) {
+        set = new Set<number>();
+        explicitYearsByEmployee.set(emp, set);
+      }
+      set.add(pinnedYr);
+      allExplicitYears.add(pinnedYr);
+    } else if (hasExplicitReportYear(r) && Number.isFinite(r.yearHint) && r.yearHint > 0) {
       const emp = resolvedNames[idx];
       let set = explicitYearsByEmployee.get(emp);
       if (!set) {
@@ -1060,8 +1077,11 @@ export function partitionReportsByEmployeeYear(
 
   reports.forEach((r, idx) => {
     const employeeName = resolvedNames[idx];
+    const pinnedYr = hints?.pinnedYears?.get(r);
     let year: number;
-    if (hasExplicitReportYear(r) && Number.isFinite(r.yearHint) && r.yearHint > 0) {
+    if (typeof pinnedYr === 'number' && Number.isFinite(pinnedYr) && pinnedYr > 0) {
+      year = pinnedYr;
+    } else if (hasExplicitReportYear(r) && Number.isFinite(r.yearHint) && r.yearHint > 0) {
       year = r.yearHint;
     } else {
       const empYears = explicitYearsByEmployee.get(employeeName);

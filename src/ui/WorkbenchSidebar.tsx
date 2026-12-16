@@ -20,6 +20,7 @@ import {
   type IngestionBundle,
   type ITEICategoryId,
   type MonthlyFileInput,
+  type MonthlyReportParsed,
   type UserMetaSupplement,
 } from '../core/contract';
 import { buildMonthlyWorkbookFromOnlineDraft } from '../core/manualEntry';
@@ -46,9 +47,11 @@ export interface WorkbenchSidebarProps {
   onTabChange: (tab: SidebarTab) => void;
   ledger: CanonicalAnnualLedger;
   bundle: IngestionBundle | null;
+  seedReports?: MonthlyReportParsed[];
   monthlyFiles: MonthlyFileInput[];
   priorFileName: string | null;
   meta: UserMetaSupplement;
+  isProcessing?: boolean;
   canMutateDisambiguation: boolean;
   canUndoProjectPatch: boolean;
   onUploadMonthly: (files: MonthlyFileInput[], guardToken?: string) => void;
@@ -77,7 +80,7 @@ export interface WorkbenchSidebarProps {
 
 const ALL_MONTHS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] as const;
 const MAX_OFFICE_FILE_BYTES = 20 * 1024 * 1024;
-const MAX_SNAPSHOT_JSON_BYTES = 15 * 1024 * 1024;
+const MAX_SNAPSHOT_JSON_BYTES = 50 * 1024 * 1024;
 const MAX_ATTACHMENT_IMAGE_BYTES = 10 * 1024 * 1024;
 
 function createEmptyMonthDraft(): MonthInlineDraft {
@@ -95,9 +98,11 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
     onTabChange,
     ledger,
     bundle,
+    seedReports,
     monthlyFiles,
     priorFileName,
     meta,
+    isProcessing = false,
     canMutateDisambiguation,
     canUndoProjectPatch,
     onUploadMonthly,
@@ -247,7 +252,9 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
     });
   };
 
-  const handleCommitInlineMonth = async (): Promise<void> => {
+  const handleCommitInlineMonth = async (
+    mergeMode: 'merge' | 'replace' = 'merge',
+  ): Promise<void> => {
     if (entryMonth === null) return;
     const targetMonth = entryMonth;
     const cur = getDraft(targetMonth);
@@ -265,14 +272,19 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
     }
     if (Object.keys(finalEntries).length === 0) return;
 
+    const existingReport =
+      (bundle?.reports ?? seedReports ?? []).find((r) => r.month === targetMonth) ?? null;
+
     const guardToken = onCaptureGuardToken?.();
     setIsBuildingMonth(true);
     try {
       const file = await buildMonthlyWorkbookFromOnlineDraft({
-        year: meta.year || 2026,
+        year: existingReport?.yearHint || meta.year || 2026,
         month: targetMonth,
-        employeeName: meta.employeeName.trim() || '未知姓名',
+        employeeName: meta.employeeName.trim() || existingReport?.employeeName || '未知姓名',
         entries: finalEntries,
+        baseReport: existingReport,
+        mergeMode: existingReport ? mergeMode : 'replace',
       });
       if (onIsGuardTokenValid && !onIsGuardTokenValid(guardToken)) return;
       setDraftsByMonth((prev) => {
@@ -424,6 +436,7 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
               <button
                 type="button"
                 className="itei-btn-ghost itei-btn-xs"
+                disabled={isProcessing}
                 onClick={() => addXlsxRef.current?.click()}
               >
                 <IconPlus size={14} stroke={2} aria-hidden="true" />
@@ -566,21 +579,42 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
                   </div>
                 ) : null}
 
+                {coveredSet.has(entryMonth) ? (
+                  <p className="itei-caption">
+                    当前月份已有记录，默认将新增条目合并至原月报；如需清空原记录重填，请点击「整月替换」。
+                  </p>
+                ) : null}
+
                 <div className="itei-btn-row">
                   <button
                     type="button"
                     className="itei-btn itei-btn-xs"
+                    disabled={isBuildingMonth || isProcessing}
                     onClick={handleStageCategory}
                   >
                     暂存并续添他类
                   </button>
+                  {coveredSet.has(entryMonth) ? (
+                    <button
+                      type="button"
+                      className="itei-btn itei-btn-xs"
+                      disabled={isBuildingMonth || isProcessing}
+                      onClick={() => void handleCommitInlineMonth('replace')}
+                    >
+                      {`整月替换 ${entryMonth} 月`}
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className="itei-btn-primary itei-btn-xs"
-                    disabled={isBuildingMonth}
-                    onClick={() => void handleCommitInlineMonth()}
+                    disabled={isBuildingMonth || isProcessing}
+                    onClick={() => void handleCommitInlineMonth('merge')}
                   >
-                    {isBuildingMonth ? '正在入库...' : `保存 ${entryMonth} 月`}
+                    {isBuildingMonth
+                      ? '正在入库...'
+                      : coveredSet.has(entryMonth)
+                        ? `合并保存 ${entryMonth} 月`
+                        : `保存 ${entryMonth} 月`}
                   </button>
                 </div>
               </div>
@@ -953,7 +987,7 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
                   const f = e.target.files?.[0];
                   if (!f) return;
                   if (f.size > MAX_SNAPSHOT_JSON_BYTES) {
-                    onUploadError?.(`快照文件「${f.name}」超过 15 MB 大小上限，请检查后重新选择。`);
+                    onUploadError?.(`快照文件「${f.name}」超过 50 MB 大小上限，请检查后重新选择。`);
                     e.target.value = '';
                     return;
                   }
