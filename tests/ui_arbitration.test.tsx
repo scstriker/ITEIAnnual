@@ -246,7 +246,7 @@ describe('AppHeader (ITEI 56px Brand Banner, Theme Toggle & Inline Export Strip)
 
     expect(screen.getByRole('banner')).toBeTruthy();
     expect(screen.getByAltText(/机械工业仪器仪表综合技术经济研究所/)).toBeTruthy();
-    expect(screen.getByText('年度总结工作台')).toBeTruthy();
+    expect(screen.getByText('年度工作总结')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: /切换深色主题/ }));
     expect(onToggleTheme).toHaveBeenCalledTimes(1);
@@ -302,58 +302,73 @@ describe('AppHeader (ITEI 56px Brand Banner, Theme Toggle & Inline Export Strip)
   });
 });
 
-describe('EmptyImportLanding (Focused Zero-Slop Import Screen)', () => {
-  it('supports demo sample load, xlsx upload, prior docx upload, and inline single-month entry', async () => {
+describe('EmptyImportLanding (Institutional Minimal Upload, Pure 3x4 Calendar, Hover Preview & Confirm Modal)', () => {
+  it('renders strictly a single institutional upload button initially without lead prose, .xlsx jargon, or tables', async () => {
     const onUploadMonthly = vi.fn();
-    const onUploadPriorDocx = vi.fn();
-    const onLoadDemoSample = vi.fn();
-    const onImportWorkspaceJson = vi.fn();
 
-    render(
+    const { container } = render(
       <EmptyImportLanding
-        defaultYear={2026}
-        priorFileName={null}
         isProcessing={false}
         onUploadMonthly={onUploadMonthly}
-        onUploadPriorDocx={onUploadPriorDocx}
-        onLoadDemoSample={onLoadDemoSample}
-        onImportWorkspaceJson={onImportWorkspaceJson}
       />,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: /载入示例数据/ }));
-    expect(onLoadDemoSample).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('一、上传月度工作总结')).toBeTruthy();
+    expect(screen.getByText('上传个人月工作考评表')).toBeTruthy();
+    const buttons = container.querySelectorAll('button');
+    expect(buttons.length).toBe(1);
+    expect(buttons[0].textContent).toBe('从电脑选择文件');
+    expect(container.textContent).not.toContain('.xlsx');
+    expect(screen.queryByRole('table')).toBeNull();
 
     const xlsxInput = screen.getByLabelText('选择月度考评表 .xlsx 文件');
-    const mockXlsx = new File([new Uint8Array([80, 75, 3, 4])], '2026年3月.xlsx', {
+    const augTimestamp = Date.parse('2026-08-18T10:00:00+08:00');
+    const mockXlsx = new File([new Uint8Array([80, 75, 3, 4])], '未命名月报.xlsx', {
       type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      lastModified: augTimestamp,
     });
     fireEvent.change(xlsxInput, { target: { files: [mockXlsx] } });
     await waitFor(() => expect(onUploadMonthly).toHaveBeenCalledTimes(1));
-
-    const docxInput = screen.getByLabelText(/选择上年考核表 \.docx 文件/);
-    const mockDocx = new File([new Uint8Array([80, 75, 3, 4])], '2025考核表.docx', {
-      type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    });
-    fireEvent.change(docxInput, { target: { files: [mockDocx] } });
-    await waitFor(() =>
-      expect(onUploadPriorDocx).toHaveBeenCalledWith('2025考核表.docx', expect.any(Uint8Array)),
-    );
+    const uploadedBatch = onUploadMonthly.mock.calls[0][0] as MonthlyFileInput[];
+    expect(uploadedBatch[0].filename).toBe('未命名月报.xlsx');
+    expect(uploadedBatch[0].lastModified).toBe(augTimestamp);
   });
 
-  it('supports staging multiple business categories on first-screen online entry and enforces file size limit (PR-P2-2 & Link-P1-09)', async () => {
+  it('replaces dropzone with pure 3x4 calendar, keeps hover preview open across hover-intent bridge, and prompts confirmation dialog before generating', async () => {
     const onUploadMonthly = vi.fn();
+    const onEnterWorkbench = vi.fn();
     const onUploadError = vi.fn();
 
-    render(
+    const bundleWithReport: IngestionBundle = {
+      ...SAMPLE_BUNDLE,
+      reports: [
+        {
+          month: 1,
+          yearHint: 2026,
+          filename: '月度工作总结模板-陈实-1月.xlsx',
+          employeeName: '陈实',
+          periodText: '传感与仪器中心员工月工作考评表\n2025年12月26日-2026年1月25日',
+          categoryActualDays: { 1: 15, 2: 0, 3: 0, 4: 0, 5: 0, 6: 9.5, 7: 2, 8: 2 },
+          categoryItemizedSumDays: { 1: 15, 2: null, 3: null, 4: null, 5: null, 6: 9.5, 7: 2, 8: 2 },
+          reportedTotalDays: 28.5,
+          computedCategorySumDays: 28.5,
+          hasFormulaOnTotal: true,
+          actualItems: [],
+          planItems: [],
+          projectRows: [],
+          ipRows: [],
+          anomalies: [],
+        },
+      ],
+    };
+
+    const { rerender } = render(
       <EmptyImportLanding
-        defaultYear={2026}
-        priorFileName={null}
         isProcessing={false}
+        bundle={bundleWithReport}
+        ledger={makeTestLedger()}
         onUploadMonthly={onUploadMonthly}
-        onUploadPriorDocx={vi.fn()}
-        onLoadDemoSample={vi.fn()}
-        onImportWorkspaceJson={vi.fn()}
+        onEnterWorkbench={onEnterWorkbench}
         onUploadError={onUploadError}
       />,
     );
@@ -368,35 +383,68 @@ describe('EmptyImportLanding (Focused Zero-Slop Import Screen)', () => {
     expect(onUploadError).toHaveBeenCalledWith(expect.stringContaining('超过 20 MB 大小上限'));
     expect(onUploadMonthly).not.toHaveBeenCalled();
 
-    // Open online entry and stage category 1 + enter category 6
-    fireEvent.click(screen.getByRole('button', { name: /在线录入单月工作/ }));
-    fireEvent.change(screen.getByLabelText('姓名'), { target: { value: '林远航' } });
-    fireEvent.change(screen.getByLabelText('业务类别'), { target: { value: '1' } });
-    fireEvent.change(screen.getByLabelText('投入天数'), { target: { value: '8' } });
-    fireEvent.change(screen.getByLabelText(/本月工作内容/), {
-      target: { value: '【24工业MEMS】完成可靠性试验数据分析 - 8' },
+    // Original dropzone is replaced in-place by pure 3x4 calendar (zero tables!)
+    expect(screen.queryByText('上传个人月工作考评表')).toBeNull();
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.getByText('陈实 · 2026 年度')).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toBe('已上传 10 / 12 个月（缺 11 月、12 月）');
+
+    // Hovering Month 1 opens minimal file info tooltip; leaving cell briefly does NOT close it immediately (hover-intent grace)
+    const m1Cell = screen.getByLabelText('1 月已上传，工作量 28.5 天');
+    fireEvent.mouseEnter(m1Cell.parentElement!);
+    const tooltip = screen.getByRole('tooltip', { name: '1 月文件信息' });
+    expect(tooltip.textContent).toContain('月度工作总结模板-陈实-1月.xlsx');
+    expect(tooltip.textContent).toContain('2025年12月26日-2026年1月25日');
+    expect(tooltip.textContent).toContain('工作量 28.5 天');
+
+    fireEvent.mouseLeave(m1Cell.parentElement!);
+    // Moving mouse onto tooltip within 240ms cancels close timer so tooltip stays visible
+    fireEvent.mouseEnter(tooltip);
+    await new Promise((r) => setTimeout(r, 260));
+    expect(screen.getByRole('tooltip', { name: '1 月文件信息' })).toBeTruthy();
+
+    // Leaving tooltip closes it cleanly after grace delay
+    fireEvent.mouseLeave(tooltip);
+    await waitFor(() => {
+      expect(screen.queryByRole('tooltip', { name: '1 月文件信息' })).toBeNull();
     });
-    fireEvent.click(screen.getByRole('button', { name: '暂存并续添他类' }));
 
-    expect(screen.getByText('纵向项目执行 · 8 天')).toBeTruthy();
+    // Incomplete confirmation modal: 返回补传 vs 确认生成
+    expect(screen.getByRole('button', { name: '继续添加文件' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '汇总生成年度考核表' }));
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.textContent).toContain('目前共上传 10 个月工作总结，尚缺 11 月、12 月');
+    fireEvent.click(within(dialog).getByRole('button', { name: '返回补传' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(onEnterWorkbench).not.toHaveBeenCalled();
 
-    fireEvent.change(screen.getByLabelText('业务类别'), { target: { value: '6' } });
-    fireEvent.change(screen.getByLabelText('投入天数'), { target: { value: '12' } });
-    fireEvent.change(screen.getByLabelText(/本月工作内容/), {
-      target: { value: '传感器可靠性数据平台 v1.3 联调上线 - 12' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: /纳入 11 月记录并进入工作台/ }));
+    fireEvent.click(screen.getByRole('button', { name: '汇总生成年度考核表' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '确认生成' }));
+    expect(onEnterWorkbench).toHaveBeenCalledTimes(1);
 
-    await waitFor(() => expect(onUploadMonthly).toHaveBeenCalledTimes(1));
-    const submittedFiles = onUploadMonthly.mock.calls[0][0] as MonthlyFileInput[];
-    expect(submittedFiles.length).toBe(1);
+    // Rerender with full 12/12 months covered -> shows complete status, hides 继续添加文件, and shows full-year modal copy
+    const completeBundle: IngestionBundle = {
+      ...SAMPLE_BUNDLE,
+      coveredMonths: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+      missingMonths: [],
+    };
+    rerender(
+      <EmptyImportLanding
+        isProcessing={false}
+        bundle={completeBundle}
+        ledger={makeTestLedger(240)}
+        onUploadMonthly={onUploadMonthly}
+        onEnterWorkbench={onEnterWorkbench}
+      />,
+    );
+    expect(screen.getByRole('status').textContent).toBe('全年 12 个月已收齐');
+    expect(screen.queryByRole('button', { name: '继续添加文件' })).toBeNull();
 
-    const parsedBundle = await ingestMonthlyFiles(submittedFiles, 2026);
-    expect(parsedBundle.employeeName).toBe('林远航');
-    expect(parsedBundle.coveredMonths).toEqual([11]);
-    expect(parsedBundle.reports[0].categoryActualDays[1]).toBe(8);
-    expect(parsedBundle.reports[0].categoryActualDays[6]).toBe(12);
-    expect(parsedBundle.reports[0].computedCategorySumDays).toBe(20);
+    fireEvent.click(screen.getByRole('button', { name: '汇总生成年度考核表' }));
+    const fullDialog = screen.getByRole('dialog');
+    expect(fullDialog.textContent).toContain('已收齐 2026 年全年 12 个月工作总结（陈实，累计工作量 240 天），确认生成？');
+    fireEvent.click(within(fullDialog).getByRole('button', { name: '取消' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
   it('captures guard token synchronously before async file read and aborts upload if guard invalidates ([P1-C])', async () => {
@@ -407,13 +455,8 @@ describe('EmptyImportLanding (Focused Zero-Slop Import Screen)', () => {
 
     render(
       <EmptyImportLanding
-        defaultYear={2026}
-        priorFileName={null}
         isProcessing={false}
         onUploadMonthly={onUploadMonthly}
-        onUploadPriorDocx={vi.fn()}
-        onLoadDemoSample={vi.fn()}
-        onImportWorkspaceJson={vi.fn()}
         onCaptureGuardToken={onCaptureGuardToken}
         onIsGuardTokenValid={onIsGuardTokenValid}
       />,

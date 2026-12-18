@@ -90,7 +90,7 @@ export function AppHeader(props: AppHeaderProps): JSX.Element {
         </div>
 
         <div className="itei-header-title-wrap">
-          <h1 className="itei-header-title">年度总结工作台</h1>
+          <h1 className="itei-header-title">年度工作总结</h1>
         </div>
 
         <div className="itei-header-spacer" />

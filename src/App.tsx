@@ -26,6 +26,7 @@ import {
   type UserMetaSupplement,
 } from './core/contract';
 import {
+  disambiguateBatchReportMonths,
   hasExplicitReportYear,
   isPlaceholderEmployeeName,
   parseMonthlyWorkbook,
@@ -693,6 +694,7 @@ export function App(): JSX.Element {
     Record<number, PersistedMonthInlineDraft>
   >({});
   const [ledger, setLedger] = useState<CanonicalAnnualLedger | null>(null);
+  const [hasEnteredWorkbench, setHasEnteredWorkbench] = useState<boolean>(false);
 
   const [viewer, setViewer] = useState<AppHeaderViewer | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -710,6 +712,8 @@ export function App(): JSX.Element {
   const isExplicitlyUnauthenticatedRef = useRef<boolean>(false);
   const activePartitionKeyRef = useRef<string | null>(null);
   const activeDraftsByMonthRef = useRef<Record<number, PersistedMonthInlineDraft>>({});
+  const hasEnteredWorkbenchRef = useRef<boolean>(false);
+  hasEnteredWorkbenchRef.current = hasEnteredWorkbench;
   const isApplyingHydrationRef = useRef<boolean>(false);
   const isProcessingRef = useRef<boolean>(false);
   const lastSavedAtRef = useRef<number>(0);
@@ -866,6 +870,8 @@ export function App(): JSX.Element {
     setActiveDraftsByMonth({});
     setLandingDraftsByMonth({});
     setLedger(null);
+    hasEnteredWorkbenchRef.current = false;
+    setHasEnteredWorkbench(false);
     setSidebarTab('data');
     setCanvasView('word');
     setIsExportOpen(false);
@@ -1199,6 +1205,9 @@ export function App(): JSX.Element {
                 persisted.activePartitionKey && restoredPartitions[persisted.activePartitionKey]
                   ? persisted.activePartitionKey
                   : restoredKeys[0];
+              const nextEntered = persisted.hasEnteredWorkbench ?? true;
+              hasEnteredWorkbenchRef.current = nextEntered;
+              setHasEnteredWorkbench(nextEntered);
               setPartitionsByKey(restoredPartitions);
               applyPartitionToActiveState(restoredPartitions[chosenKey]);
             }
@@ -1268,6 +1277,9 @@ export function App(): JSX.Element {
                 persisted.activePartitionKey && restoredPartitions[persisted.activePartitionKey]
                   ? persisted.activePartitionKey
                   : restoredKeys[0];
+              const nextEntered = persisted.hasEnteredWorkbench ?? true;
+              hasEnteredWorkbenchRef.current = nextEntered;
+              setHasEnteredWorkbench(nextEntered);
               setPartitionsByKey(restoredPartitions);
               applyPartitionToActiveState(restoredPartitions[chosenKey]);
               setLandingDraftsByMonth(restoredLandingDrafts);
@@ -1287,11 +1299,13 @@ export function App(): JSX.Element {
     partitionsByKey: Record<string, SavedPartitionWorkspace>;
     activeSnapshot: SavedPartitionWorkspace | null;
     landingDraftsByMonth: Record<number, PersistedMonthInlineDraft>;
+    hasEnteredWorkbench: boolean;
   }>({
     activePartitionKey: null,
     partitionsByKey: {},
     activeSnapshot: null,
     landingDraftsByMonth: {},
+    hasEnteredWorkbench: false,
   });
 
   const activeWorkspaceSnapshotForRefs = snapshotCurrentActiveWorkspace();
@@ -1301,6 +1315,7 @@ export function App(): JSX.Element {
     partitionsByKey,
     activeSnapshot: activeWorkspaceSnapshotForRefs,
     landingDraftsByMonth,
+    hasEnteredWorkbench,
   };
 
   liveUploadContextRef.current = {
@@ -1371,6 +1386,7 @@ export function App(): JSX.Element {
         activePartitionKey: snap.activePartitionKey,
         partitionsByKey: persistedMap,
         landingDraftsByMonth: snap.landingDraftsByMonth,
+        hasEnteredWorkbench: snap.hasEnteredWorkbench,
         updatedAt: now,
       };
       lastSavedAtRef.current = now;
@@ -1415,6 +1431,7 @@ export function App(): JSX.Element {
     segmentOverrides,
     activeDraftsByMonth,
     landingDraftsByMonth,
+    hasEnteredWorkbench,
     ledger,
   ]);
 
@@ -1706,9 +1723,21 @@ export function App(): JSX.Element {
           };
 
           const existingActiveReports = ctx.bundle?.reports ?? ctx.seedReports;
-          for (const rep of existingActiveReports) {
-            registerPair(rep, ctx.filesByMonth[rep.month]);
-          }
+          const pairedEntries: Array<{ report: MonthlyReportParsed; file?: MonthlyFileInput }> = [
+            ...existingActiveReports.map((rep) => ({
+              report: rep,
+              file: ctx.filesByMonth[rep.month],
+            })),
+            ...incomingReports.map((rep, idx) => ({
+              report: rep,
+              file: incoming[idx],
+            })),
+          ];
+
+          const combined = disambiguateBatchReportMonths(pairedEntries.map((entry) => entry.report));
+          combined.forEach((rep, idx) => {
+            registerPair(rep, pairedEntries[idx].file);
+          });
 
           const pinnedYears = new Map<MonthlyReportParsed, number>();
           const pinnedEmployees = new Map<MonthlyReportParsed, string>();
@@ -1719,7 +1748,8 @@ export function App(): JSX.Element {
               existingActiveReports.some((r) => hasExplicitReportYear(r)));
 
           if (existingHasCommittedYear && activeSnapshot) {
-            for (const rep of existingActiveReports) {
+            for (let i = 0; i < existingActiveReports.length; i += 1) {
+              const rep = combined[i];
               pinnedYears.set(rep, activeSnapshot.year);
               if (!isPlaceholderEmployeeName(activeSnapshot.employeeName)) {
                 pinnedEmployees.set(rep, activeSnapshot.employeeName);
@@ -1727,7 +1757,6 @@ export function App(): JSX.Element {
             }
           }
 
-          const combined = [...existingActiveReports, ...incomingReports];
           const partitions = partitionReportsByEmployeeYear(combined, {
             fallbackEmployeeName: ctx.meta.employeeName,
             fallbackYear: ctx.yearLocked
@@ -1743,7 +1772,7 @@ export function App(): JSX.Element {
             return;
           }
 
-          const lastIncoming = incomingReports[incomingReports.length - 1];
+          const lastIncoming = combined[combined.length - 1];
           const targetPartition =
             partitions.find((p) =>
               p.reports.some(
@@ -1922,7 +1951,7 @@ export function App(): JSX.Element {
             setToastMessage(priorConflictNotice);
           } else if (splitOccurred) {
             setToastMessage('检测到不同人员或年度的月报，已按姓名与年度自动分仓隔离。');
-          } else {
+          } else if (hasEnteredWorkbenchRef.current) {
             const totalLoadedMonths =
               nextActiveWs.bundle?.reports.length ??
               nextActiveWs.monthlyFiles.length + nextActiveWs.seedReports.length;
@@ -2085,6 +2114,8 @@ export function App(): JSX.Element {
         cleanContext: true,
       });
       if (ok && workspaceEpochRef.current === reqEpoch) {
+        hasEnteredWorkbenchRef.current = true;
+        setHasEnteredWorkbench(true);
         setCanvasView('word');
         setSidebarTab('data');
         setToastMessage('已载入 1–10 月示例数据，可在左侧核对工时或在右侧直接审阅导出。');
@@ -2616,6 +2647,8 @@ export function App(): JSX.Element {
         accountEpochRef.current += 1;
         userMutationSeqRef.current += 1;
         clearWorkspaceStateInternal();
+        hasEnteredWorkbenchRef.current = true;
+        setHasEnteredWorkbench(true);
         applyPartitionToActiveState(restoredWs);
         setPartitionsByKey({ [partKey]: restoredWs });
         setCanvasView('word');
@@ -3043,16 +3076,28 @@ export function App(): JSX.Element {
     }
   }, [ledger, baseFileStem]);
 
+  const handleEnterWorkbench = useCallback(() => {
+    if (!ledger) return;
+    userMutationSeqRef.current += 1;
+    hasEnteredWorkbenchRef.current = true;
+    setHasEnteredWorkbench(true);
+    setErrorMessage(null);
+  }, [ledger]);
+
+  const showWorkbench = Boolean(ledger && hasEnteredWorkbench);
+
   return (
     <div className="itei-app-shell">
       <AppHeader
-        ledger={ledger}
+        ledger={showWorkbench ? ledger : null}
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         llmStatus={llmStatus}
-        onTriggerLlmEnhance={llmStatus === 'ready' ? handleTriggerLlmEnhance : undefined}
-        onExportWorkspaceJson={handleExportWorkspaceJson}
-        isExportOpen={isExportOpen}
+        onTriggerLlmEnhance={
+          showWorkbench && llmStatus === 'ready' ? handleTriggerLlmEnhance : undefined
+        }
+        onExportWorkspaceJson={showWorkbench ? handleExportWorkspaceJson : undefined}
+        isExportOpen={showWorkbench && isExportOpen}
         onToggleExport={() => setIsExportOpen((v) => !v)}
         onExportXlsx={handleExportXlsx}
         onExportCleanDocx={handleExportCleanDocx}
@@ -3097,18 +3142,14 @@ export function App(): JSX.Element {
         </div>
       ) : null}
 
-      {!ledger ? (
+      {!ledger || !hasEnteredWorkbench ? (
         <EmptyImportLanding
-          defaultYear={meta.year}
-          priorFileName={priorFileName}
           isProcessing={isProcessing}
+          bundle={bundle}
+          ledger={ledger}
           onUploadMonthly={(files, token) => void handleUploadMonthly(files, token)}
-          onUploadPriorDocx={(name, buf, token) => void handleUploadPriorDocx(name, buf, token)}
-          onLoadDemoSample={() => void handleLoadDemoSample()}
-          onImportWorkspaceJson={handleImportWorkspaceJson}
+          onEnterWorkbench={handleEnterWorkbench}
           onUploadError={(msg) => setErrorMessage(msg)}
-          draftsByMonth={landingDraftsByMonth}
-          onChangeDraftsByMonth={updateLandingDraftsByMonth}
           onCaptureGuardToken={captureGuardToken}
           onIsGuardTokenValid={isGuardTokenValid}
         />
@@ -3234,8 +3275,9 @@ export function App(): JSX.Element {
       <footer className="itei-footer">
         <span className="itei-footer-deco" aria-hidden="true" />
         <span className="itei-footer-item">{meta.year} 年度</span>
-        <span className="itei-footer-item">机械工业仪器仪表综合技术经济研究所（ITEI）</span>
-        <span className="itei-footer-item itei-footer-right">本地浏览器安全处理</span>
+        <span className="itei-footer-item itei-footer-center">
+          机械工业仪器仪表综合技术经济研究所（ITEI）
+        </span>
       </footer>
     </div>
   );

@@ -220,7 +220,13 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
     }
     const guardToken = onCaptureGuardToken?.();
     const loaded: MonthlyFileInput[] = await Promise.all(
-      selected.map(async (f) => ({ filename: f.name, buffer: await readFileBytes(f) })),
+      selected.map(async (f) => ({
+        filename: f.name,
+        buffer: await readFileBytes(f),
+        ...(typeof f.lastModified === 'number' && f.lastModified > 0
+          ? { lastModified: f.lastModified }
+          : {}),
+      })),
     );
     if (onIsGuardTokenValid && !onIsGuardTokenValid(guardToken)) return;
     if (guardToken !== undefined) {

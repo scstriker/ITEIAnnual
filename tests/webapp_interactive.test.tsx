@@ -246,7 +246,117 @@ async function makeCustomWorkbookFile(params: {
   });
 }
 
+async function loadBuiltinDemoAsFiles(): Promise<File[]> {
+  const inputs = await loadBuiltinDemoMonthlyFiles();
+  return inputs.map(
+    (item) =>
+      new File([new Uint8Array(item.buffer)], item.filename, {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }),
+  );
+}
+
+async function uploadOnLandingAndEnter(files: File[]): Promise<void> {
+  fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
+    target: { files },
+  });
+  const generateBtn = await screen.findByRole('button', { name: '汇总生成年度考核表' });
+  fireEvent.click(generateBtn);
+  const confirmBtn = await screen.findByRole('button', { name: '确认生成' });
+  fireEvent.click(confirmBtn);
+}
+
 describe('Interactive Single-Page Workbench Flows', () => {
+  it('supports minimal upload, in-place 3x4 calendar with hover file info preview, supplementing unnamed timestamp-lagged files, and confirmation modal before entering workbench', async () => {
+    const augSavedForJuly = await makeCustomWorkbookFile({
+      filename: '员工月工作考评表_无月份名A.xlsx',
+      periodHeader: '传感与仪器中心员工月工作考评表',
+      employeeName: '林远航',
+      entries: {
+        1: { content: '【24工业MEMS】完成高温老化阶段试验 - 11', days: 11 },
+      },
+    });
+    const fileJuly = new File([await augSavedForJuly.arrayBuffer()], augSavedForJuly.name, {
+      type: augSavedForJuly.type,
+      lastModified: Date.parse('2026-08-14T10:20:00+08:00'),
+    });
+
+    const sepSavedForAug = await makeCustomWorkbookFile({
+      filename: '员工月工作考评表_无月份名B.xlsx',
+      periodHeader: '传感与仪器中心员工月工作考评表',
+      employeeName: '林远航',
+      entries: {
+        1: { content: '【24工业MEMS】完成寿命退化曲线建模 - 13', days: 13 },
+      },
+    });
+    const fileAug = new File([await sepSavedForAug.arrayBuffer()], sepSavedForAug.name, {
+      type: sepSavedForAug.type,
+      lastModified: Date.parse('2026-09-09T15:10:00+08:00'),
+    });
+
+    render(<App />);
+
+    // 1. Header & Footer have clean institutional copy; landing has strictly ONE button
+    expect(screen.getByText('年度工作总结')).toBeTruthy();
+    expect(document.body.textContent).not.toContain('本地浏览器安全处理');
+    const landingMain = screen.getByRole('main', { name: '上传月度工作总结' });
+    expect(within(landingMain).getAllByRole('button').length).toBe(1);
+    expect(within(landingMain).getByRole('button', { name: '从电脑选择文件' })).toBeTruthy();
+
+    // 2. Upload 2 unnamed files -> dropzone transforms into pure 3x4 calendar (no table), inferring 7月 & 8月
+    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
+      target: { files: [fileJuly, fileAug] },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('已上传 2 / 12 个月（尚缺 10 个月）')).toBeTruthy();
+    });
+    expect(screen.queryByText('上传个人月工作考评表')).toBeNull();
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.queryByLabelText('仪综所年度考核表正文')).toBeNull();
+
+    // Hovering 7月 cell pops up minimal file info preview
+    const julyCell = screen.getByLabelText('7 月已上传，工作量 11 天');
+    fireEvent.mouseEnter(julyCell.parentElement!);
+    const pop = screen.getByRole('tooltip', { name: '7 月文件信息' });
+    expect(pop.textContent).toContain('员工月工作考评表_无月份名A.xlsx');
+    expect(pop.textContent).toContain('工作量 11 天');
+
+    // 3. Supplement a 3rd unnamed file (saved Oct 12 -> 9月)
+    const octSavedForSep = await makeCustomWorkbookFile({
+      filename: '员工月工作考评表_无月份名C.xlsx',
+      periodHeader: '传感与仪器中心员工月工作考评表',
+      employeeName: '林远航',
+      entries: {
+        6: { content: '传感器可靠性数据平台 v1.3 联调上线 - 9', days: 9 },
+      },
+    });
+    const fileSep = new File([await octSavedForSep.arrayBuffer()], octSavedForSep.name, {
+      type: octSavedForSep.type,
+      lastModified: Date.parse('2026-10-12T11:00:00+08:00'),
+    });
+
+    expect(screen.getByRole('button', { name: '继续添加文件' })).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
+      target: { files: [fileSep] },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('已上传 3 / 12 个月（尚缺 9 个月）')).toBeTruthy();
+    });
+
+    // 4. Click 汇总生成年度考核表 -> opens confirmation modal first -> click 确认生成 to enter workbench
+    fireEvent.click(screen.getByRole('button', { name: '汇总生成年度考核表' }));
+    const confirmModal = screen.getByRole('dialog');
+    expect(confirmModal.textContent).toContain('目前共上传 3 个月工作总结');
+    fireEvent.click(within(confirmModal).getByRole('button', { name: '确认生成' }));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText('仪综所年度考核表正文')).toBeTruthy();
+      expect(screen.getByText('3/12')).toBeTruthy();
+      expect(screen.getByText(/核定 33 天/)).toBeTruthy();
+    });
+  });
   it('compiles online pasted monthly records into a standard XLSX buffer that parses cleanly through ingestMonthlyFiles', async () => {
     const fileInput = await buildMonthlyWorkbookFromOnlineDraft({
       year: 2026,
@@ -265,12 +375,12 @@ describe('Interactive Single-Page Workbench Flows', () => {
     expect(bundle.reports[0].actualItems.length).toBe(2);
   });
 
-  it('loads demo sample directly into single-page workbench, switches canvas & sidebar tabs, and toggles dark theme', async () => {
+  it('batch-uploads 1-10 monthly reports on landing page, enters single-page workbench, switches canvas & sidebar tabs, and toggles dark theme', async () => {
+    const demoFileList = await loadBuiltinDemoAsFiles();
     render(<App />);
 
-    expect(screen.getByText('一、导入月度工作总结')).toBeDefined();
-    const demoBtn = screen.getByRole('button', { name: /载入示例数据/ });
-    fireEvent.click(demoBtn);
+    expect(screen.getByText('一、上传月度工作总结')).toBeDefined();
+    await uploadOnLandingAndEnter(demoFileList);
 
     await waitFor(() => {
       expect(screen.getByLabelText('仪综所年度考核表正文')).toBeDefined();
@@ -307,7 +417,15 @@ describe('Interactive Single-Page Workbench Flows', () => {
 
     render(<App />);
 
-    const snapshotInput = screen.getByLabelText('选择进度快照 .json 文件');
+    const seedXlsx = await makeCustomWorkbookFile({
+      filename: '2026年1月_占位.xlsx',
+      periodHeader: '2026年1月工作考评表',
+      employeeName: '林远航',
+      entries: { 6: { content: '初始化工作区占位记录 - 2', days: 2 } },
+    });
+    await uploadOnLandingAndEnter([seedXlsx]);
+
+    const snapshotInput = await screen.findByLabelText('恢复工作区快照 .json');
     const snapFile = new File([v2SnapshotJson], '林远航_2026_工作台快照.json', {
       type: 'application/json',
     });
@@ -382,8 +500,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
 
     render(<App />);
 
-    const xlsxInput = screen.getByLabelText('选择月度考评表 .xlsx 文件');
-    fireEvent.change(xlsxInput, { target: { files: [file7, file8Misnamed] } });
+    await uploadOnLandingAndEnter([file7, file8Misnamed]);
 
     await waitFor(() => {
       expect(screen.getByText('2/12')).toBeTruthy();
@@ -419,6 +536,8 @@ describe('Interactive Single-Page Workbench Flows', () => {
         screen.getByText('检测到不同人员或年度的月报，已按姓名与年度自动分仓隔离。'),
       ).toBeTruthy();
     });
+    fireEvent.click(screen.getByRole('button', { name: '汇总生成年度考核表' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '确认生成' }));
 
     const switcher = screen.getByLabelText('切换人员与年度工作区') as HTMLSelectElement;
     expect(switcher.options.length).toBe(2);
@@ -460,6 +579,8 @@ describe('Interactive Single-Page Workbench Flows', () => {
       },
     });
     fireEvent.change(landingXlsxInput, { target: { files: [fileA] } });
+    fireEvent.click(await screen.findByRole('button', { name: '汇总生成年度考核表' }));
+    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: '确认生成' }));
 
     await waitFor(() => {
       expect(screen.getByLabelText('仪综所年度考核表正文')).toBeTruthy();
@@ -480,7 +601,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
     // Reset workspace completely
     fireEvent.click(screen.getByRole('button', { name: /清空重来/ }));
     await waitFor(() => {
-      expect(screen.getByText('一、导入月度工作总结')).toBeTruthy();
+      expect(screen.getByText('一、上传月度工作总结')).toBeTruthy();
     });
 
     // Upload a nameless workbook: previous Employee A's name, jobTitle, and attachment must NOT leak
@@ -492,9 +613,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
         6: { content: '实验室标准源例行巡检 - 10', days: 10 },
       },
     });
-    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
-      target: { files: [namelessFile] },
-    });
+    await uploadOnLandingAndEnter([namelessFile]);
 
     await waitFor(() => {
       expect(screen.getByLabelText('仪综所年度考核表正文')).toBeTruthy();
@@ -505,8 +624,9 @@ describe('Interactive Single-Page Workbench Flows', () => {
   });
 
   it('preserves manual text edits in AssessmentWordView across subsequent sidebar jobTitle and arbitration updates (Link-P1-03)', async () => {
+    const demoFileList = await loadBuiltinDemoAsFiles();
     render(<App />);
-    fireEvent.click(screen.getByRole('button', { name: /载入示例数据/ }));
+    await uploadOnLandingAndEnter(demoFileList);
 
     await waitFor(() => {
       expect(screen.getByLabelText('仪综所年度考核表正文')).toBeTruthy();
@@ -629,9 +749,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
       employeeName: '林远航',
       entries: { 6: { content: '智能监控门户权限联调 - 10', days: 10 } },
     });
-    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
-      target: { files: [f1, f2] },
-    });
+    await uploadOnLandingAndEnter([f1, f2]);
 
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /智能润色/ })).toBeTruthy();
@@ -668,7 +786,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
 
     await waitFor(() => {
       expect(screen.getByLabelText('当前已登录账号').textContent).toBe('周明轩');
-      expect(screen.getByText('一、导入月度工作总结')).toBeTruthy();
+      expect(screen.getByText('一、上传月度工作总结')).toBeTruthy();
     });
   });
 
@@ -684,9 +802,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
         1: { content: '【24工业MEMS】传感器老化测试 - 14', days: 14 },
       },
     });
-    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
-      target: { files: [fileA] },
-    });
+    await uploadOnLandingAndEnter([fileA]);
     await waitFor(() => {
       expect(screen.getByLabelText('仪综所年度考核表正文')).toBeTruthy();
     });
@@ -727,7 +843,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
     // Delete the ONLY monthly report of Employee A -> returns to clean landing screen
     fireEvent.click(screen.getByRole('button', { name: '移除文件 2026年3月_林远航.xlsx' }));
     await waitFor(() => {
-      expect(screen.getByText('一、导入月度工作总结')).toBeTruthy();
+      expect(screen.getByText('一、上传月度工作总结')).toBeTruthy();
     });
     expect(screen.queryByText(/上年基线：林远航2025考核表/)).toBeNull();
 
@@ -740,9 +856,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
         7: { content: '《工业总线一致性测试规范》草案编制 - 16', days: 16 },
       },
     });
-    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
-      target: { files: [fileB] },
-    });
+    await uploadOnLandingAndEnter([fileB]);
     await waitFor(() => {
       expect(screen.getByText(/周明轩 · 2026 年度 · 1 个月 · 核定 16 天/)).toBeTruthy();
     });
@@ -754,24 +868,10 @@ describe('Interactive Single-Page Workbench Flows', () => {
     expect(screen.queryByLabelText('移除附件 林远航附图.png')).toBeNull();
     expect(screen.queryByText(/上年考核表基线/)).toBeNull();
 
-    // Reset and test Half 2: attaching 张三's priorDocx on landing screen first, then uploading 李四's monthly xlsx
+    // Reset and test Half 2: uploading 李四's monthly xlsx and rejecting mismatched 张三 priorDocx in workbench
     fireEvent.click(screen.getByRole('button', { name: /清空重来/ }));
     await waitFor(() => {
-      expect(screen.getByText('一、导入月度工作总结')).toBeTruthy();
-    });
-
-    const priorZhang = await makeSyntheticPriorDocxFile({
-      filename: '张三2025考核表.docx',
-      year: 2025,
-      employeeName: '张三',
-      goalsOverview: '围绕方向，聚焦“张三2025专属重点目标不可混入李四”开展工作。',
-      suggestionsSample: '张三2025专属意见建议不可混入李四。',
-    });
-    fireEvent.change(screen.getByLabelText(/选择上年考核表 \.docx 文件/), {
-      target: { files: [priorZhang] },
-    });
-    await waitFor(() => {
-      expect(screen.getByText(/上年基线：张三2025考核表\.docx/)).toBeTruthy();
+      expect(screen.getByText('一、上传月度工作总结')).toBeTruthy();
     });
 
     const fileLi = await makeCustomWorkbookFile({
@@ -782,14 +882,23 @@ describe('Interactive Single-Page Workbench Flows', () => {
         6: { content: '智能传感器计量校准台账升级 - 15', days: 15 },
       },
     });
-    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
-      target: { files: [fileLi] },
+    await uploadOnLandingAndEnter([fileLi]);
+
+    const priorZhang = await makeSyntheticPriorDocxFile({
+      filename: '张三2025考核表.docx',
+      year: 2025,
+      employeeName: '张三',
+      goalsOverview: '围绕方向，聚焦“张三2025专属重点目标不可混入李四”开展工作。',
+      suggestionsSample: '张三2025专属意见建议不可混入李四。',
+    });
+    fireEvent.change(screen.getByLabelText('选择上年考核表 .docx 基线文件'), {
+      target: { files: [priorZhang] },
     });
 
     await waitFor(() => {
       expect(
-        screen.getByText(/检测到上年度考核表（张三）与导入月报人员（李四）不一致，已自动隔离上年基线。/),
-      ).toBeTruthy();
+        screen.getByRole('alert').textContent,
+      ).toContain('与当前工作区人员「李四」不一致，已拒绝混入');
     });
     const liText = screen.getByLabelText('仪综所年度考核表正文').textContent ?? '';
     expect(liText).not.toContain('张三2025专属重点目标不可混入李四');
@@ -811,9 +920,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
     });
 
     render(<App />);
-    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
-      target: { files: [fileAlice, fileBob] },
-    });
+    await uploadOnLandingAndEnter([fileAlice, fileBob]);
 
     const switcher = (await screen.findByLabelText('切换人员与年度工作区')) as HTMLSelectElement;
     fireEvent.change(switcher, { target: { value: '林远航::2026' } });
@@ -921,7 +1028,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
     resolveSlowRead(realArrayBuffer);
     await new Promise((r) => setTimeout(r, 80));
 
-    expect(screen.getByText('一、导入月度工作总结')).toBeTruthy();
+    expect(screen.getByText('一、上传月度工作总结')).toBeTruthy();
     expect(screen.queryByLabelText('仪综所年度考核表正文')).toBeNull();
     expect(document.body.textContent).not.toContain('AccountA绝密课题内容');
   });
@@ -945,9 +1052,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
     });
 
     render(<App />);
-    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
-      target: { files: [fileMonth3] },
-    });
+    await uploadOnLandingAndEnter([fileMonth3]);
 
     await waitFor(() => {
       expect(screen.getByLabelText('仪综所年度考核表正文')).toBeTruthy();
@@ -1054,9 +1159,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
       employeeName: '林远航',
       entries: { 6: { content: '传感器可靠性数据底座自动持久化验证 - 17', days: 17 } },
     });
-    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
-      target: { files: [fileAlice] },
-    });
+    await uploadOnLandingAndEnter([fileAlice]);
     await waitFor(() => {
       expect(screen.getByLabelText('仪综所年度考核表正文')).toBeTruthy();
     });
@@ -1079,7 +1182,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
       expect(screen.getByLabelText('当前已登录账号').textContent).toBe('周明轩');
     });
     await new Promise((r) => setTimeout(r, 30));
-    expect(screen.getByText('一、导入月度工作总结')).toBeTruthy();
+    expect(screen.getByText('一、上传月度工作总结')).toBeTruthy();
     expect(document.body.textContent).not.toContain('Alice账号IndexedDB持久化专属自评。');
     bobMount.unmount();
 
@@ -1107,7 +1210,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
       expect(screen.getByLabelText('当前已登录账号').textContent).toBe('林远航');
     });
     await new Promise((r) => setTimeout(r, 30));
-    expect(screen.getByText('一、导入月度工作总结')).toBeTruthy();
+    expect(screen.getByText('一、上传月度工作总结')).toBeTruthy();
   });
 
   it('[P2-F] exports and restores priorBaseline, llmDisambigPatch, llmSynthPatch, and draftsByMonth in v2 JSON snapshot and preserves them across Month 11 append', async () => {
@@ -1170,9 +1273,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
         employeeName: '林远航',
         entries: { 1: { content: '【24工业MEMS】3月可靠性试验执行 - 14', days: 14 } },
       });
-      fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
-        target: { files: [fileM3] },
-      });
+      await uploadOnLandingAndEnter([fileM3]);
       await waitFor(() => {
         expect(screen.getByLabelText('仪综所年度考核表正文')).toBeTruthy();
       });
@@ -1224,16 +1325,24 @@ describe('Interactive Single-Page Workbench Flows', () => {
 
       firstApp.unmount();
 
-      // Mount a brand-new <App />, import the snapshot, and append Month 11
+      // Mount a brand-new <App />, enter workbench, import the snapshot, and append Month 11
       render(<App />);
       await waitFor(() => {
         expect(screen.getByLabelText('当前已登录账号').textContent).toBe('林远航');
       });
 
+      const seedXlsx = await makeCustomWorkbookFile({
+        filename: '2026年1月_恢复占位.xlsx',
+        periodHeader: '2026年1月工作考评表',
+        employeeName: '林远航',
+        entries: { 6: { content: '恢复快照前占位记录 - 2', days: 2 } },
+      });
+      await uploadOnLandingAndEnter([seedXlsx]);
+
       const snapFile = new File([snapshotJsonText], '林远航_2026_工作台快照.json', {
         type: 'application/json',
       });
-      fireEvent.change(screen.getByLabelText('选择进度快照 .json 文件'), {
+      fireEvent.change(screen.getByLabelText('恢复工作区快照 .json'), {
         target: { files: [snapFile] },
       });
 
@@ -1284,9 +1393,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
         6: { content: '(1) 传感器可靠性数据平台（SRDP）10月运维巡检 - 6', days: 6 },
       },
     });
-    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
-      target: { files: [fileM10] },
-    });
+    await uploadOnLandingAndEnter([fileM10]);
 
     await waitFor(() => {
       expect(screen.getByText(/核定 18 天/)).toBeTruthy();
@@ -1342,9 +1449,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
       entries: { 3: { content: '[2025年2月老横向传感器标定]：完成样机联调 - 11', days: 11 } },
     });
 
-    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
-      target: { files: [m1_2025, m2_yearless] },
-    });
+    await uploadOnLandingAndEnter([m1_2025, m2_yearless]);
 
     await waitFor(() => {
       expect(screen.getByText(/2025 年度 · 2 个月 · 核定 21 天/)).toBeTruthy();
@@ -1388,9 +1493,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
       employeeName: '林远航',
       entries: { 1: { content: '【24工业MEMS】1月大纲设计 - 10', days: 10 } },
     });
-    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
-      target: { files: [m1] },
-    });
+    await uploadOnLandingAndEnter([m1]);
 
     await waitFor(() => {
       expect(screen.getByText(/1 个月 · 核定 10 天/)).toBeTruthy();
@@ -1439,9 +1542,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
         employeeName: '林远航',
         entries: { 6: { content: '平台架构研发与测试 - 12', days: 12 } },
       });
-      fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
-        target: { files: [m1] },
-      });
+      await uploadOnLandingAndEnter([m1]);
       await waitFor(() => {
         expect(screen.getByText(/核定 12 天/)).toBeTruthy();
       });
@@ -1469,8 +1570,15 @@ describe('Interactive Single-Page Workbench Flows', () => {
       firstApp.unmount();
 
       render(<App />);
+      const seedForRestore = await makeCustomWorkbookFile({
+        filename: '2026年2月_占位.xlsx',
+        periodHeader: '2026年2月工作考评表',
+        employeeName: '林远航',
+        entries: { 6: { content: '恢复前占位 - 1', days: 1 } },
+      });
+      await uploadOnLandingAndEnter([seedForRestore]);
       const snapFile = new File([snapshotText], '带大图快照.json', { type: 'application/json' });
-      fireEvent.change(screen.getByLabelText('选择进度快照 .json 文件'), {
+      fireEvent.change(screen.getByLabelText('恢复工作区快照 .json'), {
         target: { files: [snapFile] },
       });
 
@@ -1523,6 +1631,14 @@ describe('Interactive Single-Page Workbench Flows', () => {
     });
 
     try {
+      const m7Input = await buildMonthlyWorkbookFromOnlineDraft({
+        year: 2026,
+        month: 7,
+        employeeName: '林远航',
+        entries: { 1: { content: '【24工业MEMS】跨标签页同步的首屏月报 - 12', days: 12 } },
+      });
+      const pipelineState = await runAnnualSynthesisPipeline({ monthlyFiles: [m7Input] });
+
       render(<App />);
       // Wait for initial local-offline hydration to settle
       await new Promise((r) => setTimeout(r, 30));
@@ -1530,16 +1646,34 @@ describe('Interactive Single-Page Workbench Flows', () => {
       const syncedState: PersistedAccountState = {
         schemaVersion: 1,
         accountScope: 'local-offline',
-        activePartitionKey: null,
-        partitionsByKey: {},
-        landingDraftsByMonth: {
-          11: {
-            catId: 1,
-            days: '8',
-            content: '',
-            stagedEntries: {
-              1: { content: '【24工业MEMS】跨标签页同步的首屏暂存草稿 - 8', days: 8 },
-            },
+        activePartitionKey: '林远航::2026',
+        hasEnteredWorkbench: false,
+        partitionsByKey: {
+          '林远航::2026': {
+            key: '林远航::2026',
+            label: '林远航 · 2026 年度',
+            employeeName: '林远航',
+            year: 2026,
+            yearLocked: false,
+            seedReports: [],
+            monthlyFiles: [m7Input],
+            filesByMonth: { 7: m7Input },
+            priorFileName: null,
+            priorBuffer: null,
+            priorBaseline: null,
+            meta: pipelineState.resolvedMeta,
+            bundle: pipelineState.bundle,
+            baseDisambiguation: pipelineState.disambiguation,
+            disambiguation: pipelineState.disambiguation,
+            selectedOptions: {},
+            userDisambigPatches: [],
+            llmDisambigPatch: null,
+            llmSynthPatch: null,
+            docFieldOverrides: {},
+            segmentOverrides: {},
+            draftsByMonth: {},
+            ledger: pipelineState.ledger,
+            updatedAt: Date.now() + 5000,
           },
         },
         updatedAt: Date.now() + 5000,
@@ -1555,11 +1689,12 @@ describe('Interactive Single-Page Workbench Flows', () => {
         senderId: 'other-tab-sender-id',
       });
 
-      // Open online entry on landing page: synced Month 11 staged draft MUST be visible!
-      fireEvent.click(screen.getByRole('button', { name: '在线录入单月工作' }));
+      // Stays on landing page and displays synced 3x4 calendar progress & 继续添加文件 button!
       await waitFor(() => {
-        expect(screen.getByText('纵向项目执行 · 8 天')).toBeTruthy();
+        expect(screen.getByText(/已上传 1 \/ 12 个月/)).toBeTruthy();
+        expect(screen.getByRole('button', { name: '继续添加文件' })).toBeTruthy();
       });
+      expect(screen.queryByLabelText('仪综所年度考核表正文')).toBeNull();
     } finally {
       Object.defineProperty(globalThis, 'BroadcastChannel', {
         configurable: true,
@@ -1578,9 +1713,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
       employeeName: '林远航',
       entries: { 1: { content: '【24工业MEMS】5月中期验证测试 - 13', days: 13 } },
     });
-    fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
-      target: { files: [fileM5] },
-    });
+    await uploadOnLandingAndEnter([fileM5]);
     await waitFor(() => {
       expect(screen.getByText(/核定 13 天/)).toBeTruthy();
     });
@@ -1632,8 +1765,17 @@ describe('Interactive Single-Page Workbench Flows', () => {
     });
 
     try {
+      const m1File = await makeCustomWorkbookFile({
+        filename: '2026年1月_林远航.xlsx',
+        periodHeader: '2026年1月工作考评表',
+        employeeName: '林远航',
+        entries: { 1: { content: '【24工业MEMS】1月大纲测试 - 10', days: 10 } },
+      });
+
       render(<App />);
       await new Promise((r) => setTimeout(r, 30));
+      await uploadOnLandingAndEnter([m1File]);
+      await new Promise((r) => setTimeout(r, 220));
 
       // Write stale empty state into IDB as if another tab saved it
       const remoteEmptyState: PersistedAccountState = {
@@ -1646,9 +1788,10 @@ describe('Interactive Single-Page Workbench Flows', () => {
       };
       await saveAccountWorkspaceState(remoteEmptyState);
 
-      // User starts typing a fresh local landing draft (now inside 180ms debounce window)
-      fireEvent.click(screen.getByRole('button', { name: '在线录入单月工作' }));
-      const textarea = screen.getByLabelText(/本月工作内容/) as HTMLTextAreaElement;
+      // User starts typing a fresh local inline Month 11 draft (now inside 180ms debounce window)
+      const monthGrid = screen.getByRole('list', { name: '全年月份覆盖状态' });
+      fireEvent.click(within(monthGrid).getByText('11 月'));
+      const textarea = screen.getByLabelText('补录工作内容') as HTMLTextAreaElement;
       fireEvent.change(textarea, {
         target: { value: '正在本地输入尚未落盘的草稿内容 - 6' },
       });
@@ -1663,7 +1806,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
       });
 
       await new Promise((r) => setTimeout(r, 40));
-      expect((screen.getByLabelText(/本月工作内容/) as HTMLTextAreaElement).value).toBe(
+      expect((screen.getByLabelText('补录工作内容') as HTMLTextAreaElement).value).toBe(
         '正在本地输入尚未落盘的草稿内容 - 6',
       );
     } finally {

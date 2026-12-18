@@ -591,28 +591,25 @@ textarea {
 }
 
 /* ==========================================================================
-   空态导入首屏（克制、平直、无卡片堆砌）
+   空态导入首屏与 3×4 年度月历面板（完整保留全部导入态样式）
    ========================================================================== */
 
 .itei-landing {
   flex: 1;
   width: 100%;
-  max-width: 820px;
+  max-width: 780px;
   margin: 0 auto;
-  padding: var(--space-7) var(--space-6) var(--space-7);
+  padding: var(--space-8) var(--space-6) var(--space-7);
 }
 
-.itei-landing-lead {
-  margin: 0 0 var(--space-5) 0;
-  color: var(--ink-muted);
-  font-size: 15px;
-  line-height: 24px;
+.itei-landing .itei-sec-h1 {
+  margin-bottom: var(--space-5);
 }
 
 .itei-dropzone {
   border: 1px dashed var(--brand-navy);
   background-color: var(--surface-sunken);
-  padding: var(--space-6) var(--space-5);
+  padding: var(--space-7) var(--space-5);
   text-align: center;
   cursor: pointer;
   transition: background-color 140ms ease-out, border-color 140ms ease-out;
@@ -626,65 +623,318 @@ textarea {
 
 .itei-dropzone-icon {
   color: var(--brand-navy);
-  margin-bottom: var(--space-2);
+  margin-bottom: var(--space-3);
 }
 
 .itei-dropzone-title {
-  margin: 0 0 var(--space-2) 0;
-  font-size: 16px;
-  line-height: 24px;
+  margin: 0 0 var(--space-5) 0;
+  font-size: 18px;
+  line-height: 26px;
   font-weight: 700;
   color: var(--ink);
-}
-
-.itei-dropzone-hint {
-  margin: 0 0 var(--space-5) 0;
-  font-size: 13px;
-  line-height: 20px;
-  color: var(--ink-muted);
 }
 
 .itei-dropzone-actions {
   display: flex;
   align-items: center;
   justify-content: center;
-  flex-wrap: wrap;
-  gap: var(--space-3);
 }
 
-.itei-landing-aux {
+.itei-calendar-panel {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background-color: var(--surface);
+  transition: border-color 140ms ease-out;
+}
+
+.itei-calendar-panel.is-dragover {
+  border-color: var(--brand-sky);
+}
+
+.itei-calendar-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: var(--space-3);
-  padding: var(--space-4) 0;
-  border-bottom: 1px solid var(--border);
-  margin-bottom: var(--space-5);
+  padding: var(--space-3) var(--space-5);
+  background-color: var(--surface-sunken);
+  border-bottom: var(--border-rule) solid var(--brand-sky);
 }
 
-.itei-landing-aux-group {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--space-3);
+.itei-calendar-who {
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 700;
+  color: var(--brand-navy);
 }
 
-.itei-landing-entry {
-  padding: var(--space-4) 0;
-  border-bottom: 1px solid var(--border);
-  margin-bottom: var(--space-5);
+.itei-calendar-status {
+  font-size: 14px;
+  line-height: 22px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
-.itei-landing-entry-grid {
+.itei-calendar-status.is-incomplete {
+  color: var(--warning);
+}
+
+.itei-calendar-status.is-complete {
+  color: var(--success);
+}
+
+.itei-calendar-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: var(--space-3);
-  margin-bottom: var(--space-3);
+  padding: var(--space-5);
 }
 
-.itei-landing-section {
+.itei-cal-slot {
+  position: relative;
+}
+
+.itei-cal-slot.is-hovered {
+  z-index: var(--z-dropdown);
+}
+
+.itei-cal-cell {
+  width: 100%;
+  min-height: 78px;
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-sm);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: space-between;
+  text-align: left;
+  transition: transform 160ms ease-out, box-shadow 160ms ease-out, border-color 160ms ease-out,
+    background-color 160ms ease-out;
+}
+
+.itei-cal-cell.is-filled {
+  background-color: var(--info-bg);
+  border: 1px solid var(--brand-navy);
+  cursor: default;
+}
+
+.itei-cal-slot:hover .itei-cal-cell.is-filled,
+.itei-cal-slot.is-hovered .itei-cal-cell.is-filled,
+.itei-cal-cell.is-filled:focus-visible {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-raised);
+  border-color: var(--brand-sky);
+}
+
+.itei-cal-cell.is-empty {
+  appearance: none;
+  background-color: var(--surface);
+  border: 1px dashed var(--border-strong);
+  cursor: pointer;
+}
+
+.itei-cal-cell.is-empty:hover:not(:disabled) {
+  background-color: var(--surface-sunken);
+  border-color: var(--brand-navy);
+  transform: translateY(-1px);
+}
+
+.itei-cal-cell.is-empty:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.itei-cal-month {
+  font-size: 16px;
+  line-height: 22px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.itei-cal-cell.is-filled .itei-cal-month {
+  color: var(--brand-navy);
+}
+
+.itei-cal-cell.is-empty .itei-cal-month {
+  color: var(--ink-muted);
+}
+
+.itei-cal-days {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.itei-cal-empty-text {
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--ink-muted);
+}
+
+@keyframes iteiPopoverFloatIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 4px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+@keyframes iteiPopoverFloatInEdge {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.itei-cal-popover {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  min-width: 220px;
+  max-width: 290px;
+  padding: var(--space-3) var(--space-4);
+  background-color: var(--surface-raised);
+  border: 1px solid var(--border-strong);
+  border-top: var(--border-rule) solid var(--brand-navy);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-raised);
+  z-index: var(--z-dropdown);
+  animation: iteiPopoverFloatIn 140ms ease-out;
+}
+
+.itei-cal-popover::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 14px;
+}
+
+.itei-cal-slot:nth-child(4n + 1) .itei-cal-popover {
+  left: 0;
+  transform: none;
+  animation: iteiPopoverFloatInEdge 140ms ease-out;
+}
+
+.itei-cal-slot:nth-child(4n) .itei-cal-popover {
+  right: 0;
+  left: auto;
+  transform: none;
+  animation: iteiPopoverFloatInEdge 140ms ease-out;
+}
+
+.itei-cal-pop-file {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 700;
+  color: var(--ink);
+  word-break: break-all;
+  margin-bottom: var(--space-1);
+}
+
+.itei-cal-pop-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.itei-cal-pop-days {
+  color: var(--brand-navy);
+  font-weight: 600;
+}
+
+.itei-landing-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--space-3);
   margin-top: var(--space-5);
+}
+
+/* 汇总生成前确认弹窗 */
+.itei-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background-color: rgba(11, 26, 43, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-5);
+  z-index: var(--z-modal);
+}
+
+.itei-modal {
+  width: 100%;
+  max-width: 480px;
+  background-color: var(--surface-raised);
+  border: 1px solid var(--border-strong);
+  border-top: 3px solid var(--brand-navy);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-modal);
+}
+
+.itei-modal-head {
+  padding: var(--space-4) var(--space-5) var(--space-3);
+  border-bottom: 1px solid var(--border);
+}
+
+.itei-modal-title {
+  margin: 0;
+  font-size: 18px;
+  line-height: 26px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.itei-modal-body {
+  padding: var(--space-5);
+}
+
+.itei-modal-text {
+  margin: 0;
+  font-size: 16px;
+  line-height: 1.65;
+  color: var(--ink);
+}
+
+.itei-modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-5) var(--space-4);
+  background-color: var(--surface-sunken);
+  border-top: 1px solid var(--border);
+}
+
+@media (max-width: 640px) {
+  .itei-calendar-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .itei-cal-slot:nth-child(n) .itei-cal-popover {
+    left: 0;
+    right: auto;
+    transform: none;
+    animation: iteiPopoverFloatInEdge 140ms ease-out;
+  }
 }
 
 /* ==========================================================================

@@ -59,6 +59,7 @@ export interface PersistedAccountState {
   activePartitionKey: string | null;
   partitionsByKey: Record<string, PersistedPartitionRecord>;
   landingDraftsByMonth?: Record<number, PersistedMonthInlineDraft>;
+  hasEnteredWorkbench?: boolean;
   updatedAt: number;
 }
 
