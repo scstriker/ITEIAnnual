@@ -317,7 +317,14 @@ function rehydratePartitionRecord(part: PersistedPartitionRecord): PersistedPart
       if (!isSafeRecordKey(monthKey) || !fileVal || typeof fileVal !== 'object') continue;
       const monthNum = Number(monthKey);
       if (Number.isInteger(monthNum)) {
-        filesByMonth[monthNum] = rehydrateMonthlyFile(fileVal);
+        const rehydratedFile = rehydrateMonthlyFile(fileVal);
+        filesByMonth[monthNum] =
+          monthNum >= 1 && monthNum <= 12
+            ? {
+                ...rehydratedFile,
+                targetMonth: rehydratedFile.targetMonth ?? monthNum,
+              }
+            : rehydratedFile;
       }
     }
   }
@@ -361,14 +368,19 @@ function extractYearFromPartitionKey(partKey: string): number | null {
 
 function shouldReplaceMigratedRecord(
   existing: PersistedPartitionRecord,
+  existingIsActive: boolean,
   existingIsCanonical: boolean,
   candidate: PersistedPartitionRecord,
+  candidateIsActive: boolean,
   candidateIsCanonical: boolean,
 ): boolean {
   const existingFrozen = existing.isFrozen === true;
   const candidateFrozen = candidate.isFrozen === true;
   if (candidateFrozen !== existingFrozen) {
     return candidateFrozen;
+  }
+  if (candidateIsActive !== existingIsActive) {
+    return candidateIsActive;
   }
   const existingUpdated =
     typeof existing.updatedAt === 'number' && Number.isFinite(existing.updatedAt)
@@ -404,6 +416,7 @@ function validateAndRehydrateAccountState(
   }
 
   const partitionsByKey: Record<string, PersistedPartitionRecord> = {};
+  const activeSourceFlags: Record<string, boolean> = {};
   const canonicalSourceFlags: Record<string, boolean> = {};
   const keyMigrationMap = new Map<string, string>();
 
@@ -419,6 +432,8 @@ function validateAndRehydrateAccountState(
       key: canonicalKey,
       year: resolvedYear,
     };
+    const candidateIsActive =
+      typeof state.activePartitionKey === 'string' && state.activePartitionKey === partKey;
     const candidateIsCanonical = partKey === canonicalKey;
     keyMigrationMap.set(partKey, canonicalKey);
 
@@ -427,12 +442,15 @@ function validateAndRehydrateAccountState(
       !existing ||
       shouldReplaceMigratedRecord(
         existing,
+        Boolean(activeSourceFlags[canonicalKey]),
         Boolean(canonicalSourceFlags[canonicalKey]),
         normalizedRecord,
+        candidateIsActive,
         candidateIsCanonical,
       )
     ) {
       partitionsByKey[canonicalKey] = normalizedRecord;
+      activeSourceFlags[canonicalKey] = candidateIsActive;
       canonicalSourceFlags[canonicalKey] = candidateIsCanonical;
     }
   }

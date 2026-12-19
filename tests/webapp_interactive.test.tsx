@@ -3582,4 +3582,725 @@ describe('Interactive Single-Page Workbench Flows', () => {
       expect(screen.getByText('已上传 2 / 12 个月（尚缺 10 个月）')).toBeTruthy();
     });
   });
+
+  it('[PR3-R2 #1] preserves account IndexedDB history when switching summary year before slow IndexedDB hydration resolves', async () => {
+    const idbHarness = installInMemoryIndexedDb();
+    const m1_2026 = await buildMonthlyWorkbookFromOnlineDraft({
+      year: 2026,
+      month: 1,
+      employeeName: '陈实',
+      entries: { 1: { content: '【2026冻结档案】关键历史成果 - 16', days: 16 } },
+    });
+    const pipe2026 = await runAnnualSynthesisPipeline({ monthlyFiles: [m1_2026] });
+    const seedState: PersistedAccountState = {
+      schemaVersion: 1,
+      accountScope: 'local-offline',
+      selectedYear: 2026,
+      activePartitionKey: 'year:2026',
+      hasEnteredWorkbench: true,
+      partitionsByKey: {
+        'year:2026': {
+          key: 'year:2026',
+          label: '陈实 · 2026 年度',
+          employeeName: '陈实',
+          year: 2026,
+          yearLocked: true,
+          isFrozen: true,
+          seedReports: [],
+          monthlyFiles: [m1_2026],
+          filesByMonth: { 1: m1_2026 },
+          priorFileName: null,
+          priorBuffer: null,
+          priorBaseline: null,
+          meta: pipe2026.resolvedMeta,
+          bundle: pipe2026.bundle,
+          baseDisambiguation: pipe2026.disambiguation,
+          disambiguation: pipe2026.disambiguation,
+          selectedOptions: {},
+          confirmedArbitrations: {},
+          userDisambigPatches: [],
+          llmDisambigPatch: null,
+          llmSynthPatch: null,
+          docFieldOverrides: {},
+          segmentOverrides: {},
+          draftsByMonth: {},
+          ledger: pipe2026.ledger,
+          updatedAt: 1700000100000,
+        },
+      },
+      updatedAt: 1700000100000,
+    };
+    await saveAccountWorkspaceState(seedState);
+
+    // Wrap indexedDB.open so the first read transaction delays get('workspace_root') onsuccess until manually released
+    const baseFactory = globalThis.indexedDB;
+    let releaseInitialHydration!: () => void;
+    let delayedOnce = false;
+    const delayedFactory = {
+      open(dbName: string, version?: number) {
+        const openReq = baseFactory.open(dbName, version);
+        if (!delayedOnce) {
+          delayedOnce = true;
+          const proxyReq: {
+            result?: unknown;
+            error: unknown;
+            onupgradeneeded: ((ev: Event) => void) | null;
+            onsuccess: ((ev: Event) => void) | null;
+            onerror: ((ev: Event) => void) | null;
+            onblocked: ((ev: Event) => void) | null;
+          } = {
+            error: null,
+            onupgradeneeded: null,
+            onsuccess: null,
+            onerror: null,
+            onblocked: null,
+          };
+          openReq.onupgradeneeded = (ev) => proxyReq.onupgradeneeded?.(ev);
+          openReq.onerror = (ev) => proxyReq.onerror?.(ev);
+          openReq.onblocked = (ev) => proxyReq.onblocked?.(ev);
+          openReq.onsuccess = (ev) => {
+            const realDb = openReq.result;
+            const origTx = realDb.transaction.bind(realDb);
+            const wrappedDb = Object.create(realDb, {
+              transaction: {
+                value: (storeName: string, mode?: IDBTransactionMode) => {
+                  const realTx = origTx(storeName, mode);
+                  if (mode === 'readonly') {
+                    const origObjStore = realTx.objectStore.bind(realTx);
+                    let heldComplete: (() => void) | null = null;
+                    let getCompleted = false;
+                    const txProxy = {
+                      get oncomplete() {
+                        return realTx.oncomplete;
+                      },
+                      set oncomplete(fn: ((ev: Event) => void) | null) {
+                        realTx.oncomplete = (completeEv) => {
+                          if (getCompleted) {
+                            fn?.(completeEv);
+                          } else {
+                            heldComplete = () => fn?.(completeEv);
+                          }
+                        };
+                      },
+                      get onerror() {
+                        return realTx.onerror;
+                      },
+                      set onerror(fn: ((ev: Event) => void) | null) {
+                        realTx.onerror = fn;
+                      },
+                      get onabort() {
+                        return realTx.onabort;
+                      },
+                      set onabort(fn: ((ev: Event) => void) | null) {
+                        realTx.onabort = fn;
+                      },
+                      objectStore: (sName: string) => {
+                        const realStore = origObjStore(sName);
+                        return {
+                          get(key: string) {
+                            const realGetReq = realStore.get(key);
+                            const getProxy: {
+                              result?: unknown;
+                              onsuccess: ((ev: Event) => void) | null;
+                              onerror: ((ev: Event) => void) | null;
+                            } = { onsuccess: null, onerror: null };
+                            let capturedEvent: Event | null = null;
+                            realGetReq.onsuccess = (gEv) => {
+                              getProxy.result = realGetReq.result;
+                              capturedEvent = gEv;
+                            };
+                            realGetReq.onerror = (eEv) => getProxy.onerror?.(eEv);
+                            releaseInitialHydration = () => {
+                              getCompleted = true;
+                              getProxy.onsuccess?.(capturedEvent ?? new Event('success'));
+                              heldComplete?.();
+                            };
+                            return getProxy;
+                          },
+                        };
+                      },
+                    };
+                    return txProxy;
+                  }
+                  return realTx;
+                },
+              },
+            });
+            proxyReq.result = wrappedDb;
+            proxyReq.onsuccess?.(ev);
+          };
+          return proxyReq as unknown as IDBOpenDBRequest;
+        }
+        return openReq;
+      },
+      deleteDatabase: baseFactory.deleteDatabase.bind(baseFactory),
+    } as unknown as IDBFactory;
+
+    Object.defineProperty(globalThis, 'indexedDB', {
+      configurable: true,
+      writable: true,
+      value: delayedFactory,
+    });
+
+    render(<App />);
+    // Allow open() microtask to reach the held get() request
+    await new Promise((r) => setTimeout(r, 20));
+    expect(typeof releaseInitialHydration).toBe('function');
+
+    // Immediately switch 切换汇总年度 to 2025 BEFORE IndexedDB hydration resolves
+    switchSummaryYear(2025);
+    expect((screen.getByLabelText('切换汇总年度') as HTMLSelectElement).value).toBe('2025');
+
+    // Now release IndexedDB hydration and wait past auto-save debounce (180ms)
+    releaseInitialHydration();
+    await new Promise((r) => setTimeout(r, 320));
+
+    // User's requested year 2025 remains selected, AND year:2026 MUST still be intact in IndexedDB!
+    expect((screen.getByLabelText('切换汇总年度') as HTMLSelectElement).value).toBe('2025');
+    Object.defineProperty(globalThis, 'indexedDB', {
+      configurable: true,
+      writable: true,
+      value: baseFactory,
+    });
+    const persistedAfterDebounce = await loadAccountWorkspaceState('local-offline');
+    expect(persistedAfterDebounce?.partitionsByKey['year:2026']).toBeDefined();
+    expect(persistedAfterDebounce?.partitionsByKey['year:2026'].isFrozen).toBe(true);
+    expect(persistedAfterDebounce?.partitionsByKey['year:2026'].employeeName).toBe('陈实');
+
+    // Switching back to 2026 MUST display the preserved frozen 2026 workbench!
+    switchSummaryYear(2026);
+    await waitFor(() => {
+      expect(screen.getByLabelText('仪综所年度考核表正文')).toBeTruthy();
+      expect(screen.getByText('已冻结')).toBeTruthy();
+      expect(screen.getByText(/已传 1 个月，共 16 天/)).toBeTruthy();
+    });
+    expect(idbHarness.databases.size).toBeGreaterThan(0);
+  });
+
+  it('[PR3-R2 #2] preserves legacy monthless filesByMonth[7] bound to Month 7 instead of falling back to Month 1 when uploading Month 8', async () => {
+    const idbHarness = installInMemoryIndexedDb();
+
+    // Build a workbook with blank/generic A1 (no month/year) and monthless filename
+    const legacyM7FileObj = await makeCustomWorkbookFile({
+      filename: '工作记录草稿.xlsx',
+      periodHeader: '传感与仪器中心员工月工作考评表',
+      employeeName: '陈实',
+      entries: { 1: { content: '【七月遗留月报】无表头月份记录 - 11', days: 11 } },
+    });
+    const legacyM7Bytes = new Uint8Array(await legacyM7FileObj.arrayBuffer());
+    const legacyM7WithSlot = {
+      filename: '工作记录草稿.xlsx',
+      buffer: legacyM7Bytes,
+      targetMonth: 7,
+    };
+    const pipeM7 = await runAnnualSynthesisPipeline({ monthlyFiles: [legacyM7WithSlot] });
+    expect(pipeM7.bundle.reports.map((r) => r.month)).toEqual([7]);
+
+    // Persist legacy workspace WITHOUT targetMonth on filesByMonth[7] (simulating pre-fix persisted data)
+    const legacyM7Stored = {
+      filename: '工作记录草稿.xlsx',
+      buffer: legacyM7Bytes,
+    };
+    const legacyState: PersistedAccountState = {
+      schemaVersion: 1,
+      accountScope: 'local-offline',
+      selectedYear: 2026,
+      activePartitionKey: 'year:2026',
+      partitionsByKey: {
+        'year:2026': {
+          key: 'year:2026',
+          label: '陈实 · 2026 年度',
+          employeeName: '陈实',
+          year: 2026,
+          yearLocked: true,
+          isFrozen: false,
+          seedReports: [],
+          monthlyFiles: [legacyM7Stored],
+          filesByMonth: { 7: legacyM7Stored },
+          priorFileName: null,
+          priorBuffer: null,
+          priorBaseline: null,
+          meta: pipeM7.resolvedMeta,
+          bundle: pipeM7.bundle,
+          baseDisambiguation: pipeM7.disambiguation,
+          disambiguation: pipeM7.disambiguation,
+          selectedOptions: {},
+          confirmedArbitrations: {},
+          userDisambigPatches: [],
+          llmDisambigPatch: null,
+          llmSynthPatch: null,
+          docFieldOverrides: {},
+          segmentOverrides: {},
+          draftsByMonth: {},
+          ledger: pipeM7.ledger,
+          updatedAt: 1700000100000,
+        },
+      },
+      updatedAt: 1700000100000,
+    };
+    await saveAccountWorkspaceState(legacyState);
+
+    // Double-check raw stored record has no targetMonth
+    const dbName = getAccountDbName('local-offline');
+    const rawRoot = idbHarness.databases.get(dbName)?.get('workspace_root') as {
+      payload: PersistedAccountState;
+    };
+    expect(rawRoot.payload.partitionsByKey['year:2026'].filesByMonth[7].targetMonth).toBeUndefined();
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText('已上传 1 / 12 个月（尚缺 11 个月）')).toBeTruthy();
+      expect(screen.getByLabelText(/^7 月已上传.*11 天/)).toBeTruthy();
+    });
+
+    // Now upload Month 8 via slot 8 -> Month 7 MUST stay in Month 7 (NOT shift to Month 1!)
+    const m8File = await makeCustomWorkbookFile({
+      filename: '八月草稿.xlsx',
+      periodHeader: '传感与仪器中心员工月工作考评表',
+      employeeName: '陈实',
+      entries: { 6: { content: '【八月新传月报】平台巡检记录 - 9', days: 9 } },
+    });
+    uploadViaSlot(8, m8File);
+
+    await waitFor(() => {
+      expect(screen.getByText('已上传 2 / 12 个月（尚缺 10 个月）')).toBeTruthy();
+      expect(screen.getByLabelText(/^7 月已上传.*11 天/)).toBeTruthy();
+      expect(screen.getByLabelText(/^8 月已上传.*9 天/)).toBeTruthy();
+    });
+    expect(screen.getByRole('button', { name: /^1 月未上传/ })).toBeTruthy();
+  });
+
+  it('[PR3-R2 #4] enters service_unavailable retry gate on initial HTTP 503 under /annual/ without hydrating local-offline data, and unlocks when health recovers', async () => {
+    const idbHarness = installInMemoryIndexedDb();
+    // Pre-populate local-offline DB with sensitive sentinel data to prove it is NEVER opened or rendered on 503
+    const offlineFile = await buildMonthlyWorkbookFromOnlineDraft({
+      year: 2026,
+      month: 1,
+      employeeName: '离线残留人员',
+      entries: { 1: { content: '【离线残留数据】绝不可在503时加载 - 10', days: 10 } },
+    });
+    const offlinePipe = await runAnnualSynthesisPipeline({ monthlyFiles: [offlineFile] });
+    await saveAccountWorkspaceState({
+      schemaVersion: 1,
+      accountScope: 'local-offline',
+      selectedYear: 2026,
+      activePartitionKey: 'year:2026',
+      hasEnteredWorkbench: true,
+      partitionsByKey: {
+        'year:2026': {
+          key: 'year:2026',
+          label: '离线残留人员 · 2026 年度',
+          employeeName: '离线残留人员',
+          year: 2026,
+          yearLocked: true,
+          isFrozen: true,
+          seedReports: [],
+          monthlyFiles: [offlineFile],
+          filesByMonth: { 1: offlineFile },
+          priorFileName: null,
+          priorBuffer: null,
+          priorBaseline: null,
+          meta: offlinePipe.resolvedMeta,
+          bundle: offlinePipe.bundle,
+          baseDisambiguation: offlinePipe.disambiguation,
+          disambiguation: offlinePipe.disambiguation,
+          selectedOptions: {},
+          confirmedArbitrations: {},
+          userDisambigPatches: [],
+          llmDisambigPatch: null,
+          llmSynthPatch: null,
+          docFieldOverrides: {},
+          segmentOverrides: {},
+          draftsByMonth: {},
+          ledger: offlinePipe.ledger,
+          updatedAt: 1700000100000,
+        },
+      },
+      updatedAt: 1700000100000,
+    });
+    idbHarness.openCalls.length = 0;
+
+    // Simulate production /annual/ subpath
+    window.history.replaceState({}, '', '/annual/');
+
+    let healthResponder: () => Promise<Response> = async () =>
+      new Response(
+        JSON.stringify({
+          ok: false,
+          viewer: { authenticated: false, code: 'identity_unavailable' },
+        }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } },
+      );
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/annual/health')) {
+        return healthResponder();
+      }
+      return Promise.resolve(new Response('Not Found', { status: 404 }));
+    });
+
+    render(<App />);
+
+    const gate = await screen.findByRole('main', { name: 'ITEINav 身份认证门禁' });
+    expect(within(gate).getByText('身份认证服务暂时不可用')).toBeTruthy();
+    expect(
+      within(gate).getByText(
+        '当前无法连接 ITEINav 身份认证服务，系统已暂停加载工作区以保障账号数据隔离。请稍后点击下方按钮重新检测连接。',
+      ),
+    ).toBeTruthy();
+    const retryBtn = within(gate).getByRole('button', { name: '重新检测登录状态' });
+    const loginBtn = within(gate).getByRole('button', { name: '前往 ITEINav 登录' });
+    expect(retryBtn.className).toContain('itei-btn-primary');
+    expect(loginBtn.className).toContain('itei-btn-secondary');
+
+    // MUST NOT open local-offline IndexedDB or display offline sentinel data
+    await new Promise((r) => setTimeout(r, 40));
+    expect(idbHarness.openCalls).toHaveLength(0);
+    expect(document.body.textContent).not.toContain('离线残留数据');
+
+    // Health recovers with 200 authenticated -> clicking 重新检测登录状态 unlocks authenticated workspace
+    const subject = 'chenshi@itei.cn';
+    healthResponder = async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          llmConfigured: false,
+          activeProvider: 'offline-deterministic',
+          auth: { loginUrl: '/sign-in', logoutUrl: '/logout' },
+          viewer: {
+            authenticated: true,
+            subject,
+            username: 'chenshi',
+            name: '陈实',
+            email: subject,
+            role: 'user',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+
+    fireEvent.click(retryBtn);
+    await waitFor(() => {
+      expect(screen.queryByRole('main', { name: 'ITEINav 身份认证门禁' })).toBeNull();
+      expect(screen.getByLabelText('当前已登录账号').textContent).toBe('陈实');
+      expect(screen.getByRole('main', { name: '上传月度工作总结' })).toBeTruthy();
+    });
+    expect(document.body.textContent).not.toContain('离线残留数据');
+  });
+
+  it('[PR3-R2 #5] suppresses visibilitychange auto-health probe after cross-tab ACCOUNT_LOGGED_OUT until user explicitly clicks retry', async () => {
+    installInMemoryIndexedDb();
+    const origBC = globalThis.BroadcastChannel;
+    const listeners = new Set<(ev: MessageEvent) => void>();
+    class MockBC {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      private handler = (ev: MessageEvent) => this.onmessage?.(ev);
+      constructor(_name: string) {
+        listeners.add(this.handler);
+      }
+      postMessage(data: unknown) {
+        for (const fn of listeners) {
+          fn(new MessageEvent('message', { data }));
+        }
+      }
+      close() {
+        listeners.delete(this.handler);
+      }
+    }
+    Object.defineProperty(globalThis, 'BroadcastChannel', {
+      configurable: true,
+      writable: true,
+      value: MockBC,
+    });
+
+    try {
+      const subject = 'chenshi@itei.cn';
+      const scope = normalizeAccountScope(subject);
+      let healthCalls = 0;
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.includes('/api/annual/health')) {
+          healthCalls += 1;
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              llmConfigured: false,
+              activeProvider: 'offline-deterministic',
+              auth: { loginUrl: '/sign-in', logoutUrl: '/logout' },
+              viewer: {
+                authenticated: true,
+                subject,
+                username: 'chenshi',
+                name: '陈实',
+                email: subject,
+                role: 'user',
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('Not Found', { status: 404 });
+      });
+
+      render(<App />);
+      await waitFor(() => {
+        expect(screen.getByLabelText('当前已登录账号').textContent).toBe('陈实');
+      });
+      const callsBeforeLogout = healthCalls;
+
+      // Receive cross-tab ACCOUNT_LOGGED_OUT -> immediately locked behind login gate
+      const remoteChannel = new MockBC('itei_annual_account_sync_v1');
+      remoteChannel.postMessage({
+        type: 'ACCOUNT_LOGGED_OUT',
+        accountScope: scope,
+        senderId: 'tab-initiator-logout',
+      });
+
+      const gate = await screen.findByRole('main', { name: 'ITEINav 身份认证门禁' });
+      expect(within(gate).getByText('请通过 ITEINav 登录后使用')).toBeTruthy();
+
+      // Tab becomes visible while server /health would STILL return 200 authenticated ->
+      // MUST NOT auto-probe or reopen the old workspace!
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => 'visible',
+      });
+      fireEvent(document, new Event('visibilitychange'));
+      await new Promise((r) => setTimeout(r, 60));
+
+      expect(healthCalls).toBe(callsBeforeLogout);
+      expect(screen.getByRole('main', { name: 'ITEINav 身份认证门禁' })).toBeTruthy();
+      expect(screen.queryByLabelText('当前已登录账号')).toBeNull();
+
+      // Explicit click on 重新检测登录状态 re-probes /health and unlocks once authenticated
+      fireEvent.click(within(gate).getByRole('button', { name: '重新检测登录状态' }));
+      await waitFor(() => {
+        expect(healthCalls).toBe(callsBeforeLogout + 1);
+        expect(screen.queryByRole('main', { name: 'ITEINav 身份认证门禁' })).toBeNull();
+        expect(screen.getByLabelText('当前已登录账号').textContent).toBe('陈实');
+      });
+    } finally {
+      Object.defineProperty(globalThis, 'BroadcastChannel', {
+        configurable: true,
+        writable: true,
+        value: origBC,
+      });
+    }
+  });
+
+  it('[PR3-R2 #6] resets in-flight llmStatus from running back to ready on cross-tab ACCOUNT_UPDATED year switch', async () => {
+    installInMemoryIndexedDb();
+    const origBC = globalThis.BroadcastChannel;
+    const listeners = new Set<(ev: MessageEvent) => void>();
+    class MockBC {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      private handler = (ev: MessageEvent) => this.onmessage?.(ev);
+      constructor(_name: string) {
+        listeners.add(this.handler);
+      }
+      postMessage(data: unknown) {
+        for (const fn of listeners) {
+          fn(new MessageEvent('message', { data }));
+        }
+      }
+      close() {
+        listeners.delete(this.handler);
+      }
+    }
+    Object.defineProperty(globalThis, 'BroadcastChannel', {
+      configurable: true,
+      writable: true,
+      value: MockBC,
+    });
+
+    try {
+      const subject = 'chenshi@itei.cn';
+      const scope = normalizeAccountScope(subject);
+
+      const m1_2026 = await buildMonthlyWorkbookFromOnlineDraft({
+        year: 2026,
+        month: 1,
+        employeeName: '陈实',
+        entries: { 1: { content: '【2026润色测试】一月研发任务 - 12', days: 12 } },
+      });
+      const pipe2026 = await runAnnualSynthesisPipeline({ monthlyFiles: [m1_2026] });
+
+      const m1_2025 = await buildMonthlyWorkbookFromOnlineDraft({
+        year: 2025,
+        month: 1,
+        employeeName: '陈实',
+        entries: { 1: { content: '【2025润色目标】年度归档工作 - 15', days: 15 } },
+      });
+      const pipe2025 = await runAnnualSynthesisPipeline({ monthlyFiles: [m1_2025] });
+
+      const initialTs = 1700000100000;
+      const basePartitions: PersistedAccountState['partitionsByKey'] = {
+        'year:2026': {
+          key: 'year:2026',
+          label: '陈实 · 2026 年度',
+          employeeName: '陈实',
+          year: 2026,
+          yearLocked: true,
+          isFrozen: true,
+          seedReports: [],
+          monthlyFiles: [m1_2026],
+          filesByMonth: { 1: m1_2026 },
+          priorFileName: null,
+          priorBuffer: null,
+          priorBaseline: null,
+          meta: pipe2026.resolvedMeta,
+          bundle: pipe2026.bundle,
+          baseDisambiguation: pipe2026.disambiguation,
+          disambiguation: pipe2026.disambiguation,
+          selectedOptions: {},
+          confirmedArbitrations: {},
+          userDisambigPatches: [],
+          llmDisambigPatch: null,
+          llmSynthPatch: null,
+          docFieldOverrides: {},
+          segmentOverrides: {},
+          draftsByMonth: {},
+          ledger: pipe2026.ledger,
+          updatedAt: initialTs,
+        },
+        'year:2025': {
+          key: 'year:2025',
+          label: '陈实 · 2025 年度',
+          employeeName: '陈实',
+          year: 2025,
+          yearLocked: true,
+          isFrozen: true,
+          seedReports: [],
+          monthlyFiles: [m1_2025],
+          filesByMonth: { 1: m1_2025 },
+          priorFileName: null,
+          priorBuffer: null,
+          priorBaseline: null,
+          meta: pipe2025.resolvedMeta,
+          bundle: pipe2025.bundle,
+          baseDisambiguation: pipe2025.disambiguation,
+          disambiguation: pipe2025.disambiguation,
+          selectedOptions: {},
+          confirmedArbitrations: {},
+          userDisambigPatches: [],
+          llmDisambigPatch: null,
+          llmSynthPatch: null,
+          docFieldOverrides: {},
+          segmentOverrides: {},
+          draftsByMonth: {},
+          ledger: pipe2025.ledger,
+          updatedAt: initialTs,
+        },
+      };
+
+      await saveAccountWorkspaceState({
+        schemaVersion: 1,
+        accountScope: scope,
+        selectedYear: 2026,
+        activePartitionKey: 'year:2026',
+        hasEnteredWorkbench: true,
+        partitionsByKey: basePartitions,
+        updatedAt: initialTs,
+      });
+
+      let resolveDisambiguate!: (res: Response) => void;
+      let disambiguateCalls = 0;
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.includes('/api/annual/health')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                ok: true,
+                llmConfigured: true,
+                activeProvider: 'openai-compatible',
+                auth: { loginUrl: '/sign-in', logoutUrl: '/logout' },
+                viewer: {
+                  authenticated: true,
+                  subject,
+                  username: 'chenshi',
+                  name: '陈实',
+                  email: subject,
+                  role: 'user',
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        if (url.includes('/api/annual/disambiguate')) {
+          disambiguateCalls += 1;
+          return new Promise<Response>((res) => {
+            resolveDisambiguate = res;
+          });
+        }
+        return Promise.resolve(new Response('Not Found', { status: 404 }));
+      });
+
+      render(<App />);
+      await waitFor(() => {
+        expect(screen.getByLabelText('仪综所年度考核表正文')).toBeTruthy();
+        expect(screen.getByText(/陈实 · 2026 年度/)).toBeTruthy();
+        expect(screen.getByRole('button', { name: '智能润色' })).toBeTruthy();
+      });
+
+      // Trigger LLM enhance so llmStatus === 'running' is in-flight
+      fireEvent.click(screen.getByRole('button', { name: '智能润色' }));
+      await waitFor(() => {
+        expect(disambiguateCalls).toBe(1);
+        const runningBtn = screen.getByRole('button', { name: '正在智能润色' }) as HTMLButtonElement;
+        expect(runningBtn.disabled).toBe(true);
+      });
+
+      // Remote tab switches selectedYear to 2025 and broadcasts ACCOUNT_UPDATED
+      const switchTs = initialTs + 5000;
+      await saveAccountWorkspaceState({
+        schemaVersion: 1,
+        accountScope: scope,
+        selectedYear: 2025,
+        activePartitionKey: 'year:2025',
+        hasEnteredWorkbench: true,
+        partitionsByKey: basePartitions,
+        updatedAt: switchTs,
+      });
+
+      const remoteChannel = new MockBC('itei_annual_account_sync_v1');
+      remoteChannel.postMessage({
+        type: 'ACCOUNT_UPDATED',
+        accountScope: scope,
+        updatedAt: switchTs,
+        senderId: 'remote-tab-llm-reset',
+      });
+
+      // Must switch to 2025 frozen workbench AND reset llmStatus back to 'ready' (button enabled!)
+      await waitFor(() => {
+        expect(screen.getByText(/陈实 · 2025 年度/)).toBeTruthy();
+        const readyBtn = screen.getByRole('button', { name: '智能润色' }) as HTMLButtonElement;
+        expect(readyBtn.disabled).toBe(false);
+      });
+      expect(screen.queryByRole('button', { name: '正在智能润色' })).toBeNull();
+
+      // Late resolution of stale 2026 /disambiguate MUST be ignored safely
+      resolveDisambiguate(
+        new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      expect(screen.getByText(/陈实 · 2025 年度/)).toBeTruthy();
+      expect((screen.getByRole('button', { name: '智能润色' }) as HTMLButtonElement).disabled).toBe(
+        false,
+      );
+    } finally {
+      Object.defineProperty(globalThis, 'BroadcastChannel', {
+        configurable: true,
+        writable: true,
+        value: origBC,
+      });
+    }
+  });
 });

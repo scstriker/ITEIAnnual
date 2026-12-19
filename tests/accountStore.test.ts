@@ -1338,4 +1338,139 @@ describe('accountStore — API URL resolution, per-account IndexedDB isolation &
       expect(migrated!.partitionsByKey['year:2025'].updatedAt).toBe(1700000500000);
     });
   });
+
+  describe('[PR3-R2 #2 & #3] Legacy filesByMonth targetMonth backfill & activePartitionKey migration priority', () => {
+    it('[PR3-R2 #2] backfills targetMonth from month key when rehydrating legacy filesByMonth entries without targetMonth', async () => {
+      const scope = normalizeAccountScope('legacy-month@itei.cn');
+      const month7Bytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x07, 0x07]);
+      const month9Bytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x09, 0x09]);
+
+      const state = buildSampleAccountState(scope, {
+        key: 'year:2026',
+        year: 2026,
+        monthlyFiles: [
+          { filename: '任意草稿.xlsx', buffer: month7Bytes },
+          { filename: '显式月份.xlsx', buffer: month9Bytes, targetMonth: 9 },
+        ],
+        filesByMonth: {
+          7: { filename: '任意草稿.xlsx', buffer: month7Bytes },
+          9: { filename: '显式月份.xlsx', buffer: month9Bytes, targetMonth: 9 },
+        },
+      });
+      expect(await saveAccountWorkspaceState(state)).toBe(true);
+
+      // Verify raw stored entry for Month 7 has no targetMonth before load
+      const dbName = getAccountDbName(scope);
+      const rawRoot = idbHarness.getRawStoredRoot(dbName) as {
+        id: string;
+        payload: PersistedAccountState;
+      };
+      delete rawRoot.payload.partitionsByKey['year:2026'].filesByMonth[7].targetMonth;
+      idbHarness.setRawStoredRoot(dbName, rawRoot);
+
+      const loaded = await loadAccountWorkspaceState(scope);
+      expect(loaded).not.toBeNull();
+      expect(loaded!.partitionsByKey['year:2026'].filesByMonth[7].targetMonth).toBe(7);
+      expect(loaded!.partitionsByKey['year:2026'].filesByMonth[9].targetMonth).toBe(9);
+    });
+
+    it('[PR3-R2 #3] prioritizes legacy state.activePartitionKey over insertion order and unfrozen updatedAt during same-year migration while keeping isFrozen highest priority', async () => {
+      const scope = normalizeAccountScope('active-priority@itei.cn');
+      const firstNonActive2026 = buildSamplePartition({
+        key: '甲::2026',
+        employeeName: '甲',
+        year: 2026,
+        updatedAt: 1700000500000,
+      });
+      delete firstNonActive2026.isFrozen;
+
+      const secondActive2026 = buildSamplePartition({
+        key: '乙::2026',
+        employeeName: '乙',
+        year: 2026,
+        updatedAt: 1700000500000,
+      });
+      delete secondActive2026.isFrozen;
+
+      const legacyState: PersistedAccountState = {
+        schemaVersion: 1,
+        accountScope: scope,
+        activePartitionKey: '乙::2026',
+        partitionsByKey: {
+          '甲::2026': firstNonActive2026,
+          '乙::2026': secondActive2026,
+        },
+        updatedAt: 1700000500000,
+      };
+      expect(await saveAccountWorkspaceState(legacyState)).toBe(true);
+
+      const migrated = await loadAccountWorkspaceState(scope);
+      expect(migrated).not.toBeNull();
+      expect(Object.keys(migrated!.partitionsByKey)).toEqual(['year:2026']);
+      expect(migrated!.activePartitionKey).toBe('year:2026');
+      expect(migrated!.partitionsByKey['year:2026'].employeeName).toBe('乙');
+
+      // Also verify priority order: active unfrozen beats newer non-active unfrozen,
+      // while frozen non-active still beats active unfrozen.
+      const scope2 = normalizeAccountScope('active-vs-frozen@itei.cn');
+      const newerNonActive2025 = buildSamplePartition({
+        key: '甲::2025',
+        employeeName: '甲',
+        year: 2025,
+        isFrozen: false,
+        updatedAt: 1700000900000,
+      });
+      const olderActive2025 = buildSamplePartition({
+        key: '乙::2025',
+        employeeName: '乙',
+        year: 2025,
+        isFrozen: false,
+        updatedAt: 1700000100000,
+      });
+      const frozenNonActive2024 = buildSamplePartition({
+        key: '甲::2024',
+        employeeName: '甲',
+        year: 2024,
+        isFrozen: true,
+        updatedAt: 1700000100000,
+      });
+      const activeUnfrozen2024 = buildSamplePartition({
+        key: '乙::2024',
+        employeeName: '乙',
+        year: 2024,
+        isFrozen: false,
+        updatedAt: 1700000900000,
+      });
+
+      const legacyState2: PersistedAccountState = {
+        schemaVersion: 1,
+        accountScope: scope2,
+        activePartitionKey: '乙::2025',
+        partitionsByKey: {
+          '甲::2025': newerNonActive2025,
+          '乙::2025': olderActive2025,
+        },
+        updatedAt: 1700000900000,
+      };
+      expect(await saveAccountWorkspaceState(legacyState2)).toBe(true);
+      const migrated2 = await loadAccountWorkspaceState(scope2);
+      expect(migrated2!.partitionsByKey['year:2025'].employeeName).toBe('乙');
+
+      const scope3 = normalizeAccountScope('frozen-beats-active@itei.cn');
+      const legacyState3: PersistedAccountState = {
+        schemaVersion: 1,
+        accountScope: scope3,
+        activePartitionKey: '乙::2024',
+        partitionsByKey: {
+          '甲::2024': frozenNonActive2024,
+          '乙::2024': activeUnfrozen2024,
+        },
+        updatedAt: 1700000900000,
+      };
+      expect(await saveAccountWorkspaceState(legacyState3)).toBe(true);
+      const migrated3 = await loadAccountWorkspaceState(scope3);
+      expect(migrated3!.partitionsByKey['year:2024'].employeeName).toBe('甲');
+      expect(migrated3!.partitionsByKey['year:2024'].isFrozen).toBe(true);
+    });
+  });
 });

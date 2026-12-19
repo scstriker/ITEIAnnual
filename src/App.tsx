@@ -726,7 +726,11 @@ export interface AppProps {
   onNavigateToUrl?: (url: string) => void;
 }
 
-type AuthGateReason = 'unauthorized' | 'account_disabled' | 'forbidden_role';
+type AuthGateReason =
+  | 'unauthorized'
+  | 'account_disabled'
+  | 'forbidden_role'
+  | 'service_unavailable';
 
 interface AuthGateState {
   loginUrl: string;
@@ -891,7 +895,9 @@ export function App(props?: AppProps): JSX.Element {
   const viewerSubjectRef = useRef<string | null>(null);
   const viewerRef = useRef<AppHeaderViewer | null>(null);
   const isExplicitlyUnauthenticatedRef = useRef<boolean>(false);
+  const suppressAutoHealthProbeRef = useRef<boolean>(false);
   const isLoggingOutRef = useRef<boolean>(false);
+  const pendingYearBeforeHydrationRef = useRef<number | null>(null);
   const authUrlsRef = useRef<{ loginUrl: string; logoutUrl: string }>({
     loginUrl: '/sign-in',
     logoutUrl: '/logout',
@@ -1090,6 +1096,7 @@ export function App(props?: AppProps): JSX.Element {
   );
 
   const clearWorkspaceStateInternal = useCallback(() => {
+    pendingYearBeforeHydrationRef.current = null;
     workspaceEpochRef.current += 1;
     pendingUploadCountRef.current = 0;
     replaceSeqRef.current += 1;
@@ -1229,6 +1236,22 @@ export function App(props?: AppProps): JSX.Element {
                   ? errorBody.error.code
                   : undefined);
               enterAuthGate(resolveAuthGateReason(rawCode, res.status));
+            } else if (res.status >= 500) {
+              if (viewerSubjectRef.current === null && accountScopeRef.current === null) {
+                let errorBody: { auth?: { loginUrl?: unknown; logoutUrl?: unknown } } | null = null;
+                try {
+                  errorBody = (await res.json()) as {
+                    auth?: { loginUrl?: unknown; logoutUrl?: unknown };
+                  };
+                } catch {
+                  errorBody = null;
+                }
+                if (cancelled || healthProbeSeqRef.current !== probeSeq) return;
+                updateAuthUrls(errorBody?.auth);
+                if (viewerSubjectRef.current === null && accountScopeRef.current === null) {
+                  enterAuthGate('service_unavailable');
+                }
+              }
             } else if (
               viewerSubjectRef.current === null &&
               accountScopeRef.current === null &&
@@ -1260,6 +1283,7 @@ export function App(props?: AppProps): JSX.Element {
           if (data.viewer?.authenticated && data.viewer.subject) {
             setAuthGateState(null);
             isExplicitlyUnauthenticatedRef.current = false;
+            suppressAutoHealthProbeRef.current = false;
             const incomingSubject = data.viewer.subject;
             const nextScope = normalizeAccountScope(incomingSubject);
             let storedSubject: string | null = null;
@@ -1302,6 +1326,9 @@ export function App(props?: AppProps): JSX.Element {
               viewerCode === 'identity_unavailable' ||
               viewerCode === 'access_unavailable'
             ) {
+              if (viewerSubjectRef.current === null && accountScopeRef.current === null) {
+                enterAuthGate('service_unavailable');
+              }
               return;
             }
             enterAuthGate(resolveAuthGateReason(viewerCode));
@@ -1332,7 +1359,11 @@ export function App(props?: AppProps): JSX.Element {
     probeHealth();
 
     const onVisibilityChange = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      if (
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'visible' &&
+        !suppressAutoHealthProbeRef.current
+      ) {
         probeHealth();
       }
     };
@@ -1529,6 +1560,8 @@ export function App(props?: AppProps): JSX.Element {
         ) {
           return;
         }
+        const queuedYear = pendingYearBeforeHydrationRef.current;
+        pendingYearBeforeHydrationRef.current = null;
         if (
           persisted &&
           workspaceEpochRef.current === hydrateEpoch &&
@@ -1551,7 +1584,9 @@ export function App(props?: AppProps): JSX.Element {
           const restoredKeys = Object.keys(restoredWorkspaces);
 
           let targetYear = DEFAULT_YEAR;
-          if (typeof persisted.selectedYear === 'number' && Number.isInteger(persisted.selectedYear)) {
+          if (queuedYear !== null) {
+            targetYear = queuedYear;
+          } else if (typeof persisted.selectedYear === 'number' && Number.isInteger(persisted.selectedYear)) {
             targetYear = persisted.selectedYear;
           } else if (persisted.activePartitionKey && restoredWorkspaces[persisted.activePartitionKey]) {
             targetYear = restoredWorkspaces[persisted.activePartitionKey].year;
@@ -1562,9 +1597,11 @@ export function App(props?: AppProps): JSX.Element {
           if (
             restoredKeys.length > 0 ||
             Object.keys(restoredLandingDrafts).length > 0 ||
-            persisted.selectedYear !== undefined
+            persisted.selectedYear !== undefined ||
+            queuedYear !== null
           ) {
-            suppressedAutoSaveSeqRef.current = userMutationSeqRef.current;
+            suppressedAutoSaveSeqRef.current =
+              queuedYear !== null && restoredKeys.length > 0 ? null : userMutationSeqRef.current;
             lastSavedAtRef.current = persisted.updatedAt ?? 0;
             setLandingDraftsByMonth(restoredLandingDrafts);
             const chosenWs = restoredWorkspaces[yearKey(targetYear)] ?? null;
@@ -1590,6 +1627,7 @@ export function App(props?: AppProps): JSX.Element {
       })
       .catch(() => {
         if (cancelled) return;
+        pendingYearBeforeHydrationRef.current = null;
         if (accountScopeRef.current === targetScope) {
           hydratedScopeRef.current = targetScope;
           setHydratedScope(targetScope);
@@ -1614,6 +1652,7 @@ export function App(props?: AppProps): JSX.Element {
         return;
       }
       if (ev.type === 'ACCOUNT_LOGGED_OUT') {
+        suppressAutoHealthProbeRef.current = true;
         enterAuthGate('unauthorized');
       } else if (ev.type === 'ACCOUNT_CLEARED') {
         cancelPendingAutoSave();
@@ -1672,6 +1711,7 @@ export function App(props?: AppProps): JSX.Element {
             const nextYearKey = yearKey(nextYear);
             if (nextYear !== selectedYearRef.current) {
               workspaceEpochRef.current += 1;
+              setLlmStatus((prev) => (prev === 'running' ? 'ready' : prev));
             }
 
             // Invalidate any stale pending month replacement prompts against synced remote state and active year
@@ -2431,13 +2471,19 @@ export function App(props?: AppProps): JSX.Element {
           for (const rep of existingActiveReports) {
             const existingFile = activeSnapshot?.filesByMonth[rep.month];
             if (existingFile) {
-              nextFilesByMonth[rep.month] = existingFile;
+              nextFilesByMonth[rep.month] = {
+                ...existingFile,
+                targetMonth: existingFile.targetMonth ?? rep.month,
+              };
             } else {
               rawSeedReports.push(rep);
             }
           }
           for (const entry of nonConflictingEntries) {
-            nextFilesByMonth[entry.report.month] = entry.file;
+            nextFilesByMonth[entry.report.month] = {
+              ...entry.file,
+              targetMonth: entry.file.targetMonth ?? entry.report.month,
+            };
           }
 
           const nextSeedReports = rawSeedReports.filter(
@@ -2615,9 +2661,19 @@ export function App(props?: AppProps): JSX.Element {
         }
 
         const nextSeedReports = targetWs.seedReports.filter((r) => r.month !== item.month);
-        const nextFilesByMonth: Record<number, MonthlyFileInput> = {
-          ...targetWs.filesByMonth,
-          [item.month]: item.incomingFile,
+        const nextFilesByMonth: Record<number, MonthlyFileInput> = {};
+        for (const [mKey, existingFile] of Object.entries(targetWs.filesByMonth)) {
+          const mNum = Number(mKey);
+          if (Number.isInteger(mNum) && existingFile) {
+            nextFilesByMonth[mNum] = {
+              ...existingFile,
+              targetMonth: existingFile.targetMonth ?? mNum,
+            };
+          }
+        }
+        nextFilesByMonth[item.month] = {
+          ...item.incomingFile,
+          targetMonth: item.incomingFile.targetMonth ?? item.month,
         };
         const existingReps = targetWs.bundle?.reports ?? targetWs.seedReports ?? [];
         const remainingReports = existingReps.filter((r) => r.month !== item.month);
@@ -2748,6 +2804,23 @@ export function App(props?: AppProps): JSX.Element {
     (nextYear: number) => {
       if (!Number.isInteger(nextYear) || nextYear === selectedYearRef.current) return;
 
+      if (accountScopeRef.current === null || hydratedScopeRef.current !== accountScopeRef.current) {
+        pendingYearBeforeHydrationRef.current = nextYear;
+        const nextKey = yearKey(nextYear);
+        const nextMeta = createDefaultMeta(nextYear);
+        selectedYearRef.current = nextYear;
+        activePartitionKeyRef.current = nextKey;
+        liveUploadContextRef.current = {
+          ...liveUploadContextRef.current,
+          selectedYear: nextYear,
+          activePartitionKey: nextKey,
+          meta: nextMeta,
+        };
+        setSelectedYear(nextYear);
+        setMeta(nextMeta);
+        return;
+      }
+
       userMutationSeqRef.current += 1;
       const currentSnap = snapshotCurrentActiveWorkspace();
       const nextMap: Record<string, SavedPartitionWorkspace> = {
@@ -2815,8 +2888,16 @@ export function App(props?: AppProps): JSX.Element {
           const currentSeedReports = activeSnapshot?.seedReports ?? ctx.seedReports;
           const currentFilesByMonth = activeSnapshot?.filesByMonth ?? ctx.filesByMonth;
           const nextSeedReports = currentSeedReports.filter((r) => r.month !== targetMonth);
-          const nextFilesByMonth = { ...currentFilesByMonth };
-          delete nextFilesByMonth[targetMonth];
+          const nextFilesByMonth: Record<number, MonthlyFileInput> = {};
+          for (const [mKey, existingFile] of Object.entries(currentFilesByMonth)) {
+            const mNum = Number(mKey);
+            if (Number.isInteger(mNum) && mNum !== targetMonth && existingFile) {
+              nextFilesByMonth[mNum] = {
+                ...existingFile,
+                targetMonth: existingFile.targetMonth ?? mNum,
+              };
+            }
+          }
 
           const sortedMonths = Object.keys(nextFilesByMonth)
             .map((m) => Number(m))
@@ -4060,6 +4141,7 @@ export function App(props?: AppProps): JSX.Element {
       const scopeToPurge = accountScopeRef.current;
 
       isExplicitlyUnauthenticatedRef.current = true;
+      suppressAutoHealthProbeRef.current = true;
       viewerSubjectRef.current = null;
       accountScopeRef.current = null;
       hydratedScopeRef.current = null;
@@ -4136,7 +4218,7 @@ export function App(props?: AppProps): JSX.Element {
         onToggleDataCheck={showWorkbench ? () => setDataCheckOpen((v) => !v) : undefined}
         llmStatus={llmStatus}
         onTriggerLlmEnhance={
-          showWorkbench && llmStatus === 'ready' ? handleTriggerLlmEnhance : undefined
+          showWorkbench && llmStatus !== 'offline' ? handleTriggerLlmEnhance : undefined
         }
         onExportXlsx={handleExportXlsx}
         onExportCleanDocx={handleExportCleanDocx}
@@ -4192,30 +4274,61 @@ export function App(props?: AppProps): JSX.Element {
                 ? '当前账号已停用或未激活'
                 : authGateState.reason === 'forbidden_role'
                   ? '当前账号暂无访问权限'
-                  : '请通过 ITEINav 登录后使用'}
+                  : authGateState.reason === 'service_unavailable'
+                    ? '身份认证服务暂时不可用'
+                    : '请通过 ITEINav 登录后使用'}
             </h2>
             <p className="itei-auth-gate-desc">
               {authGateState.reason === 'account_disabled'
                 ? '年度工作总结依托 ITEINav 统一身份认证运行，当前账号已被停用或尚未激活。请联系管理员核实状态，或切换有效 ITEINav 账号重新登录。'
                 : authGateState.reason === 'forbidden_role'
                   ? '年度工作总结依托 ITEINav 统一身份认证运行，当前账号角色暂无本应用访问权限。请联系管理员确认授权配置，或使用已授权账号登录。'
-                  : '年度工作总结依托 ITEINav 统一身份认证运行，需在有效的 ITEINav 登录会话下使用。请先前往 ITEINav 完成登录后返回操作。'}
+                  : authGateState.reason === 'service_unavailable'
+                    ? '当前无法连接 ITEINav 身份认证服务，系统已暂停加载工作区以保障账号数据隔离。请稍后点击下方按钮重新检测连接。'
+                    : '年度工作总结依托 ITEINav 统一身份认证运行，需在有效的 ITEINav 登录会话下使用。请先前往 ITEINav 完成登录后返回操作。'}
             </p>
             <div className="itei-auth-gate-actions">
-              <button
-                type="button"
-                className="itei-btn-primary"
-                onClick={() => navigateTo(authGateState.loginUrl)}
-              >
-                前往 ITEINav 登录
-              </button>
-              <button
-                type="button"
-                className="itei-btn-secondary"
-                onClick={() => probeHealthRef.current?.()}
-              >
-                重新检测登录状态
-              </button>
+              {authGateState.reason === 'service_unavailable' ? (
+                <>
+                  <button
+                    type="button"
+                    className="itei-btn-primary"
+                    onClick={() => {
+                      suppressAutoHealthProbeRef.current = false;
+                      probeHealthRef.current?.();
+                    }}
+                  >
+                    重新检测登录状态
+                  </button>
+                  <button
+                    type="button"
+                    className="itei-btn-secondary"
+                    onClick={() => navigateTo(authGateState.loginUrl)}
+                  >
+                    前往 ITEINav 登录
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="itei-btn-primary"
+                    onClick={() => navigateTo(authGateState.loginUrl)}
+                  >
+                    前往 ITEINav 登录
+                  </button>
+                  <button
+                    type="button"
+                    className="itei-btn-secondary"
+                    onClick={() => {
+                      suppressAutoHealthProbeRef.current = false;
+                      probeHealthRef.current?.();
+                    }}
+                  >
+                    重新检测登录状态
+                  </button>
+                </>
+              )}
             </div>
           </section>
         </main>
