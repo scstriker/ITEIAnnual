@@ -1,21 +1,19 @@
 import React from 'react';
 import {
-  IconChevronDown,
-  IconChevronUp,
-  IconDeviceFloppy,
-  IconFileDiff,
+  IconArrowLeft,
+  IconChecklist,
   IconFileSpreadsheet,
   IconFileWord,
   IconLoader2,
-  IconMoon,
   IconPackageExport,
   IconPresentation,
   IconSparkles,
-  IconSun,
 } from '@tabler/icons-react';
 import iteiLogoUrl from '../../design/itei/assets/Logo/itei-logo.png';
 import type { CanonicalAnnualLedger } from '../core/contract';
 import { formatDaysValue } from './labels';
+
+export type CanvasView = 'word' | 'excel' | 'pptx';
 
 export interface PartitionOptionItem {
   key: string;
@@ -31,16 +29,16 @@ export interface AppHeaderViewer {
 
 export interface AppHeaderProps {
   ledger: CanonicalAnnualLedger | null;
-  theme: 'light' | 'dark';
-  onToggleTheme: () => void;
+  canvasView?: CanvasView;
+  onChangeCanvasView?: (view: CanvasView) => void;
+  onBackToCalendar?: () => void;
+  dataCheckOpen?: boolean;
+  pendingCheckCount?: number;
+  onToggleDataCheck?: () => void;
   llmStatus: 'offline' | 'ready' | 'running';
   onTriggerLlmEnhance?: () => void;
-  onExportWorkspaceJson?: () => void;
-  isExportOpen: boolean;
-  onToggleExport: () => void;
   onExportXlsx: () => Promise<void>;
   onExportCleanDocx: () => Promise<void>;
-  onExportTrackChangesDocx: () => Promise<void>;
   onExportPptx: () => Promise<void>;
   onExportAllZip: () => Promise<void>;
   busyExport: string | null;
@@ -53,16 +51,16 @@ export interface AppHeaderProps {
 export function AppHeader(props: AppHeaderProps): JSX.Element {
   const {
     ledger,
-    theme,
-    onToggleTheme,
+    canvasView = 'word',
+    onChangeCanvasView,
+    onBackToCalendar,
+    dataCheckOpen = false,
+    pendingCheckCount = 0,
+    onToggleDataCheck,
     llmStatus,
     onTriggerLlmEnhance,
-    onExportWorkspaceJson,
-    isExportOpen,
-    onToggleExport,
     onExportXlsx,
     onExportCleanDocx,
-    onExportTrackChangesDocx,
     onExportPptx,
     onExportAllZip,
     busyExport,
@@ -78,8 +76,32 @@ export function AppHeader(props: AppHeaderProps): JSX.Element {
       ? viewer.name || viewer.email || viewer.subject
       : null;
 
+  const currentExportLabel =
+    canvasView === 'word'
+      ? busyExport === 'docx-clean'
+        ? '正在生成...'
+        : '导出 Word'
+      : canvasView === 'excel'
+        ? busyExport === 'xlsx'
+          ? '正在生成...'
+          : '导出 Excel'
+        : busyExport === 'pptx'
+          ? '正在生成...'
+          : '导出 PPT';
+
+  const handleExportCurrent = (): void => {
+    if (canvasView === 'word') {
+      void onExportCleanDocx();
+    } else if (canvasView === 'excel') {
+      void onExportXlsx();
+    } else {
+      void onExportPptx();
+    }
+  };
+
   return (
     <div className="itei-header-shell">
+      {/* 第一行：56px ITEI 渐变身份栏（极简干净，去除了快照、深色切换、旧导出下拉等工程项） */}
       <header className="itei-header" role="banner">
         <div className="itei-header-brand">
           <img
@@ -123,126 +145,130 @@ export function AppHeader(props: AppHeaderProps): JSX.Element {
 
           {ledger ? (
             <span className="itei-header-summary">
-              {ledger.meta.employeeName || '未填姓名'} · {ledger.meta.year} 年度 ·{' '}
-              {ledger.coveredMonths.length} 个月 · 核定 {formatDaysValue(ledger.totalAnnualDays)} 天
+              {ledger.meta.employeeName || '未填姓名'} · {ledger.meta.year} 年度（已传{' '}
+              {ledger.coveredMonths.length} 个月，共 {formatDaysValue(ledger.totalAnnualDays)} 天）
             </span>
-          ) : null}
-
-          {ledger && onTriggerLlmEnhance && llmStatus !== 'offline' ? (
-            <button
-              type="button"
-              className="itei-header-btn"
-              onClick={onTriggerLlmEnhance}
-              disabled={llmStatus === 'running'}
-            >
-              {llmStatus === 'running' ? (
-                <IconLoader2 size={15} stroke={2} aria-hidden="true" />
-              ) : (
-                <IconSparkles size={15} stroke={2} aria-hidden="true" />
-              )}
-              <span>{llmStatus === 'running' ? '正在智能润色' : '智能润色'}</span>
-            </button>
-          ) : null}
-
-          {ledger && onExportWorkspaceJson ? (
-            <button
-              type="button"
-              className="itei-header-btn"
-              onClick={onExportWorkspaceJson}
-            >
-              <IconDeviceFloppy size={15} stroke={2} aria-hidden="true" />
-              <span>保存快照</span>
-            </button>
-          ) : null}
-
-          <button
-            type="button"
-            className="itei-header-btn"
-            aria-label={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
-            onClick={onToggleTheme}
-          >
-            {theme === 'dark' ? (
-              <IconSun size={15} stroke={2} aria-hidden="true" />
-            ) : (
-              <IconMoon size={15} stroke={2} aria-hidden="true" />
-            )}
-            <span>{theme === 'dark' ? '浅色' : '深色'}</span>
-          </button>
-
-          {ledger ? (
-            <button
-              type="button"
-              className="itei-header-btn itei-header-btn-solid"
-              aria-expanded={isExportOpen}
-              onClick={onToggleExport}
-            >
-              <span>导出文件</span>
-              {isExportOpen ? (
-                <IconChevronUp size={15} stroke={2} aria-hidden="true" />
-              ) : (
-                <IconChevronDown size={15} stroke={2} aria-hidden="true" />
-              )}
-            </button>
           ) : null}
         </div>
       </header>
       <div className="itei-header-rule" />
 
-      {ledger && isExportOpen ? (
-        <div className="itei-export-strip" role="region" aria-label="导出文件选择栏">
-          <div className="itei-export-strip-meta">
-            全部文件由当前核定台账同步生成（{ledger.meta.year} 年度 · {ledger.projects.length} 项项目 ·{' '}
-            {formatDaysValue(ledger.totalAnnualDays)} 天）
+      {/* 第二行：46px 全宽白底命令行（仅在工作台视图展示） */}
+      {ledger ? (
+        <div className="itei-cmdbar" role="toolbar" aria-label="工作台操作栏">
+          <div className="itei-cmdbar-left">
+            {onBackToCalendar ? (
+              <>
+                <button
+                  type="button"
+                  className="itei-cmd-back-btn"
+                  onClick={onBackToCalendar}
+                >
+                  <IconArrowLeft size={15} stroke={2} aria-hidden="true" />
+                  <span>返回月历</span>
+                </button>
+                <span className="itei-cmd-sep" aria-hidden="true" />
+              </>
+            ) : null}
+
+            <div className="itei-canvas-tabs" role="tablist" aria-label="成稿视图切换">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={canvasView === 'word'}
+                className={`itei-canvas-tab ${canvasView === 'word' ? 'is-active' : ''}`.trim()}
+                onClick={() => onChangeCanvasView?.('word')}
+              >
+                <IconFileWord size={16} stroke={2} aria-hidden="true" />
+                <span>考核表</span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={canvasView === 'excel'}
+                className={`itei-canvas-tab ${canvasView === 'excel' ? 'is-active' : ''}`.trim()}
+                onClick={() => onChangeCanvasView?.('excel')}
+              >
+                <IconFileSpreadsheet size={16} stroke={2} aria-hidden="true" />
+                <span>Excel 台账</span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={canvasView === 'pptx'}
+                className={`itei-canvas-tab ${canvasView === 'pptx' ? 'is-active' : ''}`.trim()}
+                onClick={() => onChangeCanvasView?.('pptx')}
+              >
+                <IconPresentation size={16} stroke={2} aria-hidden="true" />
+                <span>述职 PPT</span>
+              </button>
+            </div>
           </div>
-          <div className="itei-export-strip-actions">
+
+          <div className="itei-cmdbar-right">
+            <span className="itei-save-pill" role="status">
+              已自动保存
+            </span>
+
+            {onTriggerLlmEnhance && llmStatus !== 'offline' ? (
+              <button
+                type="button"
+                className="itei-btn itei-btn-sm"
+                onClick={onTriggerLlmEnhance}
+                disabled={llmStatus === 'running'}
+              >
+                {llmStatus === 'running' ? (
+                  <IconLoader2 size={15} stroke={2} aria-hidden="true" />
+                ) : (
+                  <IconSparkles size={15} stroke={2} aria-hidden="true" />
+                )}
+                <span>{llmStatus === 'running' ? '正在智能润色' : '智能润色'}</span>
+              </button>
+            ) : null}
+
+            {canvasView !== 'pptx' && onToggleDataCheck ? (
+              <button
+                type="button"
+                className={`itei-btn itei-btn-sm itei-check-toggle ${dataCheckOpen ? 'is-open' : ''}`.trim()}
+                aria-pressed={dataCheckOpen}
+                onClick={onToggleDataCheck}
+              >
+                <IconChecklist size={15} stroke={2} aria-hidden="true" />
+                <span>{dataCheckOpen ? '收起数据核对' : '数据核对'}</span>
+                {pendingCheckCount > 0 ? (
+                  <span className="itei-badge-red">{pendingCheckCount}</span>
+                ) : (
+                  <span className="itei-badge-ok">已对齐</span>
+                )}
+              </button>
+            ) : null}
+
             <button
               type="button"
               className="itei-btn-primary itei-btn-sm"
               disabled={isBusy}
-              onClick={() => void onExportCleanDocx()}
+              onClick={handleExportCurrent}
             >
-              <IconFileWord size={15} stroke={2} aria-hidden="true" />
-              <span>{busyExport === 'docx-clean' ? '正在生成...' : '考核表（正式清稿 .docx）'}</span>
+              {canvasView === 'word' ? (
+                <IconFileWord size={15} stroke={2} aria-hidden="true" />
+              ) : canvasView === 'excel' ? (
+                <IconFileSpreadsheet size={15} stroke={2} aria-hidden="true" />
+              ) : (
+                <IconPresentation size={15} stroke={2} aria-hidden="true" />
+              )}
+              <span>{currentExportLabel}</span>
             </button>
 
             <button
               type="button"
               className="itei-btn-secondary itei-btn-sm"
-              disabled={isBusy}
-              onClick={() => void onExportTrackChangesDocx()}
-            >
-              <IconFileDiff size={15} stroke={2} aria-hidden="true" />
-              <span>{busyExport === 'docx-track' ? '正在生成...' : '考核表（含修订批注 .docx）'}</span>
-            </button>
-
-            <button
-              type="button"
-              className="itei-btn-secondary itei-btn-sm"
-              disabled={isBusy}
-              onClick={() => void onExportXlsx()}
-            >
-              <IconFileSpreadsheet size={15} stroke={2} aria-hidden="true" />
-              <span>{busyExport === 'xlsx' ? '正在生成...' : '年度台账（.xlsx）'}</span>
-            </button>
-
-            <button
-              type="button"
-              className="itei-btn-secondary itei-btn-sm"
-              disabled={isBusy}
-              onClick={() => void onExportPptx()}
-            >
-              <IconPresentation size={15} stroke={2} aria-hidden="true" />
-              <span>{busyExport === 'pptx' ? '正在生成...' : '述职报告（.pptx）'}</span>
-            </button>
-
-            <button
-              type="button"
-              className="itei-btn itei-btn-sm"
               disabled={isBusy}
               onClick={() => void onExportAllZip()}
             >
               <IconPackageExport size={15} stroke={2} aria-hidden="true" />
-              <span>{busyExport === 'zip' ? '正在打包...' : '打包四件套（.zip）'}</span>
+              <span>{busyExport === 'zip' ? '正在打包...' : '打包全部'}</span>
             </button>
           </div>
         </div>

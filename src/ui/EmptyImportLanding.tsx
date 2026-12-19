@@ -40,6 +40,7 @@ export interface EmptyImportLandingProps {
   isProcessing: boolean;
   bundle?: IngestionBundle | null;
   ledger?: CanonicalAnnualLedger | null;
+  isReturningFromWorkbench?: boolean;
   onUploadMonthly: (files: MonthlyFileInput[], guardToken?: string) => void;
   onEnterWorkbench?: () => void;
   onUploadError?: (message: string) => void;
@@ -52,6 +53,7 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
     isProcessing,
     bundle,
     ledger,
+    isReturningFromWorkbench = false,
     onUploadMonthly,
     onEnterWorkbench,
     onUploadError,
@@ -366,9 +368,15 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
               type="button"
               className="itei-btn-primary"
               disabled={isProcessing}
-              onClick={() => setIsConfirmOpen(true)}
+              onClick={() => {
+                if (isReturningFromWorkbench) {
+                  onEnterWorkbench?.();
+                } else {
+                  setIsConfirmOpen(true);
+                }
+              }}
             >
-              <span>汇总生成年度考核表</span>
+              <span>{isReturningFromWorkbench ? '返回工作台' : '汇总生成年度考核表'}</span>
             </button>
           </div>
         </>
