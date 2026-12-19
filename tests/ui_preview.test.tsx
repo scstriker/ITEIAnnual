@@ -20,7 +20,21 @@ afterEach(() => {
   cleanup();
 });
 
-function makeMockLedger(): CanonicalAnnualLedger {
+function makeMockLedger(overrides?: {
+  employeeName?: string;
+  year?: number;
+  jobTitle?: string;
+  selfEvaluation?: string;
+  mdesInsertedText?: string;
+}): CanonicalAnnualLedger {
+  const employeeName = overrides?.employeeName ?? '陈实';
+  const year = overrides?.year ?? 2026;
+  const jobTitle = overrides?.jobTitle ?? '工程师';
+  const selfEvaluation = overrides?.selfEvaluation ?? '工作扎实严谨，注重工具链沉淀。';
+  const mdesInsertedText =
+    overrides?.mdesInsertedText ??
+    '建成医疗器械产业数据系统（MDES），收敛形成 8 类核心指标簇实施规格书并上线运行。';
+
   const categories = {} as Record<ITEICategoryId, CategoryLedger>;
   const categoryGoals = {} as Record<ITEICategoryId, string>;
   const categorySegments = {} as Record<ITEICategoryId, RevisionSegment[]>;
@@ -51,7 +65,7 @@ function makeMockLedger(): CanonicalAnnualLedger {
     categoryId: 6,
     titlePrefix: '【医疗器械产业数据系统（MDES）】',
     deletedEarlyText: '早期阶段（5–6 月）：开展医疗装备数据调研，梳理 227 项基础指标',
-    insertedFinalText: '建成医疗器械产业数据系统（MDES），收敛形成 8 类核心指标簇实施规格书并上线运行。',
+    insertedFinalText: mdesInsertedText,
     conciseFinalText: '建成 MDES 系统并完成 8 类指标簇规格书。',
     rawConcatFallbackText: '5 月：医疗装备数据调研；9–10 月：医疗器械产业数据系统开发。',
     mode: 'pending',
@@ -69,10 +83,10 @@ function makeMockLedger(): CanonicalAnnualLedger {
 
   return {
     meta: {
-      year: 2026,
-      employeeName: '陈实',
+      year,
+      employeeName,
       department: '传感与仪器中心',
-      jobTitle: '工程师',
+      jobTitle,
     },
     coveredMonths: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     missingMonths: [11, 12],
@@ -109,10 +123,10 @@ function makeMockLedger(): CanonicalAnnualLedger {
     ipRecords: [],
     projectSheetRecords: [],
     document: {
-      coverYear: 2026,
-      employeeName: '陈实',
+      coverYear: year,
+      employeeName,
       department: '传感与仪器中心',
-      jobTitle: '工程师',
+      jobTitle,
       goalsOverview: '一是推进高端仪器纵向科研；二是深化医疗装备产业支撑与数字化平台建设。',
       categoryGoals,
       reportOverviewIntro: '围绕医疗装备科研攻关与数字化平台主线开展工作，1–10 月累计工作量 155 天。',
@@ -121,7 +135,7 @@ function makeMockLedger(): CanonicalAnnualLedger {
       flagshipTechAchievements: '（2）技术类：建成医疗器械产业数据系统（MDES）。',
       categoryExecutionIntro: { 6: '围绕中心科研工具链与产业数据库持续建设：' },
       categorySegments,
-      selfEvaluation: '工作扎实严谨，注重工具链沉淀。',
+      selfEvaluation,
       effortDirections: '一是补齐 11–12 月收官验收；二是深化平台化推广。',
       suggestions: '建议持续推进中心共性科研软件底座统一化。',
       lintFixesApplied: [],
@@ -129,25 +143,36 @@ function makeMockLedger(): CanonicalAnnualLedger {
   };
 }
 
-describe('AssessmentWordView (Unified Exact 32x10 Word Layout & Side Inspector)', () => {
-  it('renders unified formal Word A4 cover + exact 10-col assessment grid without redline clutter on paper', () => {
+describe('AssessmentWordView (Exact 32x10 Word Layout, Editable Cover & Inline Cards)', () => {
+  it('renders formal Word A4 cover with inline editing, exact 10-col grid, and Canvas-style inline segment edit & provenance cards', () => {
     const ledger = makeMockLedger();
     const onUpdateSegment = vi.fn();
     const onUpdateDocField = vi.fn();
+    const onChangeMeta = vi.fn();
 
     const { container } = render(
       <AssessmentWordView
         ledger={ledger}
-        inspectorOpen={true}
         onUpdateSegment={onUpdateSegment}
         onUpdateDocField={onUpdateDocField}
+        onChangeMeta={onChangeMeta}
       />,
     );
 
     // 封面与 10 列固定宽度网格
     expect(screen.getByText('仪综所2026年度')).toBeDefined();
     expect(screen.getByText('考核表')).toBeDefined();
+    expect(screen.getByRole('button', { name: /直达「一、本人述职」正文/ })).toBeDefined();
     expect(container.querySelectorAll('col[class^="itei-wcol-"]').length).toBe(10);
+
+    // 封面字段原地点击修改
+    fireEvent.click(screen.getByTitle('点击修改技术职务'));
+    const jobInput = screen.getByLabelText('修改封面技术职务') as HTMLInputElement;
+    fireEvent.change(jobInput, { target: { value: '高级工程师' } });
+    fireEvent.blur(jobInput);
+    expect(onChangeMeta).toHaveBeenCalledWith(
+      expect.objectContaining({ jobTitle: '高级工程师' }),
+    );
 
     // 严格对齐 Word 考核表第二部分（考核结果 10 列加权网格与签字/公章/备注）
     expect(screen.getByText(/本人签字：/)).toBeDefined();
@@ -165,33 +190,228 @@ describe('AssessmentWordView (Unified Exact 32x10 Word Layout & Side Inspector)'
     expect(screen.getAllByText('（2）纵向项目申报').length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText(/纵向项目申报（0天）/)).toBeNull();
 
-    // 主纸张统一为干净正式版式，不再布满 <del>/<ins>
+    // 主纸张统一为干净正式版式，无待审阅/pending 等工程标签，无右侧旧审阅窗格
     const paper = screen.getByLabelText('仪综所年度考核表正文');
     expect(paper.querySelectorAll('del').length).toBe(0);
     expect(paper.querySelectorAll('ins').length).toBe(0);
-
-    // 右侧审阅窗格显示中文状态（无英文 pending）与月报出处
-    expect(screen.getByText('待审阅')).toBeDefined();
+    expect(screen.queryByText('待审阅')).toBeNull();
     expect(screen.queryByText('pending')).toBeNull();
+
+    // 点击项目段落原地展开编辑与出处卡，切换版本仅更新本地草稿，点击完成修改后才提交
+    fireEvent.click(screen.getByText(/收敛形成 8 类核心指标簇实施规格书并上线运行/));
+    const segTextarea = screen.getByLabelText('直接修改文字') as HTMLTextAreaElement;
+    fireEvent.click(screen.getByRole('button', { name: '精简版' }));
+    expect(segTextarea.value).toBe('建成 MDES 系统并完成 8 类指标簇规格书。');
+    expect(onUpdateSegment).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: '月报原句' }));
+    expect(segTextarea.value).toBe('5 月：医疗装备数据调研；9–10 月：医疗器械产业数据系统开发。');
+    expect(onUpdateSegment).not.toHaveBeenCalled();
+
+    // 展开月报原始出处
+    fireEvent.click(screen.getByRole('button', { name: /查看月报原始出处/ }));
     expect(screen.getByText(/5 月 B8/)).toBeDefined();
     expect(screen.getByText(/6 月 B7/)).toBeDefined();
 
-    // 版本切换（精简版 / 月报原句）
-    fireEvent.click(screen.getByRole('button', { name: '精简版' }));
-    expect(onUpdateSegment).toHaveBeenCalledWith('seg-mdes', { mode: 'concise' });
-
-    fireEvent.click(screen.getByRole('button', { name: '月报原句' }));
+    // 点击完成修改提交当前选中的版本
+    fireEvent.click(screen.getByRole('button', { name: '完成修改' }));
     expect(onUpdateSegment).toHaveBeenCalledWith('seg-mdes', { mode: 'reverted' });
 
-    // 可编辑汇总段落（带完成 / 取消）
+    // 原地编辑自由段落（点击完成修改合拢）
     fireEvent.click(screen.getByText('工作扎实严谨，注重工具链沉淀。'));
     const editor = screen.getByLabelText(/编辑：自我评价/) as HTMLTextAreaElement;
     fireEvent.change(editor, { target: { value: '工作扎实严谨，按期完成各项任务。' } });
-    fireEvent.click(screen.getByRole('button', { name: '完成' }));
+    fireEvent.click(screen.getByRole('button', { name: '完成修改' }));
     expect(onUpdateDocField).toHaveBeenCalledWith(
       'selfEvaluation',
       '工作扎实严谨，按期完成各项任务。',
     );
+  });
+
+  it('defers segment version switches until clicking 完成修改 so Cancel/Escape/toggle never mutates body (P2 #2)', () => {
+    const ledger = makeMockLedger();
+    const onUpdateSegment = vi.fn();
+    const onUpdateDocField = vi.fn();
+
+    render(
+      <AssessmentWordView
+        ledger={ledger}
+        onUpdateSegment={onUpdateSegment}
+        onUpdateDocField={onUpdateDocField}
+      />,
+    );
+
+    // 1. Open segment, switch to 精简版 & 月报原句, then click 取消 -> never calls onUpdateSegment
+    fireEvent.click(screen.getByText(/收敛形成 8 类核心指标簇实施规格书并上线运行/));
+    const fullBtn = screen.getByRole('button', { name: '完整版' });
+    const conciseBtn = screen.getByRole('button', { name: '精简版' });
+    const rawBtn = screen.getByRole('button', { name: '月报原句' });
+    const textarea = screen.getByLabelText('直接修改文字') as HTMLTextAreaElement;
+
+    expect(fullBtn.className).toContain('is-active');
+    expect(conciseBtn.className).not.toContain('is-active');
+    expect(rawBtn.className).not.toContain('is-active');
+
+    fireEvent.click(conciseBtn);
+    expect(textarea.value).toBe('建成 MDES 系统并完成 8 类指标簇规格书。');
+    expect(conciseBtn.className).toContain('is-active');
+    expect(fullBtn.className).not.toContain('is-active');
+    expect(onUpdateSegment).not.toHaveBeenCalled();
+
+    fireEvent.click(rawBtn);
+    expect(textarea.value).toBe('5 月：医疗装备数据调研；9–10 月：医疗器械产业数据系统开发。');
+    expect(rawBtn.className).toContain('is-active');
+    expect(conciseBtn.className).not.toContain('is-active');
+    expect(onUpdateSegment).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(screen.queryByLabelText('直接修改文字')).toBeNull();
+    expect(onUpdateSegment).not.toHaveBeenCalled();
+    expect(screen.getByText(/收敛形成 8 类核心指标簇实施规格书并上线运行/)).toBeDefined();
+
+    // 2. Switching version then closing via Escape or toggling header must also NOT call onUpdateSegment
+    fireEvent.click(screen.getByText(/收敛形成 8 类核心指标簇实施规格书并上线运行/));
+    fireEvent.click(screen.getByRole('button', { name: '精简版' }));
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByLabelText('直接修改文字')).toBeNull();
+    expect(onUpdateSegment).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByText(/收敛形成 8 类核心指标簇实施规格书并上线运行/));
+    fireEvent.click(screen.getByRole('button', { name: '月报原句' }));
+    fireEvent.click(screen.getByText(/收敛形成 8 类核心指标簇实施规格书并上线运行/));
+    expect(screen.queryByLabelText('直接修改文字')).toBeNull();
+    expect(onUpdateSegment).not.toHaveBeenCalled();
+
+    // 3. Reopen, click 精简版, click 完成修改 -> commits { mode: 'concise' }
+    fireEvent.click(screen.getByText(/收敛形成 8 类核心指标簇实施规格书并上线运行/));
+    fireEvent.click(screen.getByRole('button', { name: '精简版' }));
+    fireEvent.click(screen.getByRole('button', { name: '完成修改' }));
+    expect(onUpdateSegment).toHaveBeenCalledTimes(1);
+    expect(onUpdateSegment).toHaveBeenCalledWith('seg-mdes', { mode: 'concise' });
+    expect(screen.queryByLabelText('直接修改文字')).toBeNull();
+
+    // 4. Reopen, click 精简版, manually edit textarea, click 完成修改 -> commits { mode: 'custom', customText }
+    onUpdateSegment.mockClear();
+    fireEvent.click(screen.getByText(/收敛形成 8 类核心指标簇实施规格书并上线运行/));
+    fireEvent.click(screen.getByRole('button', { name: '精简版' }));
+    const editArea = screen.getByLabelText('直接修改文字') as HTMLTextAreaElement;
+    fireEvent.change(editArea, { target: { value: '建成 MDES 系统并完成全部验收交付。' } });
+    expect(screen.getByRole('button', { name: '完整版' }).className).not.toContain('is-active');
+    expect(screen.getByRole('button', { name: '精简版' }).className).not.toContain('is-active');
+    expect(screen.getByRole('button', { name: '月报原句' }).className).not.toContain('is-active');
+
+    fireEvent.click(screen.getByRole('button', { name: '完成修改' }));
+    expect(onUpdateSegment).toHaveBeenCalledTimes(1);
+    expect(onUpdateSegment).toHaveBeenCalledWith('seg-mdes', {
+      mode: 'custom',
+      customText: '，建成 MDES 系统并完成全部验收交付。',
+    });
+  });
+
+  it('resets all local inline editing drafts when switching partitions or employees (P1 #3)', () => {
+    const ledgerA = makeMockLedger({
+      employeeName: '陈实',
+      year: 2026,
+      jobTitle: '工程师',
+      selfEvaluation: '陈实原有自我评价。',
+      mdesInsertedText: '陈实原版 MDES 成果描述。',
+    });
+    const ledgerB = makeMockLedger({
+      employeeName: '周明轩',
+      year: 2026,
+      jobTitle: '高级工程师',
+      selfEvaluation: '周明轩原有自我评价。',
+      mdesInsertedText: '周明轩原版 MDES 成果描述。',
+    });
+    const onUpdateSegment = vi.fn();
+    const onUpdateDocField = vi.fn();
+    const onChangeMeta = vi.fn();
+
+    // Case 1: Segment draft leakage blocked when partitionKey + employee changes (same segmentId: 'seg-mdes')
+    const { rerender } = render(
+      <AssessmentWordView
+        partitionKey="陈实::2026"
+        ledger={ledgerA}
+        onUpdateSegment={onUpdateSegment}
+        onUpdateDocField={onUpdateDocField}
+        onChangeMeta={onChangeMeta}
+      />,
+    );
+
+    fireEvent.click(screen.getByText(/陈实原版 MDES 成果描述/));
+    const segInputA = screen.getByLabelText('直接修改文字') as HTMLTextAreaElement;
+    fireEvent.change(segInputA, { target: { value: '陈实未提交草稿' } });
+    expect(segInputA.value).toBe('陈实未提交草稿');
+
+    rerender(
+      <AssessmentWordView
+        partitionKey="周明轩::2026"
+        ledger={ledgerB}
+        onUpdateSegment={onUpdateSegment}
+        onUpdateDocField={onUpdateDocField}
+        onChangeMeta={onChangeMeta}
+      />,
+    );
+
+    expect(screen.queryByLabelText('直接修改文字')).toBeNull();
+    expect(screen.queryByDisplayValue('陈实未提交草稿')).toBeNull();
+    expect(onUpdateSegment).not.toHaveBeenCalled();
+
+    // Opening Person B's same segmentId loads Person B's text, never Person A's draft
+    fireEvent.click(screen.getByText(/周明轩原版 MDES 成果描述/));
+    expect((screen.getByLabelText('直接修改文字') as HTMLTextAreaElement).value).toBe(
+      '周明轩原版 MDES 成果描述。',
+    );
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+
+    // Case 2: Free-text field (selfEvaluation) draft resets on workspace switch (even without explicit partitionKey)
+    rerender(
+      <AssessmentWordView
+        ledger={ledgerA}
+        onUpdateSegment={onUpdateSegment}
+        onUpdateDocField={onUpdateDocField}
+        onChangeMeta={onChangeMeta}
+      />,
+    );
+    fireEvent.click(screen.getByText('陈实原有自我评价。'));
+    const evalEditorA = screen.getByLabelText(/编辑：自我评价/) as HTMLTextAreaElement;
+    fireEvent.change(evalEditorA, { target: { value: '陈实自评未提交草稿' } });
+    expect(evalEditorA.value).toBe('陈实自评未提交草稿');
+
+    rerender(
+      <AssessmentWordView
+        ledger={ledgerB}
+        onUpdateSegment={onUpdateSegment}
+        onUpdateDocField={onUpdateDocField}
+        onChangeMeta={onChangeMeta}
+      />,
+    );
+    expect(screen.queryByLabelText(/编辑：自我评价/)).toBeNull();
+    expect(screen.queryByDisplayValue('陈实自评未提交草稿')).toBeNull();
+    expect(onUpdateDocField).not.toHaveBeenCalled();
+
+    // Case 3: Cover field (jobTitle) draft resets on workspace switch (e.g. switching year or person)
+    fireEvent.click(screen.getByTitle('点击修改技术职务'));
+    const coverInputB = screen.getByLabelText('修改封面技术职务') as HTMLInputElement;
+    fireEvent.change(coverInputB, { target: { value: '周明轩临时职务草稿' } });
+    expect(coverInputB.value).toBe('周明轩临时职务草稿');
+
+    const ledgerB2025 = makeMockLedger({
+      employeeName: '周明轩',
+      year: 2025,
+      jobTitle: '工程师',
+    });
+    rerender(
+      <AssessmentWordView
+        ledger={ledgerB2025}
+        onUpdateSegment={onUpdateSegment}
+        onUpdateDocField={onUpdateDocField}
+        onChangeMeta={onChangeMeta}
+      />,
+    );
+    expect(screen.queryByLabelText('修改封面技术职务')).toBeNull();
+    expect(screen.queryByDisplayValue('周明轩临时职务草稿')).toBeNull();
+    expect(onChangeMeta).not.toHaveBeenCalled();
   });
 
   it('idempotently integrates static bundle, worker module and portal card into a target ITEINav directory (AC-012)', () => {

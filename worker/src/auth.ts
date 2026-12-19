@@ -7,6 +7,20 @@
  * 3. Local development explicit flag (`DEV_BYPASS_AUTH === 'true'`, disabled when `ENVIRONMENT === 'production'`).
  */
 
+export interface IdentityDirectoryAccount {
+  id: string;
+  username: string;
+  email: string;
+  role: string;
+  active: boolean;
+  name?: string;
+}
+
+export interface IdentityDirectoryBinding {
+  getAccountByEmail(email: string): Promise<IdentityDirectoryAccount | null>;
+  getAccountBySession?(cookie: string): Promise<IdentityDirectoryAccount | null>;
+}
+
 export interface AuthEnv {
   CF_ACCESS_TEAM_DOMAIN?: string;
   ACCESS_TEAM_DOMAIN?: string;
@@ -17,6 +31,10 @@ export interface AuthEnv {
   DEV_BYPASS_AUTH?: string;
   ENVIRONMENT?: string;
   ALLOWED_ORIGINS?: string;
+  IDENTITY?: IdentityDirectoryBinding;
+  AUTH_MODE?: 'access' | 'session';
+  ITEINAV_LOGIN_URL?: string;
+  ITEINAV_LOGOUT_URL?: string;
 }
 
 export type AuthMethod = 'cf-access-jwt' | 'iteinav-session' | 'dev-bypass';
@@ -27,11 +45,13 @@ export type AuthResult =
       method: AuthMethod;
       subject: string;
       email?: string;
+      username?: string;
       name?: string;
+      role?: string;
     }
   | {
       ok: false;
-      status: 401 | 503;
+      status: 401 | 403 | 503;
       code: string;
       message: string;
     };
@@ -43,29 +63,85 @@ export interface AuthVerifyOptions {
   verifyTimeoutMs?: number;
 }
 
+const ALLOWED_ACCOUNT_ROLES = new Set(['admin', 'user']);
+
 export interface ValidatedContextUser {
   subject: string;
   email?: string;
+  username?: string;
   name?: string;
+  role?: string;
 }
 
-export function extractContextUser(raw: unknown): ValidatedContextUser | null {
+export type ContextUserAccessResult =
+  | ({ ok: true } & ValidatedContextUser)
+  | {
+      ok: false;
+      status: 403;
+      code: 'account_disabled' | 'forbidden_role';
+      message: string;
+    };
+
+export function validateContextUserAccess(raw: unknown): ContextUserAccessResult | null {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
     return null;
   }
   const rec = raw as Record<string, unknown>;
+  if (rec.active === false || rec.active === 0 || rec.banned === true || rec.banned === 1) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'account_disabled',
+      message: '当前 ITEINav 账号已停用或未激活，无法访问。',
+    };
+  }
+
+  const rawRole = typeof rec.role === 'string' ? rec.role.trim() : '';
+  if (rawRole !== '' && !ALLOWED_ACCOUNT_ROLES.has(rawRole)) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'forbidden_role',
+      message: '当前账号无访问年度工作总结应用的权限。',
+    };
+  }
+
   const id = typeof rec.id === 'string' && rec.id.trim().length > 0 ? rec.id.trim() : undefined;
   const email =
     typeof rec.email === 'string' && rec.email.trim().length > 0 ? rec.email.trim() : undefined;
+  const username =
+    typeof rec.username === 'string' && rec.username.trim().length > 0
+      ? rec.username.trim()
+      : undefined;
   const name =
     typeof rec.name === 'string' && rec.name.trim().length > 0 ? rec.name.trim() : undefined;
-  if (!id && !email) {
+  const role = rawRole !== '' ? rawRole : undefined;
+
+  if (!email && !id && !username) {
+    return null;
+  }
+
+  return {
+    ok: true,
+    subject: email ?? id ?? username!,
+    ...(email ? { email } : {}),
+    ...(username ? { username } : {}),
+    ...(name ? { name } : {}),
+    ...(role ? { role } : {}),
+  };
+}
+
+export function extractContextUser(raw: unknown): ValidatedContextUser | null {
+  const validated = validateContextUserAccess(raw);
+  if (!validated || !validated.ok) {
     return null;
   }
   return {
-    subject: email ?? id!,
-    ...(email ? { email } : {}),
-    ...(name ? { name } : {}),
+    subject: validated.subject,
+    ...(validated.email ? { email: validated.email } : {}),
+    ...(validated.username ? { username: validated.username } : {}),
+    ...(validated.name ? { name: validated.name } : {}),
+    ...(validated.role ? { role: validated.role } : {}),
   };
 }
 
@@ -538,20 +614,67 @@ async function verifyBetterAuthViaEndpoint(
   }
 }
 
+function isAccountDisabledOrBanned(account: IdentityDirectoryAccount): boolean {
+  const rec = account as unknown as Record<string, unknown>;
+  return !account.active || rec.banned === true || rec.banned === 1;
+}
+
+function buildIdentityAuthSuccess(
+  account: IdentityDirectoryAccount,
+  method: AuthMethod,
+  fallbackEmail?: string,
+): AuthResult {
+  if (isAccountDisabledOrBanned(account)) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'account_disabled',
+      message: '当前 ITEINav 账号已停用或未激活，无法访问。',
+    };
+  }
+  const normalizedRole = typeof account.role === 'string' ? account.role.trim() : '';
+  if (!ALLOWED_ACCOUNT_ROLES.has(normalizedRole)) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'forbidden_role',
+      message: '当前账号无访问年度工作总结应用的权限。',
+    };
+  }
+  const email = account.email?.trim() || fallbackEmail;
+  const id = account.id?.trim();
+  const username = account.username?.trim();
+  const name = account.name?.trim();
+  return {
+    ok: true,
+    method,
+    subject: email || id || username || 'iteinav-user',
+    ...(email ? { email } : {}),
+    ...(username ? { username } : {}),
+    ...(name ? { name } : {}),
+    role: normalizedRole,
+  };
+}
+
 export async function verifyZeroTrustRequest(
   request: Request,
   env: AuthEnv,
   options: AuthVerifyOptions = {},
 ): Promise<AuthResult> {
-  // 0. Upstream ITEINav Hono pre-authenticated context user (c.get('user'))
-  const contextUser = extractContextUser(options.contextUser);
-  if (contextUser) {
+  // 0. Upstream ITEINav pre-authenticated context user (c.get('user') / TeamAccount)
+  const contextAccess = validateContextUserAccess(options.contextUser);
+  if (contextAccess) {
+    if (!contextAccess.ok) {
+      return contextAccess;
+    }
     return {
       ok: true,
       method: 'iteinav-session',
-      subject: contextUser.subject,
-      ...(contextUser.email ? { email: contextUser.email } : {}),
-      ...(contextUser.name ? { name: contextUser.name } : {}),
+      subject: contextAccess.subject,
+      ...(contextAccess.email ? { email: contextAccess.email } : {}),
+      ...(contextAccess.username ? { username: contextAccess.username } : {}),
+      ...(contextAccess.name ? { name: contextAccess.name } : {}),
+      ...(contextAccess.role ? { role: contextAccess.role } : {}),
     };
   }
 
@@ -564,14 +687,47 @@ export async function verifyZeroTrustRequest(
     };
   }
 
-  // 2. Cloudflare Access JWT (Cf-Access-Jwt-Assertion)
+  // 2. Cloudflare Access JWT (Cf-Access-Jwt-Assertion) + optional IdentityDirectory status gate
   const cfJwt = request.headers.get('cf-access-jwt-assertion')?.trim();
   const teamDomain = (env.CF_ACCESS_TEAM_DOMAIN ?? env.ACCESS_TEAM_DOMAIN ?? '').trim();
   const audience = (env.CF_ACCESS_AUD ?? env.ACCESS_AUD ?? '').trim();
 
   if (cfJwt && teamDomain && audience) {
     const cfResult = await verifyCloudflareAccessToken(cfJwt, teamDomain, audience, options);
-    if (cfResult.ok || cfResult.status === 503) {
+    if (cfResult.ok) {
+      if (env.IDENTITY && typeof env.IDENTITY.getAccountByEmail === 'function') {
+        if (!cfResult.email) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'account_disabled',
+            message: 'Cloudflare Access 凭证缺少邮箱声明，无法完成 ITEINav 账号校验。',
+          };
+        }
+        let account: IdentityDirectoryAccount | null;
+        try {
+          account = await env.IDENTITY.getAccountByEmail(cfResult.email);
+        } catch {
+          return {
+            ok: false,
+            status: 503,
+            code: 'identity_unavailable',
+            message: '无法连接 ITEINav 身份目录服务，请稍后重试。',
+          };
+        }
+        if (!account) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'account_disabled',
+            message: '当前 ITEINav 账号不存在或已停用，无法访问。',
+          };
+        }
+        return buildIdentityAuthSuccess(account, 'cf-access-jwt', cfResult.email);
+      }
+      return cfResult;
+    }
+    if (cfResult.status === 503) {
       return cfResult;
     }
     if (!request.headers.get('cookie')) {
@@ -579,45 +735,64 @@ export async function verifyZeroTrustRequest(
     }
   }
 
-  // 3. ITEINav Better Auth session cookie verification
+  // 3. ITEINav IdentityDirectory RPC (`getAccountBySession`) & Better Auth cookie fallback
   const cookieHeader = request.headers.get('cookie');
-  const betterAuthSecret = env.BETTER_AUTH_SECRET?.trim();
-  const verifyUrl = env.ITEINAV_AUTH_VERIFY_URL?.trim();
+  const sessionModeEnabled = env.AUTH_MODE === 'session' || !env.AUTH_MODE;
 
-  if (cookieHeader) {
-    let cookieCheck: { ok: true; tokenId: string } | { ok: false } | null = null;
-    if (betterAuthSecret) {
-      cookieCheck = await verifyBetterAuthCookie(cookieHeader, betterAuthSecret);
-    }
+  if (cookieHeader && sessionModeEnabled) {
+    if (env.IDENTITY && typeof env.IDENTITY.getAccountBySession === 'function') {
+      let account: IdentityDirectoryAccount | null;
+      try {
+        account = await env.IDENTITY.getAccountBySession(cookieHeader);
+      } catch {
+        return {
+          ok: false,
+          status: 503,
+          code: 'identity_unavailable',
+          message: '无法连接 ITEINav 身份目录服务，请稍后重试。',
+        };
+      }
+      if (account) {
+        return buildIdentityAuthSuccess(account, 'iteinav-session');
+      }
+    } else {
+      const betterAuthSecret = env.BETTER_AUTH_SECRET?.trim();
+      const verifyUrl = env.ITEINAV_AUTH_VERIFY_URL?.trim();
 
-    // Fail cookie auth immediately when BETTER_AUTH_SECRET is configured and HMAC fails
-    const hmacPassedOrUnconfigured = !betterAuthSecret || Boolean(cookieCheck?.ok);
+      let cookieCheck: { ok: true; tokenId: string } | { ok: false } | null = null;
+      if (betterAuthSecret) {
+        cookieCheck = await verifyBetterAuthCookie(cookieHeader, betterAuthSecret);
+      }
 
-    if (hmacPassedOrUnconfigured) {
-      if (verifyUrl) {
-        const fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
-        const remoteCheck = await verifyBetterAuthViaEndpoint(
-          cookieHeader,
-          verifyUrl,
-          fetchImpl,
-          options.verifyTimeoutMs,
-        );
-        if (remoteCheck.ok) {
+      // Fail cookie auth immediately when BETTER_AUTH_SECRET is configured and HMAC fails
+      const hmacPassedOrUnconfigured = !betterAuthSecret || Boolean(cookieCheck?.ok);
+
+      if (hmacPassedOrUnconfigured) {
+        if (verifyUrl) {
+          const fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+          const remoteCheck = await verifyBetterAuthViaEndpoint(
+            cookieHeader,
+            verifyUrl,
+            fetchImpl,
+            options.verifyTimeoutMs,
+          );
+          if (remoteCheck.ok) {
+            return {
+              ok: true,
+              method: 'iteinav-session',
+              subject: remoteCheck.subject,
+              ...(remoteCheck.email ? { email: remoteCheck.email } : {}),
+              ...(remoteCheck.name ? { name: remoteCheck.name } : {}),
+            };
+          }
+        } else if (env.ENVIRONMENT !== 'production' && cookieCheck?.ok) {
+          // Bare offline HMAC verification without live verifyUrl is permitted ONLY outside production
           return {
             ok: true,
             method: 'iteinav-session',
-            subject: remoteCheck.subject,
-            ...(remoteCheck.email ? { email: remoteCheck.email } : {}),
-            ...(remoteCheck.name ? { name: remoteCheck.name } : {}),
+            subject: `iteinav:${cookieCheck.tokenId}`,
           };
         }
-      } else if (env.ENVIRONMENT !== 'production' && cookieCheck?.ok) {
-        // Bare offline HMAC verification without live verifyUrl is permitted ONLY outside production
-        return {
-          ok: true,
-          method: 'iteinav-session',
-          subject: `iteinav:${cookieCheck.tokenId}`,
-        };
       }
     }
   }

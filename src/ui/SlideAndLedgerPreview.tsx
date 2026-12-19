@@ -3,251 +3,215 @@ import { IconChevronLeft, IconChevronRight } from '@tabler/icons-react';
 import iteiLogoUrl from '../../design/itei/assets/Logo/itei-logo.png';
 import {
   ITEI_CATEGORIES,
-  ITEI_CATEGORY_MAP,
   resolveActiveSegmentText,
   type CanonicalAnnualLedger,
 } from '../core/contract';
-import {
-  formatDaysValue,
-  getAnomalyTypeLabel,
-  getArbitrationKindLabel,
-} from './labels';
+import { DETAIL_MONTHS, buildMonthlyDetailSheetData } from '../core/monthlyDetailRows';
+import { formatDaysValue } from './labels';
+
+function stripLeadingFlagshipPrefix(text: string): string {
+  return (text ?? '')
+    .trim()
+    .replace(/^[（(][12][）)]\s*(?:支撑类|技术类)[：:]\s*/u, '');
+}
 
 export function ExcelLedgerInlinePreview(props: { ledger: CanonicalAnnualLedger }): JSX.Element {
   const { ledger } = props;
-  const [sheetTab, setSheetTab] = useState<1 | 2 | 3 | 4>(1);
+  const [sheetTab, setSheetTab] = useState<1 | 2>(1);
+
+  const supportText = stripLeadingFlagshipPrefix(ledger.document.flagshipSupportAchievements);
+  const techText = stripLeadingFlagshipPrefix(ledger.document.flagshipTechAchievements);
+
+  const totalProjectCount = useMemo(
+    () => ITEI_CATEGORIES.reduce((sum, cat) => sum + (ledger.categories[cat.id]?.projects.length ?? 0), 0),
+    [ledger.categories],
+  );
+
+  const detailData = useMemo(() => buildMonthlyDetailSheetData(ledger), [ledger]);
 
   return (
-    <div className="itei-subview-body" aria-label="年度总结工作簿在线预览">
-      <div className="itei-subtabs" role="tablist" aria-label="Excel 工作表切换">
+    <div className="itei-excel-shell" aria-label="年度工作台账在线预览">
+      {sheetTab === 1 ? (
+        <div className="itei-excel-body">
+          <div className="itei-flagship-summary" aria-label="本年度标志性成果">
+            <h3 className="itei-flagship-heading">本年度标志性成果</h3>
+            <p>
+              <strong>（1）支撑类：</strong>
+              {supportText || '暂无填写'}
+            </p>
+            <p>
+              <strong>（2）技术类：</strong>
+              {techText || '暂无填写'}
+            </p>
+          </div>
+
+          <div className="itei-excel-table-wrap">
+            <table className="itei-table">
+              <thead>
+                <tr>
+                  <th className="itei-col-cat">业务分类</th>
+                  <th>年度主要工作内容</th>
+                  <th className="is-num itei-col-num">项目数</th>
+                  <th className="is-num itei-col-days">累计天数</th>
+                </tr>
+              </thead>
+              <tbody>
+                {ITEI_CATEGORIES.map((cat) => {
+                  const cl = ledger.categories[cat.id];
+                  const segs = ledger.document.categorySegments[cat.id] ?? [];
+                  const contentText =
+                    cl.reconciledDays <= 0 || segs.length === 0
+                      ? '—'
+                      : segs
+                          .map((s) => `${s.titlePrefix}${resolveActiveSegmentText(s)}`)
+                          .join(' ');
+                  return (
+                    <tr key={cat.id}>
+                      <td>
+                        <strong>{cat.fullLabel}</strong>
+                      </td>
+                      <td>{contentText}</td>
+                      <td className="is-num">
+                        {cl.projects.length > 0 ? `${cl.projects.length} 项` : '—'}
+                      </td>
+                      <td className="is-num">
+                        <strong>{formatDaysValue(cl.reconciledDays)} 天</strong>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+              <tfoot>
+                <tr>
+                  <th>全年合计</th>
+                  <th>
+                    已汇总月份：
+                    {ledger.coveredMonths.length > 0
+                      ? ledger.coveredMonths.map((m) => `${m} 月`).join('、')
+                      : '暂无'}
+                  </th>
+                  <th className="is-num">{totalProjectCount} 项</th>
+                  <th className="is-num">{formatDaysValue(ledger.totalAnnualDays)} 天</th>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </div>
+      ) : (
+        <div className="itei-excel-body">
+          <div className="itei-excel-table-wrap itei-excel-table-wrap-full">
+            <table className="itei-table itei-table-dense">
+              <thead>
+                <tr>
+                  <th className="itei-sticky-col">项目名称</th>
+                  <th>所属分类</th>
+                  <th>年度进展</th>
+                  {DETAIL_MONTHS.map((m) => (
+                    <th key={m} className="is-center">
+                      {m} 月
+                    </th>
+                  ))}
+                  <th className="is-num">合计天数</th>
+                </tr>
+              </thead>
+              <tbody>
+                {detailData.isEmpty ? (
+                  <tr>
+                    <td colSpan={16} className="itei-heat-empty">
+                      暂无项目进度记录
+                    </td>
+                  </tr>
+                ) : (
+                  <>
+                    {detailData.projectRows.map((row) => (
+                      <tr key={row.projectId}>
+                        <td className="itei-sticky-col">
+                          <strong>{row.canonicalName}</strong>
+                        </td>
+                        <td className="itei-nowrap">{row.categoryName}</td>
+                        <td className="itei-nowrap">{row.progressText}</td>
+                        {DETAIL_MONTHS.map((m) => {
+                          const cell = row.monthlyCells[m];
+                          return (
+                            <td
+                              key={m}
+                              className={cell?.active ? 'itei-heat-active' : 'itei-heat-empty'}
+                              title={cell?.active ? cell.summaryText : ''}
+                            >
+                              {cell?.active
+                                ? `${formatDaysValue(cell.allocatedDays)}天`
+                                : '—'}
+                            </td>
+                          );
+                        })}
+                        <td className="is-num">
+                          <strong>{formatDaysValue(row.totalDays)} 天</strong>
+                        </td>
+                      </tr>
+                    ))}
+                    {detailData.nonProjectAdjustmentRow ? (
+                      <tr key={detailData.nonProjectAdjustmentRow.rowId}>
+                        <td className="itei-sticky-col">
+                          <strong>{detailData.nonProjectAdjustmentRow.label}</strong>
+                        </td>
+                        <td className="itei-nowrap">
+                          {detailData.nonProjectAdjustmentRow.categoryName}
+                        </td>
+                        <td className="itei-nowrap">
+                          {detailData.nonProjectAdjustmentRow.progressText}
+                        </td>
+                        {DETAIL_MONTHS.map((m) => (
+                          <td key={m} className="itei-heat-empty">
+                            —
+                          </td>
+                        ))}
+                        <td className="is-num">
+                          <strong>
+                            {formatDaysValue(detailData.nonProjectAdjustmentRow.totalDays)} 天
+                          </strong>
+                        </td>
+                      </tr>
+                    ) : null}
+                  </>
+                )}
+              </tbody>
+              <tfoot>
+                <tr>
+                  <th className="itei-sticky-col">全年合计</th>
+                  <th colSpan={14}>
+                    {detailData.nonProjectAdjustmentRow
+                      ? `共 ${detailData.projectCount} 项工作（含零散事项）`
+                      : `共 ${detailData.projectCount} 项工作`}
+                  </th>
+                  <th className="is-num">{formatDaysValue(detailData.totalAnnualDays)} 天</th>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* 仿 Excel 底部工作表标签条 */}
+      <div className="itei-excel-sheetbar" role="tablist" aria-label="Excel 工作表切换">
         <button
           type="button"
           role="tab"
           aria-selected={sheetTab === 1}
-          className={`itei-subtab ${sheetTab === 1 ? 'is-active' : ''}`.trim()}
+          className={`itei-sheet-tab ${sheetTab === 1 ? 'is-active' : ''}`.trim()}
           onClick={() => setSheetTab(1)}
         >
-          表 1 · 年度工作分类汇总
+          表 1 · 年度工作汇总
         </button>
         <button
           type="button"
           role="tab"
           aria-selected={sheetTab === 2}
-          className={`itei-subtab ${sheetTab === 2 ? 'is-active' : ''}`.trim()}
+          className={`itei-sheet-tab ${sheetTab === 2 ? 'is-active' : ''}`.trim()}
           onClick={() => setSheetTab(2)}
         >
-          表 2 · 项目全周期演进矩阵
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={sheetTab === 3}
-          className={`itei-subtab ${sheetTab === 3 ? 'is-active' : ''}`.trim()}
-          onClick={() => setSheetTab(3)}
-        >
-          表 3 · 标志性成果与项目台账
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={sheetTab === 4}
-          className={`itei-subtab ${sheetTab === 4 ? 'is-active' : ''}`.trim()}
-          onClick={() => setSheetTab(4)}
-        >
-          表 4 · 工时核对与异常记录
+          表 2 · 各月进度明细
         </button>
       </div>
-
-      {sheetTab === 1 ? (
-        <div className="itei-scroll-x">
-          <table className="itei-table">
-            <thead>
-              <tr>
-                <th>业务分类</th>
-                <th>归并后年度工作内容</th>
-                <th className="is-num">账面累计（天）</th>
-                <th className="is-num">分项累计（天）</th>
-                <th className="is-num">核定工时（天）</th>
-              </tr>
-            </thead>
-            <tbody>
-              {ITEI_CATEGORIES.map((cat) => {
-                const cl = ledger.categories[cat.id];
-                const segs = ledger.document.categorySegments[cat.id] ?? [];
-                return (
-                  <tr key={cat.id}>
-                    <td>
-                      <strong>{cat.fullLabel}</strong>
-                    </td>
-                    <td>
-                      {segs.length === 0
-                        ? '—'
-                        : segs
-                            .map((s) => `${s.titlePrefix}${resolveActiveSegmentText(s)}`)
-                            .join(' ')}
-                    </td>
-                    <td className="is-num">{formatDaysValue(cl.reportedDaysSum)}</td>
-                    <td className="is-num">{formatDaysValue(cl.itemizedDaysSum)}</td>
-                    <td className="is-num">
-                      <strong>{formatDaysValue(cl.reconciledDays)}</strong>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-            <tfoot>
-              <tr>
-                <th>合计（导出后自动带求和公式）</th>
-                <th>覆盖月份：{ledger.coveredMonths.map((m) => `${m} 月`).join('、')}</th>
-                <th className="is-num">
-                  {formatDaysValue(
-                    ITEI_CATEGORIES.reduce((s, c) => s + ledger.categories[c.id].reportedDaysSum, 0),
-                  )}
-                </th>
-                <th className="is-num">
-                  {formatDaysValue(
-                    ITEI_CATEGORIES.reduce((s, c) => s + ledger.categories[c.id].itemizedDaysSum, 0),
-                  )}
-                </th>
-                <th className="is-num">{formatDaysValue(ledger.totalAnnualDays)}</th>
-              </tr>
-            </tfoot>
-          </table>
-        </div>
-      ) : null}
-
-      {sheetTab === 2 ? (
-        <div className="itei-scroll-x">
-          <table className="itei-table itei-table-dense">
-            <thead>
-              <tr>
-                <th>类别</th>
-                <th>规范项目名称</th>
-                <th>阶段演进</th>
-                {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map((m) => (
-                  <th key={m}>{m} 月</th>
-                ))}
-                <th className="is-num">累计（天）</th>
-              </tr>
-            </thead>
-            <tbody>
-              {ledger.projects.map((p) => (
-                <tr key={p.projectId}>
-                  <td>{ITEI_CATEGORY_MAP[p.categoryId].name}</td>
-                  <td>
-                    <strong>{p.canonicalName}</strong>
-                  </td>
-                  <td>
-                    {p.startPhase} → {p.currentPhase}
-                  </td>
-                  {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map((m) => {
-                    const cell = p.monthlyMatrix[m];
-                    return (
-                      <td
-                        key={m}
-                        className={cell?.active ? 'itei-heat-active' : 'itei-heat-empty'}
-                        title={cell?.active ? cell.summaryText : ''}
-                      >
-                        {cell?.active
-                          ? `${cell.phase?.slice(0, 2) ?? '推进'} (${formatDaysValue(cell.allocatedDays)})`
-                          : '—'}
-                      </td>
-                    );
-                  })}
-                  <td className="is-num">
-                    <strong>{formatDaysValue(p.totalDays)}</strong>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      ) : null}
-
-      {sheetTab === 3 ? (
-        <div>
-          <div className="itei-flagship-summary">
-            <p>
-              <strong>支撑类标志性成果：</strong>
-              {ledger.document.flagshipSupportAchievements}
-            </p>
-            <p>
-              <strong>技术类标志性成果：</strong>
-              {ledger.document.flagshipTechAchievements}
-            </p>
-          </div>
-          <div className="itei-scroll-x">
-            <table className="itei-table">
-              <thead>
-                <tr>
-                  <th>类别</th>
-                  <th>项目名称</th>
-                  <th>当前阶段</th>
-                  <th className="is-num">投入天数</th>
-                  <th>年度核心产出摘要</th>
-                </tr>
-              </thead>
-              <tbody>
-                {ledger.projects.map((p) => (
-                  <tr key={p.projectId}>
-                    <td>{ITEI_CATEGORY_MAP[p.categoryId].name}</td>
-                    <td>
-                      <strong>{p.canonicalName}</strong>
-                    </td>
-                    <td>{p.currentPhase}</td>
-                    <td className="is-num">{formatDaysValue(p.totalDays)}</td>
-                    <td>{p.finalMilestoneSummary.replace(/^[，,：:\s]+/, '')}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      ) : null}
-
-      {sheetTab === 4 ? (
-        <div className="itei-scroll-x">
-          <table className="itei-table">
-            <thead>
-              <tr>
-                <th>事项类型</th>
-                <th>涉及月份</th>
-                <th>事项标题 / 单元格</th>
-                <th>核对详情与处理结果</th>
-              </tr>
-            </thead>
-            <tbody>
-              {ledger.arbitrations.map((arb) => {
-                const chosen = arb.options.find((o) => o.optionId === arb.selectedOptionId);
-                return (
-                  <tr key={arb.id}>
-                    <td>
-                      <span className="itei-tag itei-tag-warn">
-                        {getArbitrationKindLabel(arb.kind)}
-                      </span>
-                    </td>
-                    <td>{arb.month ? `${arb.month} 月` : '跨月'}</td>
-                    <td>{arb.title}</td>
-                    <td>
-                      {arb.summary} → <strong>已核定：{chosen?.label ?? '默认方案'}</strong>
-                    </td>
-                  </tr>
-                );
-              })}
-              {ledger.anomalies.map((anom) => (
-                <tr key={anom.id}>
-                  <td>
-                    <span className="itei-tag">{getAnomalyTypeLabel(anom.type)}</span>
-                  </td>
-                  <td>{anom.month ? `${anom.month} 月` : '全年'}</td>
-                  <td>{anom.cellRef ?? '整表'}</td>
-                  <td>{anom.message}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      ) : null}
     </div>
   );
 }
@@ -322,7 +286,7 @@ export function PptxDeckInlinePreview(props: { ledger: CanonicalAnnualLedger }):
           kind: 'category',
           title: `三、重点工作执行情况 — ${cat.fullLabel}${pageSuffix}`,
           shortLabel: `${cat.name}${pageSuffix}`,
-          subtitle: `${doc.categoryExecutionIntro[cat.id] ?? ''}（类别核定工时：${formatDaysValue(cl.reconciledDays)} 天）`,
+          subtitle: `${doc.categoryExecutionIntro[cat.id] ?? ''}（本类累计：${formatDaysValue(cl.reconciledDays)} 天）`,
           tableRows: chunk.map((proj) => {
             const matchSeg = segs.find((s) => s.projectId === proj.projectId);
             const txt = matchSeg
@@ -377,13 +341,114 @@ export function PptxDeckInlinePreview(props: { ledger: CanonicalAnnualLedger }):
   }, [slides.length]);
 
   return (
-    <div className="itei-subview-body" aria-label="仪综所 16:9 述职报告预览">
-      <div className="itei-ppt-toolbar">
-        <span className="itei-muted">
-          述职报告.pptx（16:9 本所标准母版 · 第 {safeIdx + 1} / {slides.length} 页 · 支持键盘左右键翻页）
-        </span>
+    <div className="itei-ppt-workspace" aria-label="仪综所 16:9 述职报告预览">
+      {/* 仿 PowerPoint / WPS 左侧竖排目录 */}
+      <aside className="itei-ppt-sidebar" aria-label="幻灯片页码目录">
+        <div className="itei-ppt-sidebar-head">幻灯片目录（共 {slides.length} 页）</div>
+        <div className="itei-ppt-slide-list" role="navigation" aria-label="幻灯片页码跳转">
+          {slides.map((s, sIdx) => (
+            <button
+              key={s.id}
+              type="button"
+              className={`itei-ppt-thumb-card ${sIdx === safeIdx ? 'is-active' : ''}`.trim()}
+              onClick={() => setIdx(sIdx)}
+            >
+              <span className="itei-ppt-thumb-num">{String(sIdx + 1).padStart(2, '0')}</span>
+              <span className="itei-ppt-thumb-title">{s.shortLabel}</span>
+            </button>
+          ))}
+        </div>
+      </aside>
 
-        <div className="itei-btn-row">
+      {/* 右侧居中 16:9 纯预览舞台 */}
+      <section className="itei-ppt-stage-pane" aria-label="幻灯片预览画面">
+        <div
+          className={`itei-ppt-stage ${
+            current.kind === 'cover' || current.kind === 'ending' ? 'itei-ppt-stage-cover' : ''
+          }`.trim()}
+        >
+          {current.kind === 'cover' || current.kind === 'ending' ? (
+            <div className="itei-ppt-cover-center">
+              {current.kind === 'cover' ? (
+                <img src={iteiLogoUrl} alt="ITEI" className="itei-ppt-cover-logo" />
+              ) : null}
+              <div className="itei-ppt-red-bar" />
+              <h2 className="itei-ppt-cover-title">{current.title}</h2>
+              <p className="itei-ppt-cover-sub">{current.subtitle}</p>
+            </div>
+          ) : (
+            <div className="itei-ppt-body">
+              <div className="itei-ppt-topbar">
+                <div className="itei-ppt-brand-box">
+                  <img src={iteiLogoUrl} alt="ITEI" className="itei-ppt-logo" />
+                </div>
+                <span className="itei-ppt-sec-heading">{current.title}</span>
+              </div>
+
+              <div className="itei-ppt-content">
+                {current.subtitle ? <p className="itei-ppt-lead">{current.subtitle}</p> : null}
+
+                {current.bullets && current.bullets.length > 0 ? (
+                  <ul className="itei-ppt-bullets">
+                    {current.bullets.map((b, bi) => (
+                      <li key={bi}>{b}</li>
+                    ))}
+                  </ul>
+                ) : null}
+
+                {current.leftCard && current.rightCard ? (
+                  <div className="itei-ppt-2col">
+                    <div className="itei-ppt-col">
+                      <div className="itei-ppt-col-head">{current.leftCard.heading}</div>
+                      <p className="itei-ppt-col-text">{current.leftCard.body}</p>
+                    </div>
+                    <div className="itei-ppt-col itei-ppt-col-accent">
+                      <div className="itei-ppt-col-head">{current.rightCard.heading}</div>
+                      <p className="itei-ppt-col-text">{current.rightCard.body}</p>
+                    </div>
+                  </div>
+                ) : null}
+
+                {current.tableRows ? (
+                  <table className="itei-ppt-table">
+                    <thead>
+                      <tr>
+                        <th>{current.kind === 'overview' ? '业务大类' : '项目名称 / 简称'}</th>
+                        <th>{current.kind === 'overview' ? '项目数' : '年度进展'}</th>
+                        <th>累计天数</th>
+                        <th>{current.kind === 'overview' ? '占比' : '年度主要成果'}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {current.tableRows.map((r, rIdx) => (
+                        <tr key={rIdx}>
+                          <td>
+                            <strong>{r.col1}</strong>
+                          </td>
+                          <td>{r.col2}</td>
+                          <td>{r.col3}</td>
+                          <td>{r.col4}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                ) : null}
+              </div>
+
+              <div className="itei-ppt-footer">
+                <span>
+                  {doc.coverYear} 年度工作总结述职报告 · 机械工业仪器仪表综合技术经济研究所 ·{' '}
+                  {doc.department} · {doc.employeeName}
+                </span>
+                <span>
+                  {String(safeIdx + 1).padStart(2, '0')} / {String(slides.length).padStart(2, '0')}
+                </span>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="itei-ppt-pager">
           <button
             type="button"
             className="itei-btn itei-btn-sm"
@@ -393,6 +458,9 @@ export function PptxDeckInlinePreview(props: { ledger: CanonicalAnnualLedger }):
             <IconChevronLeft size={15} stroke={2} aria-hidden="true" />
             <span>上一页</span>
           </button>
+          <span className="itei-ppt-page-num">
+            第 {safeIdx + 1} / {slides.length} 页
+          </span>
           <button
             type="button"
             className="itei-btn itei-btn-sm"
@@ -403,106 +471,7 @@ export function PptxDeckInlinePreview(props: { ledger: CanonicalAnnualLedger }):
             <IconChevronRight size={15} stroke={2} aria-hidden="true" />
           </button>
         </div>
-      </div>
-
-      <div
-        className={`itei-ppt-stage ${
-          current.kind === 'cover' || current.kind === 'ending' ? 'itei-ppt-stage-cover' : ''
-        }`.trim()}
-      >
-        {current.kind === 'cover' || current.kind === 'ending' ? (
-          <div className="itei-ppt-cover-center">
-            {current.kind === 'cover' ? (
-              <img src={iteiLogoUrl} alt="ITEI" className="itei-ppt-cover-logo" />
-            ) : null}
-            <div className="itei-ppt-red-bar" />
-            <h2 className="itei-ppt-cover-title">{current.title}</h2>
-            <p className="itei-ppt-cover-sub">{current.subtitle}</p>
-          </div>
-        ) : (
-          <div className="itei-ppt-body">
-            <div className="itei-ppt-topbar">
-              <div className="itei-ppt-brand-box">
-                <img src={iteiLogoUrl} alt="ITEI" className="itei-ppt-logo" />
-              </div>
-              <span className="itei-ppt-sec-heading">{current.title}</span>
-            </div>
-
-            <div className="itei-ppt-content">
-              {current.subtitle ? <p className="itei-ppt-lead">{current.subtitle}</p> : null}
-
-              {current.bullets && current.bullets.length > 0 ? (
-                <ul className="itei-ppt-bullets">
-                  {current.bullets.map((b, bi) => (
-                    <li key={bi}>{b}</li>
-                  ))}
-                </ul>
-              ) : null}
-
-              {current.leftCard && current.rightCard ? (
-                <div className="itei-ppt-2col">
-                  <div className="itei-ppt-col">
-                    <div className="itei-ppt-col-head">{current.leftCard.heading}</div>
-                    <p className="itei-ppt-col-text">{current.leftCard.body}</p>
-                  </div>
-                  <div className="itei-ppt-col itei-ppt-col-accent">
-                    <div className="itei-ppt-col-head">{current.rightCard.heading}</div>
-                    <p className="itei-ppt-col-text">{current.rightCard.body}</p>
-                  </div>
-                </div>
-              ) : null}
-
-              {current.tableRows ? (
-                <table className="itei-ppt-table">
-                  <thead>
-                    <tr>
-                      <th>{current.kind === 'overview' ? '业务大类' : '项目名称 / 简称'}</th>
-                      <th>{current.kind === 'overview' ? '项目数' : '阶段演进'}</th>
-                      <th>核定工时</th>
-                      <th>{current.kind === 'overview' ? '占比' : '年度核心产出'}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {current.tableRows.map((r, rIdx) => (
-                      <tr key={rIdx}>
-                        <td>
-                          <strong>{r.col1}</strong>
-                        </td>
-                        <td>{r.col2}</td>
-                        <td>{r.col3}</td>
-                        <td>{r.col4}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              ) : null}
-            </div>
-
-            <div className="itei-ppt-footer">
-              <span>
-                {doc.coverYear} 年度工作总结述职报告 · 机械工业仪器仪表综合技术经济研究所 ·{' '}
-                {doc.department} · {doc.employeeName}
-              </span>
-              <span>
-                {String(safeIdx + 1).padStart(2, '0')} / {String(slides.length).padStart(2, '0')}
-              </span>
-            </div>
-          </div>
-        )}
-      </div>
-
-      <div className="itei-ppt-thumbs" role="navigation" aria-label="幻灯片页码跳转">
-        {slides.map((s, sIdx) => (
-          <button
-            key={s.id}
-            type="button"
-            className={`itei-ppt-thumb ${sIdx === safeIdx ? 'is-active' : ''}`.trim()}
-            onClick={() => setIdx(sIdx)}
-          >
-            {String(sIdx + 1).padStart(2, '0')}. {s.shortLabel}
-          </button>
-        ))}
-      </div>
+      </section>
     </div>
   );
 }

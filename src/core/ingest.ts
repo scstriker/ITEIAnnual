@@ -7,9 +7,11 @@ import {
   type ITEICategoryId,
   type MonthlyFileInput,
   type MonthlyReportParsed,
+  type MonthInferenceSource,
   type RawWorkItem,
   type SheetIpRow,
   type SheetProjectRow,
+  type YearInferenceSource,
 } from './contract';
 
 const DEFAULT_TARGET_YEAR = 2026;
@@ -38,6 +40,29 @@ export function isPlaceholderEmployeeName(name?: string | null): boolean {
   if (name === null || name === undefined) return true;
   const trimmed = name.replace(/[\u3000\s]+/g, '').trim();
   return trimmed.length === 0 || PLACEHOLDER_EMPLOYEE_NAMES.has(trimmed);
+}
+
+/**
+ * Check whether `name` is a real display name suitable for locking employee identity
+ * (non-empty, non-placeholder, and either contains a CJK character or differs
+ * case-insensitively from an ASCII login `username`).
+ */
+export function isDistinctRealDisplayName(
+  name: string | null | undefined,
+  username?: string | null
+): boolean {
+  if (isPlaceholderEmployeeName(name)) {
+    return false;
+  }
+  const trimmedName = (name ?? '').replace(/\u3000/g, ' ').trim();
+  if (/[\u4e00-\u9fa5]/.test(trimmedName)) {
+    return true;
+  }
+  const trimmedUsername = (username ?? '').replace(/\u3000/g, ' ').trim();
+  if (!trimmedUsername) {
+    return false;
+  }
+  return trimmedName.toLowerCase() !== trimmedUsername.toLowerCase();
 }
 
 const GENERIC_SHEET_NAMES = new Set([
@@ -280,13 +305,162 @@ function parseMonthYearFromFilename(filename: string): { year: number | null; mo
     return { year, month: Number(ymDash[1]) };
   }
 
-  // Pattern 4: trailing "-07" / "_07" or exact "07"
-  const trailingNum = stem.match(/(?:^|[-_.\s])(1[0-2]|0[1-9]|[1-9])$/);
+  // Pattern 4: trailing "-07" / "－07" / "—07" / "_07" or exact "07"
+  const trailingNum = stem.match(/(?:^|[-－—_.\s])(1[0-2]|0[1-9]|[1-9])$/);
   if (trailingNum) {
     return { year, month: Number(trailingNum[1]) };
   }
 
   return { year, month: null };
+}
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+/**
+ * Compute deterministic 64-char lowercase hex SHA-256 over raw file bytes
+ * (pure TypeScript, synchronous across Node, Happy-DOM, and Browser).
+ */
+export function computeFileBufferHash(buffer: ArrayBuffer | Uint8Array): string {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  const byteLen = bytes.byteLength;
+  const paddedLen = Math.ceil((byteLen + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes, 0);
+  padded[byteLen] = 0x80;
+
+  const bitLenHigh = Math.floor(byteLen / 0x20000000);
+  const bitLenLow = (byteLen << 3) >>> 0;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, bitLenHigh, false);
+  view.setUint32(paddedLen - 4, bitLenLow, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const w15 = w[i - 15];
+      const w2 = w[i - 2];
+      const s0 = ((w15 >>> 7) | (w15 << 25)) ^ ((w15 >>> 18) | (w15 << 14)) ^ (w15 >>> 3);
+      const s1 = ((w2 >>> 17) | (w2 << 15)) ^ ((w2 >>> 19) | (w2 << 13)) ^ (w2 >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((word) => (word >>> 0).toString(16).padStart(8, '0'))
+    .join('');
+}
+
+export interface StrictBatchFilenameMatch {
+  employeeName: string;
+  month: number;
+  year: number | null;
+}
+
+/**
+ * Strictly parse a batch monthly filename matching `姓名-月份` (with `-`, `－`, or `—` separator,
+ * optional leading year like `2026年` / `2026-`, and month `1..12` with optional leading zero and trailing `月`).
+ */
+export function parseStrictBatchFilename(filename: string): StrictBatchFilenameMatch | null {
+  const base = (filename.split(/[\\/]/).pop() ?? filename).trim();
+  const stem = base.replace(/\.xlsx?$/i, '').trim();
+  if (!stem) return null;
+
+  let year: number | null = null;
+  let working = stem;
+  const leadingYear = working.match(/^(20\d{2})(?:\s*年\s*(?:[-－—]\s*)?|\s*[-－—]\s*|\s+)(.+)$/);
+  if (leadingYear) {
+    year = Number(leadingYear[1]);
+    working = leadingYear[2].trim();
+  }
+
+  const match = working.match(/^([^-－—]+?)\s*[-－—]\s*(1[0-2]|0?[1-9])\s*月?$/);
+  if (!match) return null;
+
+  const employeeName = normalizeEmployeeName(match[1]);
+  const month = Number(match[2]);
+  if (!Number.isInteger(month) || month < 1 || month > 12) return null;
+
+  if (employeeName.length < 2) return null;
+  if (isPlaceholderEmployeeName(employeeName)) return null;
+  if (NON_NAME_TOKENS.has(employeeName)) return null;
+  if (GENERIC_SHEET_NAMES.has(employeeName.toLowerCase())) return null;
+  if (/(?:部门|中心|考评|工作|总结|情况|知识|产权|月报|模板|修订|项目|副本)/.test(employeeName)) {
+    return null;
+  }
+  if (!/^[\u4e00-\u9fa5A-Za-z][\u4e00-\u9fa5A-Za-z·]{1,19}$/.test(employeeName)) {
+    return null;
+  }
+
+  return { employeeName, month, year };
+}
+
+/**
+ * Format a normalized display name (`姓名-X月`, without `.xlsx` suffix).
+ */
+export function formatNormalizedReportDisplayName(
+  employeeName: string | null | undefined,
+  month: number
+): string {
+  const cleaned = normalizeEmployeeName(employeeName);
+  const resolvedName = isPlaceholderEmployeeName(cleaned) ? '未填姓名' : cleaned;
+  return `${resolvedName}-${month}月`;
 }
 
 function isPlausibleChineseName(candidate: string): boolean {
@@ -324,9 +498,17 @@ function extractNameFallback(workbook: ExcelJS.Workbook, filename: string): stri
     }
   }
 
-  // 2. Filename pattern e.g. "传感与仪器中心-陈实-1月.xlsx" or "2026_陈实_07.xlsx"
+  // 1b. Strict batch filename pattern (e.g. "2026年陈实-7月.xlsx", "2026-陈实-7月.xlsx", "陈实-07.xlsx")
+  const strictBatch = parseStrictBatchFilename(filename);
+  if (strictBatch?.employeeName) {
+    return strictBatch.employeeName;
+  }
+
+  // 2. Filename pattern e.g. "传感与仪器中心-陈实-1月.xlsx", "2026_陈实_07.xlsx", or "2026年陈实7月考评表.xlsx"
   const base = (filename.split(/[\\/]/).pop() ?? filename).replace(/\.xlsx?$/i, '');
-  const hyphenMatches = base.matchAll(/(?:^|[-_\s])([\u4e00-\u9fa5]{2,4})(?=[-_.\s\d]|月|$)/g);
+  const hyphenMatches = base.matchAll(
+    /(?:^|[-－—_\s]|20\d{2}年)([\u4e00-\u9fa5]{2,4})(?=[-－—_.\s\d]|月|$)/g
+  );
   for (const match of hyphenMatches) {
     if (isPlausibleChineseName(match[1])) {
       return match[1];
@@ -747,6 +929,7 @@ function toArrayBuffer(buffer: ArrayBuffer | Uint8Array): ArrayBuffer {
 export async function parseMonthlyWorkbook(
   input: MonthlyFileInput
 ): Promise<MonthlyReportParsed> {
+  const fileHash = computeFileBufferHash(input.buffer);
   const workbook = new ExcelJS.Workbook();
   const ab = toArrayBuffer(input.buffer);
   await workbook.xlsx.load(ab as any);
@@ -758,7 +941,7 @@ export async function parseMonthlyWorkbook(
 
   const anomalies: IngestionAnomaly[] = [];
 
-  // 1. Detect month & yearHint from Sheet1!A1 (or B1/C1) with filename fallback
+  // 1. Detect month (slot > sheet_period > filename > fallback) and yearHint independently (sheet_period > filename > fallback)
   const a1Raw =
     getCellText(sheet1.getCell('A1')) ||
     getCellText(sheet1.getCell('B1')) ||
@@ -766,9 +949,42 @@ export async function parseMonthlyWorkbook(
   const periodParsed = parsePeriodFromText(a1Raw);
   const fnParsed = parseMonthYearFromFilename(input.filename);
 
-  const month = periodParsed.month ?? fnParsed.month ?? 1;
-  const hasExplicitYear = periodParsed.year !== null || fnParsed.year !== null;
-  const yearHint = periodParsed.year ?? fnParsed.year ?? DEFAULT_TARGET_YEAR;
+  const hasValidTargetMonth =
+    typeof input.targetMonth === 'number' &&
+    Number.isInteger(input.targetMonth) &&
+    input.targetMonth >= 1 &&
+    input.targetMonth <= 12;
+
+  let month: number;
+  let monthSource: MonthInferenceSource;
+  if (hasValidTargetMonth) {
+    month = input.targetMonth!;
+    monthSource = 'slot';
+  } else if (periodParsed.month !== null) {
+    month = periodParsed.month;
+    monthSource = 'sheet_period';
+  } else if (fnParsed.month !== null) {
+    month = fnParsed.month;
+    monthSource = 'filename';
+  } else {
+    month = 1;
+    monthSource = 'fallback';
+  }
+
+  let yearHint: number;
+  let yearSource: YearInferenceSource;
+  if (periodParsed.year !== null) {
+    yearHint = periodParsed.year;
+    yearSource = 'sheet_period';
+  } else if (fnParsed.year !== null) {
+    yearHint = fnParsed.year;
+    yearSource = 'filename';
+  } else {
+    yearHint = DEFAULT_TARGET_YEAR;
+    yearSource = 'fallback';
+  }
+
+  const hasExplicitYear = yearSource !== 'fallback';
   const periodText =
     periodParsed.matchedPeriodText ||
     a1Raw.replace(/\u3000/g, ' ').trim() ||
@@ -974,6 +1190,10 @@ export async function parseMonthlyWorkbook(
     filename: input.filename,
     employeeName,
     periodText,
+    monthSource,
+    yearSource,
+    fileHash,
+    displayName: formatNormalizedReportDisplayName(employeeName, month),
     categoryActualDays,
     categoryItemizedSumDays,
     reportedTotalDays,
@@ -992,15 +1212,104 @@ function normalizeEmployeeName(name?: string | null): string {
 }
 
 export function hasExplicitReportYear(report: MonthlyReportParsed): boolean {
+  if (report.yearSource !== undefined) {
+    return report.yearSource === 'sheet_period' || report.yearSource === 'filename';
+  }
   return /(20\d{2})/.test(report.periodText ?? '') || /(20\d{2})/.test(report.filename ?? '');
 }
 
 /**
+ * Deduplicate parsed reports strictly by deterministic raw-file SHA-256 `fileHash`,
+ * preserving first occurrence and keeping legacy reports without `fileHash` intact.
+ */
+export function deduplicateReportsByFileHash(reports: MonthlyReportParsed[]): {
+  uniqueReports: MonthlyReportParsed[];
+  duplicateReports: MonthlyReportParsed[];
+} {
+  const seenHashes = new Set<string>();
+  const uniqueReports: MonthlyReportParsed[] = [];
+  const duplicateReports: MonthlyReportParsed[] = [];
+
+  for (const report of reports) {
+    const hash = typeof report.fileHash === 'string' ? report.fileHash.trim() : '';
+    if (!hash) {
+      uniqueReports.push(report);
+      continue;
+    }
+    if (seenHashes.has(hash)) {
+      duplicateReports.push(report);
+      continue;
+    }
+    seenHashes.add(hash);
+    uniqueReports.push(report);
+  }
+
+  return { uniqueReports, duplicateReports };
+}
+
+export function rebindParsedReportMonth(
+  report: MonthlyReportParsed,
+  nextMonth: number,
+  nextYearHint: number,
+  nextSource: MonthInferenceSource = 'slot'
+): MonthlyReportParsed {
+  const nextDisplayName = formatNormalizedReportDisplayName(report.employeeName, nextMonth);
+  if (
+    report.month === nextMonth &&
+    report.yearHint === nextYearHint &&
+    report.monthSource === nextSource &&
+    report.displayName === nextDisplayName
+  ) {
+    return report;
+  }
+
+  const oldPrefix = `M${pad2(report.month)}`;
+  const newPrefix = `M${pad2(nextMonth)}`;
+  const oldLeadRe = new RegExp(`^${report.month}月`);
+
+  const replacePrefix = (val: string): string =>
+    val.startsWith(oldPrefix) ? `${newPrefix}${val.slice(oldPrefix.length)}` : val;
+
+  return {
+    ...report,
+    month: nextMonth,
+    yearHint: nextYearHint,
+    monthSource: nextSource,
+    displayName: nextDisplayName,
+    actualItems: report.actualItems.map((it) => ({
+      ...it,
+      month: nextMonth,
+      spanId: replacePrefix(it.spanId),
+    })),
+    planItems: report.planItems.map((it) => ({
+      ...it,
+      month: nextMonth,
+      spanId: replacePrefix(it.spanId),
+    })),
+    projectRows: report.projectRows.map((row) => ({
+      ...row,
+      month: nextMonth,
+    })),
+    ipRows: report.ipRows.map((row) => ({
+      ...row,
+      month: nextMonth,
+    })),
+    anomalies: report.anomalies.map((anom) => ({
+      ...anom,
+      ...(anom.month === report.month ? { month: nextMonth } : {}),
+      id: replacePrefix(anom.id),
+      ...(anom.spanId ? { spanId: replacePrefix(anom.spanId) } : {}),
+      message: anom.message.replace(oldLeadRe, `${nextMonth}月`),
+    })),
+  };
+}
+
+/**
  * Partition an arbitrary list of parsed monthly reports into isolated `(employeeName × year)` buckets
- * without throwing, deduplicating each bucket by parsed `month` (later wins) and sorting ascending.
+ * without throwing, deduplicating identical file hashes first and then by parsed `month` (later wins), sorting ascending.
  */
 export function partitionReportsByEmployeeYear(
-  reports: MonthlyReportParsed[],
+  rawReports: MonthlyReportParsed[],
   hints?: {
     fallbackEmployeeName?: string;
     fallbackYear?: number;
@@ -1008,7 +1317,8 @@ export function partitionReportsByEmployeeYear(
     pinnedEmployees?: ReadonlyMap<MonthlyReportParsed, string>;
   }
 ): ReportTenantPartition[] {
-  if (reports.length === 0) return [];
+  if (rawReports.length === 0) return [];
+  const { uniqueReports: reports } = deduplicateReportsByFileHash(rawReports);
 
   const realNamesInBatch = new Set<string>();
   for (const r of reports) {
@@ -1108,12 +1418,14 @@ export function partitionReportsByEmployeeYear(
       buckets.set(key, bucket);
     }
 
+    const resolvedEmployeeName =
+      !isPlaceholderEmployeeName(employeeName) && isPlaceholderEmployeeName(r.employeeName)
+        ? employeeName
+        : r.employeeName;
     const cloned: MonthlyReportParsed = {
       ...r,
-      employeeName:
-        !isPlaceholderEmployeeName(employeeName) && isPlaceholderEmployeeName(r.employeeName)
-          ? employeeName
-          : r.employeeName,
+      employeeName: resolvedEmployeeName,
+      displayName: formatNormalizedReportDisplayName(resolvedEmployeeName, r.month),
       yearHint: year,
       anomalies: [...r.anomalies],
     };
@@ -1271,6 +1583,7 @@ export function assembleIngestionBundleFromReports(
     if (!isPlaceholderEmployeeName(employeeName) && isPlaceholderEmployeeName(r.employeeName)) {
       r.employeeName = employeeName;
     }
+    r.displayName = formatNormalizedReportDisplayName(r.employeeName, r.month);
     if (!hasExplicitReportYear(r)) {
       r.yearHint = year;
     }
@@ -1320,16 +1633,16 @@ export async function ingestMonthlyFiles(
 ): Promise<IngestionBundle> {
   const byMonth = new Map<number, MonthlyReportParsed>();
   const duplicateAnomalies: IngestionAnomaly[] = [];
-  const allObservedReports: MonthlyReportParsed[] = [];
-
-  for (const seed of options?.seedReports ?? []) {
-    allObservedReports.push(seed);
-    byMonth.set(seed.month, seed);
-  }
+  const rawObservedReports: MonthlyReportParsed[] = [...(options?.seedReports ?? [])];
 
   for (const input of inputs) {
     const parsed = await parseMonthlyWorkbook(input);
-    allObservedReports.push(parsed);
+    rawObservedReports.push(parsed);
+  }
+
+  const { uniqueReports: allObservedReports } = deduplicateReportsByFileHash(rawObservedReports);
+
+  for (const parsed of allObservedReports) {
     const existing = byMonth.get(parsed.month);
     if (existing) {
       duplicateAnomalies.push({

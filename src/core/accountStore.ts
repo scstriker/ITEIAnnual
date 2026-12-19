@@ -1,4 +1,5 @@
 import type {
+  ArbitrationItem,
   CanonicalAnnualLedger,
   DisambiguationResult,
   IngestionBundle,
@@ -43,6 +44,7 @@ export interface PersistedPartitionRecord {
   baseDisambiguation: DisambiguationResult | null;
   disambiguation: DisambiguationResult | null;
   selectedOptions: Record<string, string>;
+  confirmedArbitrations?: Record<string, string>;
   userDisambigPatches: LlmDisambiguationPatch[];
   llmDisambigPatch: LlmDisambiguationPatch | null;
   llmSynthPatch: LlmSynthesisPatch | null;
@@ -50,20 +52,30 @@ export interface PersistedPartitionRecord {
   segmentOverrides: Record<string, PersistedSegmentOverride>;
   draftsByMonth: Record<number, PersistedMonthInlineDraft>;
   ledger: CanonicalAnnualLedger | null;
+  isFrozen?: boolean;
   updatedAt: number;
+}
+
+export const AVAILABLE_SUMMARY_YEARS = [2024, 2025, 2026, 2027] as const;
+
+export function yearKey(year: number): string {
+  return `year:${year}`;
 }
 
 export interface PersistedAccountState {
   schemaVersion: 1;
   accountScope: string;
+  selectedYear?: number;
   activePartitionKey: string | null;
   partitionsByKey: Record<string, PersistedPartitionRecord>;
   landingDraftsByMonth?: Record<number, PersistedMonthInlineDraft>;
+  hasEnteredWorkbench?: boolean;
   updatedAt: number;
 }
 
 export type AccountSyncEvent =
   | { type: 'ACCOUNT_CLEARED'; accountScope: string; senderId: string }
+  | { type: 'ACCOUNT_LOGGED_OUT'; accountScope: string; senderId: string }
   | { type: 'ACCOUNT_UPDATED'; accountScope: string; updatedAt: number; senderId: string };
 
 interface StoredRootRecord {
@@ -190,6 +202,65 @@ function isSafeRecordKey(key: string): boolean {
   return key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
 }
 
+function canonicalizeArbitrationPayload(
+  payload: Record<string, string | number | boolean> | undefined | null,
+): string {
+  if (!payload || typeof payload !== 'object') return '{}';
+  const ordered: Record<string, string | number | boolean> = {};
+  for (const key of Object.keys(payload).sort()) {
+    ordered[key] = payload[key];
+  }
+  return JSON.stringify(ordered);
+}
+
+/**
+ * Computes a pure, deterministic fingerprint over an arbitration item's underlying
+ * conflict evidence (ID, kind, month/category/project scope, title, summary,
+ * recommended option, sorted evidence spans, evidence quotes, and option payloads).
+ * Intentionally excludes selectedOptionId so changing only the user's choice does
+ * not alter the evidence identity, while any change to underlying conflict numbers,
+ * options, quotes, or spans invalidates prior confirmations.
+ */
+export function computeArbitrationEvidenceFingerprint(arb: ArbitrationItem): string {
+  const sortedSpans = [...(arb.evidenceSpans ?? [])].sort();
+  const quotes = [...(arb.evidenceQuotes ?? [])];
+  const optionSignatures = (arb.options ?? []).map(
+    (o) =>
+      `${o.optionId}:${o.label}:${o.description ?? ''}:${canonicalizeArbitrationPayload(o.payload)}`,
+  );
+  const canonical = JSON.stringify([
+    arb.id,
+    arb.kind,
+    arb.month ?? '',
+    arb.categoryId ?? '',
+    arb.projectId ?? '',
+    arb.title,
+    arb.summary,
+    arb.recommendedOptionId,
+    sortedSpans,
+    quotes,
+    optionSignatures,
+  ]);
+  const bytes = encodeUtf8Bytes(canonical);
+  const lane1 = fnv1a32(bytes, 0x811c9dc5);
+  const lane2 = fnv1a32(encodeUtf8Bytes(`arb_fp_v1:${canonical}`), 0x050c5d1f);
+  return `fp_${bytes.length.toString(36)}_${lane1.toString(16).padStart(8, '0')}${lane2.toString(16).padStart(8, '0')}`;
+}
+
+export function sanitizeConfirmedArbitrations(raw: unknown): Record<string, string> {
+  const sanitized: Record<string, string> = {};
+  if (!raw || typeof raw !== 'object') {
+    return sanitized;
+  }
+  for (const [arbId, fingerprint] of Object.entries(raw as Record<string, unknown>)) {
+    if (!isSafeRecordKey(arbId) || typeof fingerprint !== 'string' || fingerprint.length === 0) {
+      continue;
+    }
+    sanitized[arbId] = fingerprint;
+  }
+  return sanitized;
+}
+
 function toUint8Array(value: unknown): Uint8Array | null {
   if (value == null) return null;
   if (value instanceof Uint8Array) {
@@ -246,13 +317,21 @@ function rehydratePartitionRecord(part: PersistedPartitionRecord): PersistedPart
       if (!isSafeRecordKey(monthKey) || !fileVal || typeof fileVal !== 'object') continue;
       const monthNum = Number(monthKey);
       if (Number.isInteger(monthNum)) {
-        filesByMonth[monthNum] = rehydrateMonthlyFile(fileVal);
+        const rehydratedFile = rehydrateMonthlyFile(fileVal);
+        filesByMonth[monthNum] =
+          monthNum >= 1 && monthNum <= 12
+            ? {
+                ...rehydratedFile,
+                targetMonth: rehydratedFile.targetMonth ?? monthNum,
+              }
+            : rehydratedFile;
       }
     }
   }
 
   const priorBuffer = part.priorBuffer != null ? toUint8Array(part.priorBuffer) : null;
   const meta = rehydrateUserMeta(part.meta);
+  const confirmedArbitrations = sanitizeConfirmedArbitrations(part.confirmedArbitrations);
   const ledger =
     part.ledger && typeof part.ledger === 'object' && part.ledger.meta
       ? {
@@ -267,8 +346,54 @@ function rehydratePartitionRecord(part: PersistedPartitionRecord): PersistedPart
     filesByMonth,
     priorBuffer,
     meta,
+    confirmedArbitrations,
     ledger,
+    ...(part.isFrozen !== undefined ? { isFrozen: Boolean(part.isFrozen) } : {}),
   };
+}
+
+function isValidSummaryYear(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 2000 && value <= 2100;
+}
+
+function extractYearFromPartitionKey(partKey: string): number | null {
+  const canonicalMatch = partKey.match(/^year:(20\d{2})$/);
+  if (canonicalMatch) return Number(canonicalMatch[1]);
+  const suffixMatch = partKey.match(/::(20\d{2})$/);
+  if (suffixMatch) return Number(suffixMatch[1]);
+  const prefixMatch = partKey.match(/^(20\d{2})::/);
+  if (prefixMatch) return Number(prefixMatch[1]);
+  return null;
+}
+
+function shouldReplaceMigratedRecord(
+  existing: PersistedPartitionRecord,
+  existingIsActive: boolean,
+  existingIsCanonical: boolean,
+  candidate: PersistedPartitionRecord,
+  candidateIsActive: boolean,
+  candidateIsCanonical: boolean,
+): boolean {
+  const existingFrozen = existing.isFrozen === true;
+  const candidateFrozen = candidate.isFrozen === true;
+  if (candidateFrozen !== existingFrozen) {
+    return candidateFrozen;
+  }
+  if (candidateIsActive !== existingIsActive) {
+    return candidateIsActive;
+  }
+  const existingUpdated =
+    typeof existing.updatedAt === 'number' && Number.isFinite(existing.updatedAt)
+      ? existing.updatedAt
+      : 0;
+  const candidateUpdated =
+    typeof candidate.updatedAt === 'number' && Number.isFinite(candidate.updatedAt)
+      ? candidate.updatedAt
+      : 0;
+  if (candidateUpdated !== existingUpdated) {
+    return candidateUpdated > existingUpdated;
+  }
+  return candidateIsCanonical && !existingIsCanonical;
 }
 
 function validateAndRehydrateAccountState(
@@ -291,14 +416,66 @@ function validateAndRehydrateAccountState(
   }
 
   const partitionsByKey: Record<string, PersistedPartitionRecord> = {};
+  const activeSourceFlags: Record<string, boolean> = {};
+  const canonicalSourceFlags: Record<string, boolean> = {};
+  const keyMigrationMap = new Map<string, string>();
+
   for (const [partKey, partVal] of Object.entries(state.partitionsByKey)) {
     if (!isSafeRecordKey(partKey) || !partVal || typeof partVal !== 'object') continue;
-    partitionsByKey[partKey] = rehydratePartitionRecord(partVal);
+    const rehydrated = rehydratePartitionRecord(partVal);
+    const resolvedYear = isValidSummaryYear(rehydrated.year)
+      ? rehydrated.year
+      : (extractYearFromPartitionKey(partKey) ?? 2026);
+    const canonicalKey = yearKey(resolvedYear);
+    const normalizedRecord: PersistedPartitionRecord = {
+      ...rehydrated,
+      key: canonicalKey,
+      year: resolvedYear,
+    };
+    const candidateIsActive =
+      typeof state.activePartitionKey === 'string' && state.activePartitionKey === partKey;
+    const candidateIsCanonical = partKey === canonicalKey;
+    keyMigrationMap.set(partKey, canonicalKey);
+
+    const existing = partitionsByKey[canonicalKey];
+    if (
+      !existing ||
+      shouldReplaceMigratedRecord(
+        existing,
+        Boolean(activeSourceFlags[canonicalKey]),
+        Boolean(canonicalSourceFlags[canonicalKey]),
+        normalizedRecord,
+        candidateIsActive,
+        candidateIsCanonical,
+      )
+    ) {
+      partitionsByKey[canonicalKey] = normalizedRecord;
+      activeSourceFlags[canonicalKey] = candidateIsActive;
+      canonicalSourceFlags[canonicalKey] = candidateIsCanonical;
+    }
   }
 
+  let migratedActiveKey: string | null = null;
+  if (typeof state.activePartitionKey === 'string' && state.activePartitionKey.length > 0) {
+    const mapped = keyMigrationMap.get(state.activePartitionKey);
+    if (mapped) {
+      migratedActiveKey = mapped;
+    } else if (/^year:20\d{2}$/.test(state.activePartitionKey)) {
+      migratedActiveKey = state.activePartitionKey;
+    } else {
+      const parsedYr = extractYearFromPartitionKey(state.activePartitionKey);
+      migratedActiveKey = parsedYr !== null ? yearKey(parsedYr) : null;
+    }
+  }
+
+  const { selectedYear: rawSelectedYear, ...restState } = state;
+  const validSelectedYear = isValidSummaryYear(rawSelectedYear) ? rawSelectedYear : undefined;
+
   return {
-    ...state,
+    ...restState,
+    activePartitionKey: migratedActiveKey,
     partitionsByKey,
+    ...(validSelectedYear !== undefined ? { selectedYear: validSelectedYear } : {}),
   };
 }
 
@@ -608,7 +785,7 @@ function isValidAccountSyncEvent(raw: unknown): raw is AccountSyncEvent {
   if (typeof candidate.senderId !== 'string' || candidate.senderId.trim().length === 0) {
     return false;
   }
-  if (candidate.type === 'ACCOUNT_CLEARED') {
+  if (candidate.type === 'ACCOUNT_CLEARED' || candidate.type === 'ACCOUNT_LOGGED_OUT') {
     return true;
   }
   if (candidate.type === 'ACCOUNT_UPDATED') {

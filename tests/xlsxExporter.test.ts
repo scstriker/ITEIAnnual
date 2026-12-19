@@ -11,6 +11,7 @@ import {
   type RevisionSegment,
 } from '../src/core/contract';
 import { exportAnnualXlsx } from '../src/exporters/xlsxExporter';
+import { buildMonthlyDetailSheetData } from '../src/core/monthlyDetailRows';
 
 const WorkbookCtor: typeof ExcelJS.Workbook =
   ExcelJS.Workbook ?? (ExcelJS as unknown as { default: typeof ExcelJS }).default.Workbook;
@@ -643,8 +644,8 @@ function collectSheetText(ws: ExcelJS.Worksheet): string {
   return parts.join('\n');
 }
 
-describe('AC-007: exportAnnualXlsx 4-Sheet Panorama Ledger Exporter', () => {
-  it('exports a valid Uint8Array XLSX that round-trips cleanly via ExcelJS with all 4 sheets and fullCalcOnLoad=true', async () => {
+describe('AC-007: exportAnnualXlsx 2-Sheet Plain-Chinese Ledger Exporter', () => {
+  it('exports a valid Uint8Array XLSX that round-trips cleanly via ExcelJS with 2 plain-Chinese sheets and fullCalcOnLoad=true', async () => {
     const ledger = createRealisticChenShiLedger();
     const bytes = await exportAnnualXlsx(ledger);
 
@@ -662,49 +663,40 @@ describe('AC-007: exportAnnualXlsx 4-Sheet Panorama Ledger Exporter', () => {
     const wb = new WorkbookCtor();
     await wb.xlsx.load(bytes as unknown as ExcelJS.Buffer);
 
-    expect(wb.worksheets.map((ws) => ws.name)).toEqual([
-      '年度工作分类汇总',
-      '项目全周期演进矩阵',
-      '标志性成果与项目台账',
-      '工时审计与消歧溯源日志',
-    ]);
+    expect(wb.worksheets.map((ws) => ws.name)).toEqual(['年度工作汇总', '各月进度明细']);
   });
 
-  it('Sheet 1 (年度工作分类汇总) enforces homomorphic layout, column widths, ITEI Navy styles, resolveActiveSegmentText modes, 0-day empty content, and live SUM workday conservation', async () => {
+  it('Sheet 1 (年度工作汇总) merges flagship achievements header with 8-category summary, ITEI Navy styles, resolveActiveSegmentText modes, 0-day empty content, and live SUM conservation', async () => {
     const ledger = createRealisticChenShiLedger();
     const bytes = await exportAnnualXlsx(ledger);
     const wb = new WorkbookCtor();
     await wb.xlsx.load(bytes as unknown as ExcelJS.Buffer);
 
-    const ws1 = wb.getWorksheet('年度工作分类汇总')!;
+    const ws1 = wb.getWorksheet('年度工作汇总')!;
     expect(ws1).toBeDefined();
 
-    // Title Banner A1:E1 merged with year, employee, department, and month coverage prompt
+    // Row 1 Banner A1:D1 merged with year, employee, department, and month coverage prompt
     const a1 = ws1.getCell('A1');
     expect(a1.isMerged).toBe(true);
-    expect(ws1.getCell('E1').master.address).toBe('A1');
+    expect(ws1.getCell('D1').master.address).toBe('A1');
     const bannerText = String(a1.value ?? '');
-    expect(bannerText).toContain('2026年度工作总结分类汇总表（陈实 · 传感与仪器中心）');
+    expect(bannerText).toContain('2026年度工作汇总表（陈实 · 传感与仪器中心）');
     expect(bannerText).toMatch(/1.*10月/);
     expect(bannerText).toMatch(/11.*12/);
 
-    // Exact column widths: 24, 78, 16, 16, 18
-    expect(ws1.getColumn(1).width).toBe(24);
-    expect(ws1.getColumn(2).width).toBe(78);
-    expect(ws1.getColumn(3).width).toBe(16);
-    expect(ws1.getColumn(4).width).toBe(16);
-    expect(ws1.getColumn(5).width).toBe(18);
+    // Rows 2..4: Flagship achievements header merged from old Sheet 3
+    expect(String(ws1.getCell('A2').value)).toBe('本年度标志性成果');
+    const subFill = ws1.getCell('A2').fill as ExcelJS.FillPattern;
+    expect(subFill.fgColor?.argb?.toUpperCase()).toBe('FFEBF1F6');
+    expect(String(ws1.getCell('A3').value)).toContain('支撑类');
+    expect(String(ws1.getCell('B3').value)).toContain('医疗器械产业数据系统（MDES）');
+    expect(String(ws1.getCell('A4').value)).toContain('技术类');
+    expect(String(ws1.getCell('B4').value)).toContain('医用球管热态寿命加速评估');
 
-    // Row 2 headers & ITEI Deep Navy #044470 styling
-    const expectedHeaders = [
-      '序号/分类',
-      '年度工作总结内容（消歧归并后）',
-      '月报账面累计(天)',
-      '分项提取累计(天)',
-      '年度核定工作量(天)',
-    ];
+    // Row 6 headers & ITEI Deep Navy #044470 styling
+    const expectedHeaders = ['业务分类', '年度主要工作内容', '项目数', '累计天数'];
     expectedHeaders.forEach((title, idx) => {
-      const cell = ws1.getRow(2).getCell(idx + 1);
+      const cell = ws1.getRow(6).getCell(idx + 1);
       expect(cell.value).toBe(title);
       const fill = cell.fill as ExcelJS.FillPattern;
       expect(fill.type).toBe('pattern');
@@ -715,80 +707,67 @@ describe('AC-007: exportAnnualXlsx 4-Sheet Panorama Ledger Exporter', () => {
       expect(cell.font?.color?.argb?.toUpperCase()).toBe('FFFFFFFF');
       expect(cell.alignment?.vertical).toBe('middle');
       expect(cell.alignment?.wrapText).toBe(true);
-      expect(cell.border?.top?.style).toBe('thin');
     });
 
-    // Rows 3..10: Categories 1..8
-    // Cat 1 (Row 3): accepted mode with titlePrefix 【23球管可靠性】
-    expect(String(ws1.getCell('A3').value)).toContain('纵向项目执行');
-    expect(String(ws1.getCell('B3').value)).toContain('【23球管可靠性】');
-    expect(String(ws1.getCell('B3').value)).toContain(
-      '组织华西专家论证并完成3批次球管性能一致性测试验证'
+    // Rows 7..14: Categories 1..8
+    expect(String(ws1.getCell('A7').value)).toContain('纵向项目执行');
+    expect(String(ws1.getCell('B7').value)).toContain('【23球管可靠性】');
+    expect(String(ws1.getCell('B7').value)).toContain(
+      '组织华西专家论证并完成3批次球管性能一致性测试验证',
     );
-    expect(ws1.getCell('E3').value).toBe(28.5);
-    expect(ws1.getCell('B3').alignment?.wrapText).toBe(true);
-    expect(ws1.getCell('B3').alignment?.vertical).toBe('middle');
+    expect(ws1.getCell('D7').value).toBe(28.5);
 
-    // Cat 2 (Row 4) & Cat 4 (Row 6): 0-day categories -> 0 days and empty content (never "无")
-    expect(ws1.getCell('B4').value ?? '').toBe('');
-    expect(ws1.getCell('C4').value).toBe(0);
-    expect(ws1.getCell('D4').value).toBe(0);
-    expect(ws1.getCell('E4').value).toBe(0);
-
-    expect(ws1.getCell('B6').value ?? '').toBe('');
-    expect(ws1.getCell('E6').value).toBe(0);
-
-    // Cat 3 (Row 5): custom mode via resolveActiveSegmentText
-    expect(String(ws1.getCell('B5').value)).toContain('自定义审定文本');
-    expect(ws1.getCell('E5').value).toBe(15);
-
-    // Cat 5 (Row 7): concise mode via resolveActiveSegmentText
-    expect(String(ws1.getCell('B7').value)).toContain('医疗器械产业数据系统（MDES）（精简终态版）');
-    expect(ws1.getCell('E7').value).toBe(24);
-
-    // Cat 6 (Row 8): accepted + reverted modes via resolveActiveSegmentText
-    expect(String(ws1.getCell('B8').value)).toContain('完成专项管理通用底座原型研发');
-    expect(String(ws1.getCell('B8').value)).toContain('传感器专项管理系统（原始月报拼接兜底版）');
-    expect(ws1.getCell('E8').value).toBe(25);
-
-    // Cat 8 (Row 10): 2 phantom days, no fabricated fake project content
+    // Cat 2 (Row 8) & Cat 4 (Row 10): 0-day categories -> 0 days and empty content (never "无")
+    expect(ws1.getCell('B8').value ?? '').toBe('');
+    expect(ws1.getCell('D8').value).toBe(0);
     expect(ws1.getCell('B10').value ?? '').toBe('');
-    expect(ws1.getCell('E10').value).toBe(2);
+    expect(ws1.getCell('D10').value).toBe(0);
 
-    // Row 11 (合计): Live SUM formulas + exact workday conservation
-    expect(String(ws1.getCell('A11').value)).toContain('合计');
-    const c11 = ws1.getCell('C11').value as ExcelJS.CellFormulaValue;
-    const d11 = ws1.getCell('D11').value as ExcelJS.CellFormulaValue;
-    const e11 = ws1.getCell('E11').value as ExcelJS.CellFormulaValue;
+    // Cat 3 (Row 9): custom mode via resolveActiveSegmentText
+    expect(String(ws1.getCell('B9').value)).toContain('自定义审定文本');
+    expect(ws1.getCell('D9').value).toBe(15);
 
-    expect(c11).toEqual({ formula: 'SUM(C3:C10)', result: 97.5 });
-    expect(d11).toEqual({ formula: 'SUM(D3:D10)', result: 104.5 });
-    expect(e11).toEqual({ formula: 'SUM(E3:E10)', result: ledger.totalAnnualDays });
+    // Cat 5 (Row 11): concise mode
+    expect(String(ws1.getCell('B11').value)).toContain('医疗器械产业数据系统（MDES）（精简终态版）');
+    expect(ws1.getCell('D11').value).toBe(24);
 
-    let sumRowsE = 0;
-    for (let r = 3; r <= 10; r++) {
-      sumRowsE += Number(ws1.getCell(`E${r}`).value ?? 0);
+    // Cat 6 (Row 12): accepted + reverted modes
+    expect(String(ws1.getCell('B12').value)).toContain('完成专项管理通用底座原型研发');
+    expect(String(ws1.getCell('B12').value)).toContain('传感器专项管理系统（原始月报拼接兜底版）');
+    expect(ws1.getCell('D12').value).toBe(25);
+
+    // Cat 8 (Row 14): 2 phantom days, no fabricated fake project content
+    expect(ws1.getCell('B14').value ?? '').toBe('');
+    expect(ws1.getCell('D14').value).toBe(2);
+
+    // Row 15 (全年合计): Live SUM formulas + exact workday conservation
+    expect(String(ws1.getCell('A15').value)).toContain('全年合计');
+    const c15 = ws1.getCell('C15').value as ExcelJS.CellFormulaValue;
+    const d15 = ws1.getCell('D15').value as ExcelJS.CellFormulaValue;
+    expect(c15).toEqual({ formula: 'SUM(C7:C14)', result: 6 });
+    expect(d15).toEqual({ formula: 'SUM(D7:D14)', result: ledger.totalAnnualDays });
+
+    let sumRowsD = 0;
+    for (let r = 7; r <= 14; r++) {
+      sumRowsD += Number(ws1.getCell(`D${r}`).value ?? 0);
     }
-    expect(sumRowsE).toBe(ledger.totalAnnualDays);
+    expect(sumRowsD).toBe(ledger.totalAnnualDays);
     expect(ledger.totalAnnualDays).toBe(106.5);
   });
 
-  it('Sheet 2 (项目全周期演进矩阵) renders 12-month trajectory cells, inactive dashes, fission links, and live SUM/COUNTIF formulas', async () => {
+  it('Sheet 2 (各月进度明细) renders 12-month progress table with frozen project name column and live SUM formula conserving total days', async () => {
     const ledger = createRealisticChenShiLedger();
     const bytes = await exportAnnualXlsx(ledger);
     const wb = new WorkbookCtor();
     await wb.xlsx.load(bytes as unknown as ExcelJS.Buffer);
 
-    const ws2 = wb.getWorksheet('项目全周期演进矩阵')!;
+    const ws2 = wb.getWorksheet('各月进度明细')!;
     expect(ws2).toBeDefined();
 
     const headers = [
-      '项目编号',
-      '所属业务大类',
-      '规范项目名称',
-      '曾用名/裂变关联',
-      '起始阶段',
-      '当前阶段',
+      '项目名称',
+      '所属分类',
+      '年度进展',
       '1月',
       '2月',
       '3月',
@@ -801,120 +780,29 @@ describe('AC-007: exportAnnualXlsx 4-Sheet Panorama Ledger Exporter', () => {
       '10月',
       '11月',
       '12月',
-      '全年累计天数',
-      '核心成果与最新状态',
+      '合计天数',
     ];
     headers.forEach((h, idx) => {
       expect(ws2.getRow(2).getCell(idx + 1).value).toBe(h);
     });
 
     // Row 3 is PROJ-01 (active in months 1, 6, 10; inactive in month 2 -> '—')
-    expect(ws2.getCell('A3').value).toBe('PROJ-01');
-    expect(String(ws2.getCell('B3').value)).toContain(ITEI_CATEGORY_MAP[1].name);
-    expect(ws2.getCell('C3').value).toBe('23球管可靠性共性技术研究');
-    expect(ws2.getCell('E3').value).toBe('调研设计');
-    expect(ws2.getCell('F3').value).toBe('测试验证');
+    expect(ws2.getCell('A3').value).toBe('23球管可靠性共性技术研究');
+    expect(String(ws2.getCell('B3').value)).toBe(ITEI_CATEGORY_MAP[1].name);
+    expect(ws2.getCell('C3').value).toBe('调研设计 → 测试验证');
 
-    // Col G = 1月 (active), Col H = 2月 (inactive), Col L = 6月 (active)
-    expect(String(ws2.getCell('G3').value)).toBe(
-      '[调研设计] 完成球管寿命加速试验方案梳理 (8.5天)'
-    );
-    expect(ws2.getCell('H3').value).toBe('—');
-    expect(String(ws2.getCell('L3').value)).toBe(
-      '[系统迭代] 完成华西专家咨询会组织与评价方案修订 (10天)'
-    );
-    expect(ws2.getCell('S3').value).toBe(28.5);
+    // Col D = 1月 (active), Col E = 2月 (inactive), Col I = 6月 (active)
+    expect(String(ws2.getCell('D3').value)).toBe('完成球管寿命加速试验方案梳理（8.5天）');
+    expect(ws2.getCell('E3').value).toBe('—');
+    expect(String(ws2.getCell('I3').value)).toBe('完成华西专家咨询会组织与评价方案修订（10天）');
+    expect(ws2.getCell('P3').value).toBe(28.5);
 
-    // Check fission parent/child representation on PROJ-05 (Row 7)
-    expect(ws2.getCell('A7').value).toBe('PROJ-05');
-    expect(String(ws2.getCell('D7').value)).toContain('PROJ-04');
-
-    // Check bottom total SUM formula in Column S conserving ledger.totalAnnualDays
+    // Check bottom total SUM formula in Column P conserving ledger.totalAnnualDays
     const sheetText = collectSheetText(ws2);
-    expect(sheetText).toMatch(/=SUM\(S3:S\d+\)=>106\.5/);
-    expect(sheetText).toMatch(/=COUNTIF\(/);
-  });
-
-  it('Sheet 3 (标志性成果与项目台账) renders Section A/B/C with #EBF1F6 subheaders and merges projectSheetRecords + ipRecords + project deliverables', async () => {
-    const ledger = createRealisticChenShiLedger();
-    const bytes = await exportAnnualXlsx(ledger);
-    const wb = new WorkbookCtor();
-    await wb.xlsx.load(bytes as unknown as ExcelJS.Buffer);
-
-    const ws3 = wb.getWorksheet('标志性成果与项目台账')!;
-    expect(ws3).toBeDefined();
-
-    const fullText = collectSheetText(ws3);
-    // Section A: 年度标志性工作成果
-    expect(fullText).toContain('年度标志性工作成果');
-    expect(fullText).toContain('支撑类');
-    expect(fullText).toContain('技术类');
-    expect(fullText).toContain('医疗器械产业数据系统（MDES）');
-
-    // Section B: 科研与技术服务项目执行清单 (Cat 1/3 + projectSheetRecords including industrialization)
-    expect(fullText).toContain('科研与技术服务项目执行清单');
-    expect(fullText).toContain('国家重点研发计划');
-    expect(fullText).toContain('重庆中元汇吉生物技术股份有限公司');
-    expect(fullText).toContain('智能传感检测装备成果转化');
-    expect(fullText).toContain('240');
-    expect(fullText).toContain('38.5');
-
-    // Section C: 知识产权与标准产出提取清单 (ipRecords + accumulated patent/软著/standard deliverables)
-    expect(fullText).toContain('知识产权与标准产出提取清单');
-    expect(fullText).toContain('基于复杂网络的仪器仪表标准体系演化分析');
-    expect(fullText).toContain('仪器仪表学报');
-    expect(fullText).toContain('一种医用球管热态寿命加速评估方法');
-    expect(fullText).toContain('传感器专项全周期管理系统V1.0');
-    expect(fullText).toContain('微机电传感器可靠性试验规范');
-
-    // Verify at least one section subheader uses #EBF1F6 fill
-    let foundSubheaderStyle = false;
-    ws3.eachRow((row) => {
-      const fill = row.getCell(1).fill as ExcelJS.FillPattern | undefined;
-      if (fill?.type === 'pattern' && fill.fgColor?.argb?.toUpperCase() === 'FFEBF1F6') {
-        foundSubheaderStyle = true;
-      }
-    });
-    expect(foundSubheaderStyle).toBe(true);
-  });
-
-  it('Sheet 4 (工时审计与消歧溯源日志) logs every anomaly, arbitration decision, alias set, category drift, fission link, and exact allSourceSpanIds', async () => {
-    const ledger = createRealisticChenShiLedger();
-    const bytes = await exportAnnualXlsx(ledger);
-    const wb = new WorkbookCtor();
-    await wb.xlsx.load(bytes as unknown as ExcelJS.Buffer);
-
-    const ws4 = wb.getWorksheet('工时审计与消歧溯源日志')!;
-    expect(ws4).toBeDefined();
-
-    const fullText = collectSheetText(ws4);
-    // Section A: anomalies + arbitrations
-    expect(fullText).toContain('月报原始异常与工时仲裁记录');
-    expect(fullText).toContain('ANOM-M07-B8');
-    expect(fullText).toContain('B8');
-    expect(fullText).toContain('ANOM-M09-B10');
-    expect(fullText).toContain('B10');
-    expect(fullText).toContain('ANOM-M07-B7');
-    expect(fullText).toContain('ARB-HOURS-01');
-    expect(fullText).toContain('采用分项工时和（12天）');
-    expect(fullText).toContain('ARB-DRIFT-01');
-    expect(fullText).toContain('统一归口至（5）政府支撑');
-
-    // Section B: every CanonicalProject, aliases, observed categories, fission links, and exact allSourceSpanIds
-    expect(fullText).toContain('跨月实体消歧与归并映射表');
-    for (const proj of ledger.projects) {
-      expect(fullText).toContain(proj.projectId);
-      expect(fullText).toContain(proj.canonicalName);
-      for (const alias of proj.aliases) {
-        expect(fullText).toContain(alias);
-      }
-      for (const spanId of proj.allSourceSpanIds) {
-        expect(fullText).toContain(spanId);
-      }
-    }
-    // Fission parent/child link visibility
-    expect(fullText).toContain('PROJ-04');
-    expect(fullText).toContain('PROJ-05');
+    expect(sheetText).toMatch(/=SUM\(P3:P\d+\)=>106\.5/);
+    // No engineering jargon like ADJ-00 or 审计日志
+    expect(sheetText).not.toContain('ADJ-00');
+    expect(sheetText).not.toContain('审计日志');
   });
 
   it('handles an empty/minimal 0-project ledger gracefully without broken Excel formula ranges', async () => {
@@ -944,15 +832,59 @@ describe('AC-007: exportAnnualXlsx 4-Sheet Panorama Ledger Exporter', () => {
     const bytes = await exportAnnualXlsx(base);
     const zip = await JSZip.loadAsync(bytes);
     const sheet1Xml = await zip.file('xl/worksheets/sheet1.xml')!.async('string');
-    expect(sheet1Xml).toContain('<f>SUM(E3:E10)</f><v>0</v>');
+    expect(sheet1Xml).toContain('<f>SUM(D7:D14)</f><v>0</v>');
 
     const wb = new WorkbookCtor();
     await wb.xlsx.load(bytes as unknown as ExcelJS.Buffer);
 
-    expect(wb.worksheets).toHaveLength(4);
-    const ws1 = wb.getWorksheet('年度工作分类汇总')!;
-    const e11 = ws1.getCell('E11').value as ExcelJS.CellFormulaValue;
-    expect(e11.formula).toBe('SUM(E3:E10)');
-    expect(e11.result ?? 0).toBe(0);
+    expect(wb.worksheets).toHaveLength(2);
+    const ws1 = wb.getWorksheet('年度工作汇总')!;
+    const d15 = ws1.getCell('D15').value as ExcelJS.CellFormulaValue;
+    expect(d15.formula).toBe('SUM(D7:D14)');
+    expect(d15.result ?? 0).toBe(0);
+  });
+
+  it('matches buildMonthlyDetailSheetData row-for-row with exported Sheet 2 rows and SUM formula', async () => {
+    const ledger = createRealisticChenShiLedger();
+    const detailData = buildMonthlyDetailSheetData(ledger);
+
+    expect(detailData.isEmpty).toBe(false);
+    expect(detailData.projectCount).toBe(ledger.projects.length);
+    expect(detailData.projectRows).toHaveLength(6);
+    expect(detailData.sumProjectDays).toBe(104.5);
+    expect(detailData.nonProjectDiff).toBe(2);
+    expect(detailData.nonProjectAdjustmentRow).toEqual({
+      rowId: '__non_project_adjustment__',
+      label: '其他零散工作',
+      categoryName: '零散事项',
+      progressText: '—',
+      totalDays: 2,
+    });
+    expect(detailData.totalAnnualDays).toBe(106.5);
+
+    const bytes = await exportAnnualXlsx(ledger);
+    const wb = new WorkbookCtor();
+    await wb.xlsx.load(bytes as unknown as ExcelJS.Buffer);
+    const ws2 = wb.getWorksheet('各月进度明细')!;
+
+    detailData.projectRows.forEach((pRow, idx) => {
+      const excelRowNum = 3 + idx;
+      expect(ws2.getCell(`A${excelRowNum}`).value).toBe(pRow.canonicalName);
+      expect(ws2.getCell(`B${excelRowNum}`).value).toBe(pRow.categoryName);
+      expect(ws2.getCell(`C${excelRowNum}`).value).toBe(pRow.progressText);
+      expect(ws2.getCell(`P${excelRowNum}`).value).toBe(pRow.totalDays);
+    });
+
+    const adjRowNum = 3 + detailData.projectRows.length;
+    expect(ws2.getCell(`A${adjRowNum}`).value).toBe(detailData.nonProjectAdjustmentRow!.label);
+    expect(ws2.getCell(`B${adjRowNum}`).value).toBe(detailData.nonProjectAdjustmentRow!.categoryName);
+    expect(ws2.getCell(`C${adjRowNum}`).value).toBe(detailData.nonProjectAdjustmentRow!.progressText);
+    expect(ws2.getCell(`P${adjRowNum}`).value).toBe(detailData.nonProjectAdjustmentRow!.totalDays);
+
+    const totalRowNum = adjRowNum + 1;
+    expect(ws2.getCell(`P${totalRowNum}`).value).toEqual({
+      formula: `SUM(P3:P${adjRowNum})`,
+      result: detailData.totalAnnualDays,
+    });
   });
 });

@@ -34,18 +34,13 @@ describe('End-to-End Real Chen Shi 2026 (M01..M10) Triple-Format Parity Gate', (
     expect(sizes.trackDocx).toBeGreaterThan(sizes.cleanDocx);
     expect(sizes.pptx).toBeGreaterThan(50_000);
 
-    // 4. 校验 XLSX 与 Ledger 数值 100% 同步
+    // 4. 校验 XLSX 与 Ledger 数值 100% 同步（合并为 2 张大白话工作表）
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.readFile(paths.xlsx);
-    expect(wb.worksheets.map((w) => w.name)).toEqual([
-      '年度工作分类汇总',
-      '项目全周期演进矩阵',
-      '标志性成果与项目台账',
-      '工时审计与消歧溯源日志',
-    ]);
-    const ws1 = wb.getWorksheet('年度工作分类汇总')!;
-    const totalFormulaCell = ws1.getCell('E11').value as { formula?: string; result?: number };
-    expect(totalFormulaCell.formula).toBe('SUM(E3:E10)');
+    expect(wb.worksheets.map((w) => w.name)).toEqual(['年度工作汇总', '各月进度明细']);
+    const ws1 = wb.getWorksheet('年度工作汇总')!;
+    const totalFormulaCell = ws1.getCell('D15').value as { formula?: string; result?: number };
+    expect(totalFormulaCell.formula).toBe('SUM(D7:D14)');
     expect(Number(totalFormulaCell.result)).toBeCloseTo(ledger.totalAnnualDays, 4);
 
     // 5. 校验清稿 DOCX 与修订版 DOCX 的文本、总天数及无 13.5pt 污染
