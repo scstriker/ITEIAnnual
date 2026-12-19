@@ -10,8 +10,18 @@ import type {
   WorkerDisambiguateRequest,
   WorkerSynthesizeRequest,
 } from '../src/core/contract';
-import { clearJwksCache, signBetterAuthCookieValue } from '../worker/src/auth';
-import { mountIteiAnnualIntoNav } from '../iteinav-integration/iteinav-hono-mount';
+import {
+  clearJwksCache,
+  signBetterAuthCookieValue,
+  validateContextUserAccess,
+  type IdentityDirectoryAccount,
+  type IdentityDirectoryBinding,
+} from '../worker/src/auth';
+import {
+  handleIteiAnnualSubpath,
+  mountIteiAnnualIntoNav,
+  type TeamAccount,
+} from '../iteinav-integration/iteinav-hono-mount';
 import app, {
   createAnnualApiRouter,
   QuotaGuardDO,
@@ -870,9 +880,9 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
       );
       expect(anonHealthRes.status).toBe(200);
       const anonHealthJson = (await anonHealthRes.json()) as {
-        viewer: { authenticated: boolean };
+        viewer: { authenticated: boolean; code?: string };
       };
-      expect(anonHealthJson.viewer).toEqual({ authenticated: false });
+      expect(anonHealthJson.viewer).toEqual({ authenticated: false, code: 'unauthorized' });
 
       const anonPostRes = await navApp.fetch(
         new Request('https://nav.sensor-cloud.org/api/annual/disambiguate', {
@@ -1573,6 +1583,617 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
       expect(ciRaw).toContain('npm run build:iteinav');
       expect(ciRaw).toContain('test -f dist/_headers');
       expect(ciRaw).not.toContain('CLOUDFLARE_API_TOKEN');
+    });
+  });
+
+  describe('8. ITEINav Host Subpath Auth, IdentityDirectory RPC & OWASP Logout', () => {
+    it('validates TeamAccount contextUser with username/role/name and fails closed 403 on inactive, banned, or forbidden role', async () => {
+      expect(validateContextUserAccess(null)).toBeNull();
+      expect(validateContextUserAccess(undefined)).toBeNull();
+      expect(validateContextUserAccess('not-an-object')).toBeNull();
+      expect(validateContextUserAccess({})).toBeNull();
+      expect(validateContextUserAccess({ id: 'u-banned', email: 'b@itei.cn', banned: true })).toEqual({
+        ok: false,
+        status: 403,
+        code: 'account_disabled',
+        message: '当前 ITEINav 账号已停用或未激活，无法访问。',
+      });
+      expect(validateContextUserAccess({ id: 'u-banned-num', email: 'b2@itei.cn', banned: 1 })).toEqual({
+        ok: false,
+        status: 403,
+        code: 'account_disabled',
+        message: '当前 ITEINav 账号已停用或未激活，无法访问。',
+      });
+      expect(
+        validateContextUserAccess({
+          id: 'u-guest',
+          username: 'guest01',
+          email: 'guest@itei.cn',
+          role: 'guest',
+          active: true,
+        }),
+      ).toEqual({
+        ok: false,
+        status: 403,
+        code: 'forbidden_role',
+        message: '当前账号无访问年度工作总结应用的权限。',
+      });
+      expect(validateContextUserAccess({ username: 'chenshi', role: 'user', active: true })).toEqual({
+        ok: true,
+        subject: 'chenshi',
+        username: 'chenshi',
+        role: 'user',
+      });
+
+      type NavVars = { user: TeamAccount | null };
+      const navApp = new Hono<{ Bindings: AnnualWorkerEnv; Variables: NavVars }>();
+      let currentAccount: TeamAccount | null = {
+        id: 'acc-chenshi',
+        username: 'chenshi',
+        email: 'chenshi@itei.cn',
+        role: 'admin',
+        active: true,
+        name: '陈实',
+      };
+      navApp.use('*', async (c, next) => {
+        c.set('user', currentAccount);
+        await next();
+      });
+      mountIteiAnnualIntoNav(navApp, { now: () => FIXED_NOW_MS });
+
+      const env: AnnualWorkerEnv = {
+        ENVIRONMENT: 'production',
+        ALLOW_MEMORY_QUOTA_FALLBACK: 'true',
+      };
+
+      // Active TeamAccount -> 200 on /health with username, role, name and 200 on /disambiguate
+      const okHealth = await navApp.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/health'),
+        env,
+      );
+      expect(okHealth.status).toBe(200);
+      const okHealthJson = (await okHealth.json()) as {
+        viewer: {
+          authenticated: boolean;
+          subject?: string;
+          email?: string;
+          username?: string;
+          name?: string;
+          role?: string;
+          method?: string;
+        };
+      };
+      expect(okHealthJson.viewer).toEqual({
+        authenticated: true,
+        subject: 'chenshi@itei.cn',
+        email: 'chenshi@itei.cn',
+        username: 'chenshi',
+        name: '陈实',
+        role: 'admin',
+        method: 'iteinav-session',
+      });
+
+      const okPost = await navApp.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'https://nav.sensor-cloud.org',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        env,
+      );
+      expect(okPost.status).toBe(200);
+
+      // Inactive TeamAccount (active: false) -> fail-closed 403 on /disambiguate and authenticated: false on /health
+      currentAccount = {
+        id: 'acc-disabled',
+        username: 'inactive_user',
+        email: 'inactive@itei.cn',
+        role: 'user',
+        active: false,
+        name: '停用账号',
+      };
+      const disabledHealth = await navApp.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/health'),
+        env,
+      );
+      expect(disabledHealth.status).toBe(200);
+      const disabledHealthJson = (await disabledHealth.json()) as {
+        viewer: { authenticated: boolean; code?: string };
+      };
+      expect(disabledHealthJson.viewer).toEqual({
+        authenticated: false,
+        code: 'account_disabled',
+      });
+
+      const disabledPost = await navApp.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'https://nav.sensor-cloud.org',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        env,
+      );
+      expect(disabledPost.status).toBe(403);
+      const disabledErr = (await disabledPost.json()) as { ok: boolean; error: { code: string } };
+      expect(disabledErr.ok).toBe(false);
+      expect(disabledErr.error.code).toBe('account_disabled');
+
+      // Forbidden role -> fail-closed 403
+      currentAccount = {
+        id: 'acc-viewer',
+        username: 'readonly_guest',
+        email: 'guest@itei.cn',
+        role: 'guest',
+        active: true,
+      };
+      const badRolePost = await navApp.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'https://nav.sensor-cloud.org',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        env,
+      );
+      expect(badRolePost.status).toBe(403);
+      const badRoleErr = (await badRolePost.json()) as { ok: boolean; error: { code: string } };
+      expect(badRoleErr.error.code).toBe('forbidden_role');
+    });
+
+    it('authenticates via env.IDENTITY.getAccountBySession in AUTH_MODE=session (active -> 200, banned -> 403, null -> 401, throw -> 503)', async () => {
+      let mode: 'active' | 'banned' | 'null' | 'throw' = 'active';
+      const activeAccount: IdentityDirectoryAccount = {
+        id: 'id-wang',
+        username: 'wangming',
+        email: 'wangming@itei.cn',
+        role: 'user',
+        active: true,
+        name: '王明',
+      };
+      const bannedAccount: IdentityDirectoryAccount = {
+        id: 'id-banned',
+        username: 'banned_u',
+        email: 'banned@itei.cn',
+        role: 'user',
+        active: false,
+        name: '已停用',
+      };
+
+      const getAccountBySession = vi.fn(async (_cookie: string) => {
+        if (mode === 'active') return activeAccount;
+        if (mode === 'banned') return bannedAccount;
+        if (mode === 'null') return null;
+        throw new Error('RPC connection refused');
+      });
+      const identity: IdentityDirectoryBinding = {
+        getAccountByEmail: vi.fn(async () => null),
+        getAccountBySession,
+      };
+
+      const env: AnnualWorkerEnv = {
+        ENVIRONMENT: 'production',
+        AUTH_MODE: 'session',
+        IDENTITY: identity,
+        ALLOW_MEMORY_QUOTA_FALLBACK: 'true',
+      };
+
+      const makePost = () =>
+        app.fetch(
+          new Request('https://nav.sensor-cloud.org/api/annual/disambiguate', {
+            method: 'POST',
+            headers: {
+              origin: 'https://nav.sensor-cloud.org',
+              cookie: '__Secure-better-auth.session_token=sess_live_token_abc123',
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+          }),
+          env,
+        );
+
+      // 1. Active account -> 200 + viewer metadata on /health
+      mode = 'active';
+      const activeRes = await makePost();
+      expect(activeRes.status).toBe(200);
+      expect(getAccountBySession).toHaveBeenCalledWith(
+        '__Secure-better-auth.session_token=sess_live_token_abc123',
+      );
+
+      const healthRes = await app.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/health', {
+          headers: { cookie: '__Secure-better-auth.session_token=sess_live_token_abc123' },
+        }),
+        env,
+      );
+      expect(healthRes.status).toBe(200);
+      const healthJson = (await healthRes.json()) as {
+        auth: { identityBound: boolean; authMode: string | null; iteiNavSessionConfigured: boolean };
+        viewer: {
+          authenticated: boolean;
+          subject?: string;
+          email?: string;
+          username?: string;
+          name?: string;
+          role?: string;
+          method?: string;
+        };
+      };
+      expect(healthJson.auth.identityBound).toBe(true);
+      expect(healthJson.auth.authMode).toBe('session');
+      expect(healthJson.auth.iteiNavSessionConfigured).toBe(true);
+      expect(healthJson.viewer).toEqual({
+        authenticated: true,
+        subject: 'wangming@itei.cn',
+        email: 'wangming@itei.cn',
+        username: 'wangming',
+        name: '王明',
+        role: 'user',
+        method: 'iteinav-session',
+      });
+
+      // 2. Banned / inactive account -> 403 account_disabled
+      mode = 'banned';
+      const bannedRes = await makePost();
+      expect(bannedRes.status).toBe(403);
+      const bannedJson = (await bannedRes.json()) as { error: { code: string } };
+      expect(bannedJson.error.code).toBe('account_disabled');
+
+      // 3. Null (unauthenticated / expired session) -> 401 unauthorized
+      mode = 'null';
+      const nullRes = await makePost();
+      expect(nullRes.status).toBe(401);
+
+      // 4. RPC throws -> 503 identity_unavailable
+      mode = 'throw';
+      const errRes = await makePost();
+      expect(errRes.status).toBe(503);
+      const errJson = (await errRes.json()) as { error: { code: string } };
+      expect(errJson.error.code).toBe('identity_unavailable');
+    });
+
+    it('enforces env.IDENTITY.getAccountByEmail on valid CF Access JWT (active -> 200 enriched, active:false / null -> 403, throw -> 503)', async () => {
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === `${TEAM_DOMAIN}/cdn-cgi/access/certs`) {
+          return new Response(JSON.stringify(jwksPayload), { status: 200 });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+
+      const validJwt = await signAccessJwt(validClaims({ email: 'chenshi@itei.cn' }));
+      let lookupResult: IdentityDirectoryAccount | null | 'throw' = {
+        id: 'id-chenshi',
+        username: 'chenshi',
+        email: 'chenshi@itei.cn',
+        role: 'admin',
+        active: true,
+        name: '陈实',
+      };
+
+      const identity: IdentityDirectoryBinding = {
+        getAccountByEmail: vi.fn(async () => {
+          if (lookupResult === 'throw') {
+            throw new Error('Identity directory RPC timeout');
+          }
+          return lookupResult;
+        }),
+      };
+
+      const env: AnnualWorkerEnv = {
+        ENVIRONMENT: 'production',
+        AUTH_MODE: 'access',
+        CF_ACCESS_TEAM_DOMAIN: TEAM_DOMAIN,
+        CF_ACCESS_AUD: ACCESS_AUD,
+        IDENTITY: identity,
+        ALLOW_MEMORY_QUOTA_FALLBACK: 'true',
+      };
+
+      // 1. Active account in directory -> 200 and enriched /health viewer
+      const okPost = await app.fetch(
+        new Request('https://annual.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            'cf-access-jwt-assertion': validJwt,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        env,
+      );
+      expect(okPost.status).toBe(200);
+      expect(identity.getAccountByEmail).toHaveBeenCalledWith('chenshi@itei.cn');
+
+      const okHealth = await app.fetch(
+        new Request('https://annual.sensor-cloud.org/api/annual/health', {
+          headers: { 'cf-access-jwt-assertion': validJwt },
+        }),
+        env,
+      );
+      const okHealthJson = (await okHealth.json()) as {
+        viewer: {
+          authenticated: boolean;
+          subject?: string;
+          email?: string;
+          username?: string;
+          name?: string;
+          role?: string;
+          method?: string;
+        };
+      };
+      expect(okHealthJson.viewer).toEqual({
+        authenticated: true,
+        subject: 'chenshi@itei.cn',
+        email: 'chenshi@itei.cn',
+        username: 'chenshi',
+        name: '陈实',
+        role: 'admin',
+        method: 'cf-access-jwt',
+      });
+
+      // 2. Inactive account (active: false) -> 403 fail-closed!
+      lookupResult = {
+        id: 'id-chenshi',
+        username: 'chenshi',
+        email: 'chenshi@itei.cn',
+        role: 'admin',
+        active: false,
+      };
+      const disabledPost = await app.fetch(
+        new Request('https://annual.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            'cf-access-jwt-assertion': validJwt,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        env,
+      );
+      expect(disabledPost.status).toBe(403);
+      const disabledErr = (await disabledPost.json()) as { error: { code: string } };
+      expect(disabledErr.error.code).toBe('account_disabled');
+
+      // 3. Unknown account (null) -> 403 fail-closed
+      lookupResult = null;
+      const missingPost = await app.fetch(
+        new Request('https://annual.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            'cf-access-jwt-assertion': validJwt,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        env,
+      );
+      expect(missingPost.status).toBe(403);
+
+      // 4. RPC failure -> 503 identity_unavailable
+      lookupResult = 'throw';
+      const outagePost = await app.fetch(
+        new Request('https://annual.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            'cf-access-jwt-assertion': validJwt,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        env,
+      );
+      expect(outagePost.status).toBe(503);
+      const outageErr = (await outagePost.json()) as { error: { code: string } };
+      expect(outageErr.error.code).toBe('identity_unavailable');
+    });
+
+    it('returns default auth.loginUrl, auth.logoutUrl, auth.identityBound, auth.authMode on GET /api/annual/health and supports custom URLs', async () => {
+      const defaultRes = await app.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/health'),
+        {},
+      );
+      expect(defaultRes.status).toBe(200);
+      const defaultJson = (await defaultRes.json()) as {
+        auth: {
+          loginUrl: string;
+          logoutUrl: string;
+          identityBound: boolean;
+          authMode: string | null;
+        };
+      };
+      expect(defaultJson.auth.loginUrl).toBe('/sign-in');
+      expect(defaultJson.auth.logoutUrl).toBe('/logout');
+      expect(defaultJson.auth.identityBound).toBe(false);
+      expect(defaultJson.auth.authMode).toBeNull();
+
+      const customRes = await app.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/health'),
+        {
+          ITEINAV_LOGIN_URL: 'https://nav.sensor-cloud.org/sign-in',
+          ITEINAV_LOGOUT_URL: 'https://nav.sensor-cloud.org/logout',
+          AUTH_MODE: 'session',
+          IDENTITY: { getAccountByEmail: async () => null },
+        },
+      );
+      expect(customRes.status).toBe(200);
+      const customJson = (await customRes.json()) as {
+        auth: {
+          loginUrl: string;
+          logoutUrl: string;
+          identityBound: boolean;
+          authMode: string | null;
+        };
+      };
+      expect(customJson.auth.loginUrl).toBe('https://nav.sensor-cloud.org/sign-in');
+      expect(customJson.auth.logoutUrl).toBe('https://nav.sensor-cloud.org/logout');
+      expect(customJson.auth.identityBound).toBe(true);
+      expect(customJson.auth.authMode).toBe('session');
+    });
+
+    it('supports OWASP POST /api/annual/logout with Clear-Site-Data and no-store on same-origin, rejecting untrusted Origin with 403', async () => {
+      const okRes = await app.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/logout', {
+          method: 'POST',
+          headers: { origin: 'https://nav.sensor-cloud.org' },
+        }),
+        {},
+      );
+      expect(okRes.status).toBe(200);
+      expect(okRes.headers.get('clear-site-data')).toBe('"cache", "cookies", "storage"');
+      expect(okRes.headers.get('cache-control')).toBe('no-store');
+      expect(okRes.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(await okRes.json()).toEqual({
+        ok: true,
+        logoutUrl: '/logout',
+      });
+
+      // Custom logoutUrl override
+      const customLogoutRes = await app.fetch(
+        new Request('https://annual.sensor-cloud.org/api/annual/logout', {
+          method: 'POST',
+          headers: { origin: 'https://annual.sensor-cloud.org' },
+        }),
+        { ITEINAV_LOGOUT_URL: 'https://nav.sensor-cloud.org/logout' },
+      );
+      expect(customLogoutRes.status).toBe(200);
+      expect(await customLogoutRes.json()).toEqual({
+        ok: true,
+        logoutUrl: 'https://nav.sensor-cloud.org/logout',
+      });
+
+      // Cross-origin untrusted request -> 403 and NO Clear-Site-Data header
+      const badOriginRes = await app.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/logout', {
+          method: 'POST',
+          headers: { origin: 'https://evil.attacker.example' },
+        }),
+        {},
+      );
+      expect(badOriginRes.status).toBe(403);
+      expect(badOriginRes.headers.get('clear-site-data')).toBeNull();
+    });
+
+    it('handles zero-Hono ITEINav host subpath requests via handleIteiAnnualSubpath for /api/annual/* and /annual/* assets', async () => {
+      const teamAccount: TeamAccount = {
+        id: 'team-007',
+        username: 'liwei',
+        email: 'liwei@itei.cn',
+        role: 'user',
+        active: true,
+        name: '李伟',
+      };
+      const assetsFetch = vi.fn(async (req: Request) => {
+        return new Response(`<html>Annual SPA: ${new URL(req.url).pathname}</html>`, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      });
+      const env: AnnualWorkerEnv = {
+        ENVIRONMENT: 'production',
+        ALLOW_MEMORY_QUOTA_FALLBACK: 'true',
+        ASSETS: { fetch: assetsFetch },
+      };
+
+      // 1. /api/annual/health with pre-authenticated TeamAccount
+      const healthRes = await handleIteiAnnualSubpath(
+        new Request('https://nav.sensor-cloud.org/api/annual/health'),
+        env,
+        teamAccount,
+        { now: () => FIXED_NOW_MS },
+      );
+      expect(healthRes).not.toBeNull();
+      expect(healthRes!.status).toBe(200);
+      expect(healthRes!.headers.get('cache-control')).toBe('no-store');
+      expect(healthRes!.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(healthRes!.headers.get('x-frame-options')).toBe('DENY');
+      expect(healthRes!.headers.get('content-security-policy')).toBe(STRICT_CSP_HEADER);
+      const healthJson = (await healthRes!.json()) as {
+        ok: boolean;
+        auth: { loginUrl: string; logoutUrl: string };
+        viewer: {
+          authenticated: boolean;
+          subject?: string;
+          email?: string;
+          username?: string;
+          name?: string;
+          role?: string;
+          method?: string;
+        };
+      };
+      expect(healthJson.ok).toBe(true);
+      expect(healthJson.auth.loginUrl).toBe('/sign-in');
+      expect(healthJson.auth.logoutUrl).toBe('/logout');
+      expect(healthJson.viewer).toEqual({
+        authenticated: true,
+        subject: 'liwei@itei.cn',
+        email: 'liwei@itei.cn',
+        username: 'liwei',
+        name: '李伟',
+        role: 'user',
+        method: 'iteinav-session',
+      });
+
+      // 2. POST /api/annual/logout via handleIteiAnnualSubpath
+      const logoutRes = await handleIteiAnnualSubpath(
+        new Request('https://nav.sensor-cloud.org/api/annual/logout', {
+          method: 'POST',
+          headers: { origin: 'https://nav.sensor-cloud.org' },
+        }),
+        env,
+        teamAccount,
+      );
+      expect(logoutRes).not.toBeNull();
+      expect(logoutRes!.status).toBe(200);
+      expect(logoutRes!.headers.get('clear-site-data')).toBe('"cache", "cookies", "storage"');
+      expect(logoutRes!.headers.get('cache-control')).toBe('no-store');
+      expect(await logoutRes!.json()).toEqual({ ok: true, logoutUrl: '/logout' });
+
+      // 3. Inactive TeamAccount fails closed with 403 on /api/annual/disambiguate
+      const disabledRes = await handleIteiAnnualSubpath(
+        new Request('https://nav.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'https://nav.sensor-cloud.org',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        env,
+        { ...teamAccount, active: false },
+      );
+      expect(disabledRes).not.toBeNull();
+      expect(disabledRes!.status).toBe(403);
+
+      // 4. /annual/* static asset request delegates to env.ASSETS with strict security headers
+      const assetRes = await handleIteiAnnualSubpath(
+        new Request('https://nav.sensor-cloud.org/annual/index.html'),
+        env,
+        teamAccount,
+      );
+      expect(assetRes).not.toBeNull();
+      expect(assetRes!.status).toBe(200);
+      expect(assetsFetch).toHaveBeenCalledTimes(1);
+      expect(await assetRes!.text()).toContain('Annual SPA: /annual/index.html');
+      expect(assetRes!.headers.get('content-security-policy')).toBe(STRICT_CSP_HEADER);
+      expect(assetRes!.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(assetRes!.headers.get('x-frame-options')).toBe('DENY');
+      expect(assetRes!.headers.get('referrer-policy')).toBe('strict-origin-when-cross-origin');
+
+      // 5. Unrelated ITEINav host paths return null so host router continues
+      const unrelatedRes = await handleIteiAnnualSubpath(
+        new Request('https://nav.sensor-cloud.org/team/dashboard'),
+        env,
+        teamAccount,
+      );
+      expect(unrelatedRes).toBeNull();
     });
   });
 });

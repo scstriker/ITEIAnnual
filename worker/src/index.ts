@@ -56,7 +56,7 @@ export const MAX_JSON_PAYLOAD_BYTES = 512 * 1024; // 512 KB strict ceiling
 export const STRICT_CSP_HEADER =
   "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
 
-function applySecurityHeaders(headers: Headers, isApiJson = false): void {
+export function applySecurityHeaders(headers: Headers, isApiJson = false): void {
   headers.set('X-Content-Type-Options', 'nosniff');
   headers.set('X-Frame-Options', 'DENY');
   headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -66,7 +66,7 @@ function applySecurityHeaders(headers: Headers, isApiJson = false): void {
   }
 }
 
-function cloneResponseWithSecurityHeaders(response: Response, isApiJson = false): Response {
+export function cloneResponseWithSecurityHeaders(response: Response, isApiJson = false): Response {
   const headers = new Headers(response.headers);
   applySecurityHeaders(headers, isApiJson);
   return new Response(response.body, {
@@ -183,19 +183,30 @@ export function createAnnualApiRouter(options: AnnualRouterOptions = {}): Hono<a
     const { activeProvider, providers } = detectProviderAvailability(env);
     const contextUser = readHonoContextUser(c);
     const hasContextUser = extractContextUser(contextUser) !== null;
+    const identityBound = Boolean(env.IDENTITY);
+    const identitySessionConfigured = Boolean(
+      env.IDENTITY?.getAccountBySession && env.AUTH_MODE !== 'access',
+    );
     const cfAccessConfigured = Boolean(
       (env.CF_ACCESS_TEAM_DOMAIN ?? env.ACCESS_TEAM_DOMAIN)?.trim() &&
         (env.CF_ACCESS_AUD ?? env.ACCESS_AUD)?.trim(),
     );
     const iteiNavSessionConfigured =
       env.ENVIRONMENT === 'production'
-        ? Boolean(env.ITEINAV_AUTH_VERIFY_URL?.trim() || hasContextUser)
+        ? Boolean(
+            env.ITEINAV_AUTH_VERIFY_URL?.trim() ||
+              identitySessionConfigured ||
+              hasContextUser,
+          )
         : Boolean(
             env.BETTER_AUTH_SECRET?.trim() ||
               env.ITEINAV_AUTH_VERIFY_URL?.trim() ||
+              identitySessionConfigured ||
               hasContextUser,
           );
     const devBypass = isDevBypassAllowed(c.req.raw, env);
+    const loginUrl = env.ITEINAV_LOGIN_URL?.trim() || '/sign-in';
+    const logoutUrl = env.ITEINAV_LOGOUT_URL?.trim() || '/logout';
 
     let authResult: AuthResult;
     try {
@@ -217,11 +228,16 @@ export function createAnnualApiRouter(options: AnnualRouterOptions = {}): Hono<a
       ? {
           authenticated: true,
           subject: authResult.subject,
-          email: authResult.email,
-          name: authResult.name,
+          ...(authResult.email ? { email: authResult.email } : {}),
+          ...(authResult.username ? { username: authResult.username } : {}),
+          ...(authResult.name ? { name: authResult.name } : {}),
+          ...(authResult.role ? { role: authResult.role } : {}),
           method: authResult.method,
         }
-      : { authenticated: false };
+      : {
+          authenticated: false,
+          code: authResult.code,
+        };
 
     return c.json(
       {
@@ -235,8 +251,40 @@ export function createAnnualApiRouter(options: AnnualRouterOptions = {}): Hono<a
           cloudflareAccessConfigured: cfAccessConfigured,
           iteiNavSessionConfigured,
           devBypass,
+          identityBound,
+          authMode: env.AUTH_MODE ?? null,
+          loginUrl,
+          logoutUrl,
         },
         viewer,
+      },
+      200,
+    );
+  });
+
+  router.post('/logout', (c) => {
+    const env = (c.env ?? {}) as AnnualWorkerEnv;
+    const originCheck = verifyRequestOrigin(c.req.raw, env);
+    if (!originCheck.ok) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: 'forbidden_origin',
+            message: originCheck.message,
+          },
+        },
+        403,
+      );
+    }
+
+    const logoutUrl = env.ITEINAV_LOGOUT_URL?.trim() || '/logout';
+    c.header('Clear-Site-Data', '"cache", "cookies", "storage"');
+    c.header('Cache-Control', 'no-store');
+    return c.json(
+      {
+        ok: true,
+        logoutUrl,
       },
       200,
     );
