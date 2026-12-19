@@ -13,6 +13,7 @@ import {
   formatNormalizedReportDisplayName,
   hasExplicitReportYear,
   ingestMonthlyFiles,
+  isDistinctRealDisplayName,
   isPlaceholderEmployeeName,
   parseMonthlyWorkbook,
   parseStrictBatchFilename,
@@ -858,5 +859,79 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
 
     const bundle = assembleIngestionBundleFromReports([parsedUnnamed, parsedNamed]);
     expect(bundle.reports.map((r) => r.displayName)).toEqual(['陈实-1月', '陈实-2月']);
+  });
+
+  it('PR #3 Finding #2: extracts employeeName from 2026年陈实-7月.xlsx, 2026-陈实-7月.xlsx, 陈实-07.xlsx, and 2026年陈实7月考评表.xlsx when Sheet1 is generic and A2 is blank, and prevents cross-employee merge', async () => {
+    async function makeGenericSheetWorkbook(
+      filename: string,
+      opts?: { a1?: string; a2?: string; content?: string }
+    ): Promise<MonthlyFileInput> {
+      const wb = new ExcelJS.Workbook();
+      const ws = wb.addWorksheet('Sheet1');
+      ws.getCell('A1').value = opts?.a1 ?? '传感与仪器中心员工月工作考评表';
+      ws.getCell('A2').value = opts?.a2 ?? '姓名：';
+      ws.getCell('B3').value = `1. 纵向项目执行\n${opts?.content ?? '完成器件可靠性验证试验'} - 10`;
+      ws.getCell('C3').value = 10;
+      ws.getCell('C11').value = 10;
+      const raw = await wb.xlsx.writeBuffer();
+      return { filename, buffer: new Uint8Array(raw as ArrayBuffer) };
+    }
+
+    // 1. "2026年陈实-7月.xlsx" with generic Sheet1 & blank A2
+    const chenShi2026M07 = await makeGenericSheetWorkbook('2026年陈实-7月.xlsx', {
+      content: '完成7月温循试验',
+    });
+    const parsedChen = await parseMonthlyWorkbook(chenShi2026M07);
+    expect(parsedChen.employeeName).toBe('陈实');
+    expect(parsedChen.displayName).toBe('陈实-7月');
+    expect(parsedChen.yearHint).toBe(2026);
+    expect(parsedChen.yearSource).toBe('filename');
+    expect(parsedChen.month).toBe(7);
+
+    // 2. Uploading "2026年陈实-7月.xlsx" (blank A2, Sheet1) with "2026年王明-8月.xlsx" (explicit A2: 姓名：王明)
+    // must NOT silently backfill/merge 陈实 into 王明; strictIsolation rejects mentioning both names
+    const wangMing2026M08 = await makeGenericSheetWorkbook('2026年王明-8月.xlsx', {
+      a1: '2026年8月工作考评表',
+      a2: '姓名：王明',
+      content: '完成8月标定试验',
+    });
+    await expect(
+      ingestMonthlyFiles([chenShi2026M07, wangMing2026M08], undefined, { strictIsolation: true })
+    ).rejects.toThrow(/检测到不同人员的月报混入(?=.*陈实)(?=.*王明)/);
+
+    // 3. Other strict batch filename variants & year-prefixed general filename fallback with blank A2 + generic Sheet1
+    for (const filename of [
+      '2026-陈实-7月.xlsx',
+      '陈实-07.xlsx',
+      '2026年陈实7月考评表.xlsx',
+    ]) {
+      const file = await makeGenericSheetWorkbook(filename);
+      const parsed = await parseMonthlyWorkbook(file);
+      expect(parsed.employeeName).toBe('陈实');
+      expect(parsed.displayName).toBe('陈实-7月');
+      expect(parsed.month).toBe(7);
+    }
+
+    // 4. Non-name year-prefixed filename still falls back to placeholder "未知姓名"
+    const genericNamedFile = await makeGenericSheetWorkbook('2026年考评表.xlsx');
+    const parsedGeneric = await parseMonthlyWorkbook(genericNamedFile);
+    expect(parsedGeneric.employeeName).toBe('未知姓名');
+  });
+
+  it('isDistinctRealDisplayName distinguishes real Chinese/distinct display names from ASCII login IDs and placeholders', () => {
+    expect(isDistinctRealDisplayName('陈实', 'chenshi')).toBe(true);
+    expect(isDistinctRealDisplayName('陈实')).toBe(true);
+    expect(isDistinctRealDisplayName('陈实', '陈实')).toBe(true);
+    expect(isDistinctRealDisplayName('Alice Wang', 'awang')).toBe(true);
+
+    expect(isDistinctRealDisplayName('chenshi', 'chenshi')).toBe(false);
+    expect(isDistinctRealDisplayName('ChenShi', 'chenshi')).toBe(false);
+    expect(isDistinctRealDisplayName('chenshi')).toBe(false);
+    expect(isDistinctRealDisplayName('未填姓名', 'chenshi')).toBe(false);
+    expect(isDistinctRealDisplayName('未知姓名', 'chenshi')).toBe(false);
+    expect(isDistinctRealDisplayName('', 'chenshi')).toBe(false);
+    expect(isDistinctRealDisplayName('   ', 'chenshi')).toBe(false);
+    expect(isDistinctRealDisplayName(null, 'chenshi')).toBe(false);
+    expect(isDistinctRealDisplayName(undefined, 'chenshi')).toBe(false);
   });
 });

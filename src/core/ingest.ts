@@ -42,6 +42,29 @@ export function isPlaceholderEmployeeName(name?: string | null): boolean {
   return trimmed.length === 0 || PLACEHOLDER_EMPLOYEE_NAMES.has(trimmed);
 }
 
+/**
+ * Check whether `name` is a real display name suitable for locking employee identity
+ * (non-empty, non-placeholder, and either contains a CJK character or differs
+ * case-insensitively from an ASCII login `username`).
+ */
+export function isDistinctRealDisplayName(
+  name: string | null | undefined,
+  username?: string | null
+): boolean {
+  if (isPlaceholderEmployeeName(name)) {
+    return false;
+  }
+  const trimmedName = (name ?? '').replace(/\u3000/g, ' ').trim();
+  if (/[\u4e00-\u9fa5]/.test(trimmedName)) {
+    return true;
+  }
+  const trimmedUsername = (username ?? '').replace(/\u3000/g, ' ').trim();
+  if (!trimmedUsername) {
+    return false;
+  }
+  return trimmedName.toLowerCase() !== trimmedUsername.toLowerCase();
+}
+
 const GENERIC_SHEET_NAMES = new Set([
   'sheet1',
   'sheet2',
@@ -475,9 +498,17 @@ function extractNameFallback(workbook: ExcelJS.Workbook, filename: string): stri
     }
   }
 
-  // 2. Filename pattern e.g. "传感与仪器中心-陈实-1月.xlsx" or "2026_陈实_07.xlsx"
+  // 1b. Strict batch filename pattern (e.g. "2026年陈实-7月.xlsx", "2026-陈实-7月.xlsx", "陈实-07.xlsx")
+  const strictBatch = parseStrictBatchFilename(filename);
+  if (strictBatch?.employeeName) {
+    return strictBatch.employeeName;
+  }
+
+  // 2. Filename pattern e.g. "传感与仪器中心-陈实-1月.xlsx", "2026_陈实_07.xlsx", or "2026年陈实7月考评表.xlsx"
   const base = (filename.split(/[\\/]/).pop() ?? filename).replace(/\.xlsx?$/i, '');
-  const hyphenMatches = base.matchAll(/(?:^|[-－—_\s])([\u4e00-\u9fa5]{2,4})(?=[-－—_.\s\d]|月|$)/g);
+  const hyphenMatches = base.matchAll(
+    /(?:^|[-－—_\s]|20\d{2}年)([\u4e00-\u9fa5]{2,4})(?=[-－—_.\s\d]|月|$)/g
+  );
   for (const match of hyphenMatches) {
     if (isPlausibleChineseName(match[1])) {
       return match[1];
