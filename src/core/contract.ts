@@ -39,21 +39,17 @@ export const ITEI_CATEGORY_MAP: Record<ITEICategoryId, ITEICategoryDef> = {
 // 1. 月度 XLSX 解析与脏数据探针契约 (src/core/ingest.ts)
 // ============================================================================
 
-export type MonthInferenceSource = 'sheet_period' | 'filename' | 'file_timestamp' | 'fallback';
+export type MonthInferenceSource = 'sheet_period' | 'filename' | 'slot' | 'fallback';
 
-export interface TimestampPeriodInference {
-  year: number;
-  month: number;
-  lagYear?: number;
-  lagMonth?: number;
-  timestampMs: number;
-}
+export type YearInferenceSource = 'sheet_period' | 'filename' | 'fallback';
 
 export interface MonthlyFileInput {
   filename: string;
   buffer: ArrayBuffer | Uint8Array;
-  /** 浏览器 File.lastModified 毫秒时间戳（可选，用于无表头/文件名月份时推算考评月份） */
+  /** 浏览器 File.lastModified 毫秒时间戳（可选元信息，不用于推算考评月份） */
   lastModified?: number;
+  /** 单月格子显式绑定的目标月份（1..12，优先于表头和文件名） */
+  targetMonth?: number;
 }
 
 export interface RawWorkItem {
@@ -123,7 +119,9 @@ export interface MonthlyReportParsed {
   employeeName: string;
   periodText: string;
   monthSource?: MonthInferenceSource;
-  timestampInference?: TimestampPeriodInference;
+  yearSource?: YearInferenceSource;
+  fileHash?: string;
+  displayName?: string;
   categoryActualDays: Record<ITEICategoryId, number>; // C3:C10 账面值
   categoryItemizedSumDays: Record<ITEICategoryId, number | null>; // B3:B10 分项提取和（无任何分项标记则为 null）
   reportedTotalDays: number; // C11 读取值

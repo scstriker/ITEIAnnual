@@ -21,7 +21,7 @@ import {
   type UserMetaSupplement,
 } from './core/contract';
 import {
-  disambiguateBatchReportMonths,
+  deduplicateReportsByFileHash,
   hasExplicitReportYear,
   isPlaceholderEmployeeName,
   parseMonthlyWorkbook,
@@ -1722,9 +1722,14 @@ export function App(): JSX.Element {
             })),
           ];
 
-          const combined = disambiguateBatchReportMonths(pairedEntries.map((entry) => entry.report));
-          combined.forEach((rep, idx) => {
-            registerPair(rep, pairedEntries[idx].file);
+          const entryFileByReport = new Map<MonthlyReportParsed, MonthlyFileInput | undefined>(
+            pairedEntries.map((entry) => [entry.report, entry.file]),
+          );
+          const { uniqueReports: combined } = deduplicateReportsByFileHash(
+            pairedEntries.map((entry) => entry.report),
+          );
+          combined.forEach((rep) => {
+            registerPair(rep, entryFileByReport.get(rep));
           });
 
           const pinnedYears = new Map<MonthlyReportParsed, number>();
@@ -1735,9 +1740,10 @@ export function App(): JSX.Element {
               activeSnapshot.yearLocked ||
               existingActiveReports.some((r) => hasExplicitReportYear(r)));
 
+          const existingReportSet = new Set(existingActiveReports);
           if (existingHasCommittedYear && activeSnapshot) {
-            for (let i = 0; i < existingActiveReports.length; i += 1) {
-              const rep = combined[i];
+            for (const rep of combined) {
+              if (!existingReportSet.has(rep)) continue;
               pinnedYears.set(rep, activeSnapshot.year);
               if (!isPlaceholderEmployeeName(activeSnapshot.employeeName)) {
                 pinnedEmployees.set(rep, activeSnapshot.employeeName);

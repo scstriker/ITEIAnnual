@@ -267,31 +267,23 @@ async function uploadOnLandingAndEnter(files: File[]): Promise<void> {
 }
 
 describe('Interactive Single-Page Workbench Flows', () => {
-  it('supports minimal upload, in-place 3x4 calendar with hover file info preview, supplementing unnamed timestamp-lagged files, and confirmation modal before entering workbench', async () => {
-    const augSavedForJuly = await makeCustomWorkbookFile({
-      filename: '员工月工作考评表_无月份名A.xlsx',
+  it('supports minimal upload, in-place 3x4 calendar with hover file info preview, supplementing explicit month-named files, and confirmation modal before entering workbench', async () => {
+    const fileJuly = await makeCustomWorkbookFile({
+      filename: '林远航-7月.xlsx',
       periodHeader: '传感与仪器中心员工月工作考评表',
       employeeName: '林远航',
       entries: {
         1: { content: '【24工业MEMS】完成高温老化阶段试验 - 11', days: 11 },
       },
     });
-    const fileJuly = new File([await augSavedForJuly.arrayBuffer()], augSavedForJuly.name, {
-      type: augSavedForJuly.type,
-      lastModified: Date.parse('2026-08-14T10:20:00+08:00'),
-    });
 
-    const sepSavedForAug = await makeCustomWorkbookFile({
-      filename: '员工月工作考评表_无月份名B.xlsx',
+    const fileAug = await makeCustomWorkbookFile({
+      filename: '林远航-8月.xlsx',
       periodHeader: '传感与仪器中心员工月工作考评表',
       employeeName: '林远航',
       entries: {
         1: { content: '【24工业MEMS】完成寿命退化曲线建模 - 13', days: 13 },
       },
-    });
-    const fileAug = new File([await sepSavedForAug.arrayBuffer()], sepSavedForAug.name, {
-      type: sepSavedForAug.type,
-      lastModified: Date.parse('2026-09-09T15:10:00+08:00'),
     });
 
     render(<App />);
@@ -303,7 +295,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
     expect(within(landingMain).getAllByRole('button').length).toBe(1);
     expect(within(landingMain).getByRole('button', { name: '从电脑选择文件' })).toBeTruthy();
 
-    // 2. Upload 2 unnamed files -> dropzone transforms into pure 3x4 calendar (no table), inferring 7月 & 8月
+    // 2. Upload 2 month-named files -> dropzone transforms into pure 3x4 calendar (no table), placing 7月 & 8月
     fireEvent.change(screen.getByLabelText('选择月度考评表 .xlsx 文件'), {
       target: { files: [fileJuly, fileAug] },
     });
@@ -319,21 +311,17 @@ describe('Interactive Single-Page Workbench Flows', () => {
     const julyCell = screen.getByLabelText('7 月已上传，工作量 11 天');
     fireEvent.mouseEnter(julyCell.parentElement!);
     const pop = screen.getByRole('tooltip', { name: '7 月文件信息' });
-    expect(pop.textContent).toContain('员工月工作考评表_无月份名A.xlsx');
+    expect(pop.textContent).toContain('林远航-7月.xlsx');
     expect(pop.textContent).toContain('工作量 11 天');
 
-    // 3. Supplement a 3rd unnamed file (saved Oct 12 -> 9月)
-    const octSavedForSep = await makeCustomWorkbookFile({
-      filename: '员工月工作考评表_无月份名C.xlsx',
+    // 3. Supplement a 3rd month-named file (9月)
+    const fileSep = await makeCustomWorkbookFile({
+      filename: '林远航-9月.xlsx',
       periodHeader: '传感与仪器中心员工月工作考评表',
       employeeName: '林远航',
       entries: {
         6: { content: '传感器可靠性数据平台 v1.3 联调上线 - 9', days: 9 },
       },
-    });
-    const fileSep = new File([await octSavedForSep.arrayBuffer()], octSavedForSep.name, {
-      type: octSavedForSep.type,
-      lastModified: Date.parse('2026-10-12T11:00:00+08:00'),
     });
 
     expect(screen.getByRole('button', { name: '继续添加文件' })).toBeTruthy();

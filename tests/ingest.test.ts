@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,10 +8,16 @@ import type { MonthlyFileInput, MonthlyReportParsed } from '../src/core/contract
 import { loadBuiltinDemoMonthlyFiles } from '../src/core/demoDataset';
 import {
   assembleIngestionBundleFromReports,
+  computeFileBufferHash,
+  deduplicateReportsByFileHash,
+  formatNormalizedReportDisplayName,
+  hasExplicitReportYear,
   ingestMonthlyFiles,
   isPlaceholderEmployeeName,
   parseMonthlyWorkbook,
+  parseStrictBatchFilename,
   partitionReportsByEmployeeYear,
+  rebindParsedReportMonth,
 } from '../src/core/ingest';
 import { buildMonthlyWorkbookFromOnlineDraft } from '../src/core/manualEntry';
 import { runAnnualSynthesisPipeline } from '../src/core/pipeline';
@@ -523,100 +530,333 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     expect(serialized).not.toMatch(/陈实|李春霞|23球管|光子CT/);
   });
 
-  it('infers report month from file creation/save timestamp (1-month lag rule: Aug save -> July report, Jan next year -> Dec report) when filename and A1 carry no month', async () => {
-    async function makeHeaderlessWorkbook(
+  it('P1 #1 (hash-only dedup): computes exact SHA-256 fileHash and rejects duplicate identical-byte workbooks across different filenames or targetMonth slots without doubling workdays', async () => {
+    // 1. Cross-check pure-TS SHA-256 against node:crypto on edge lengths & ArrayBuffer/Uint8Array slices
+    const vectors: Uint8Array[] = [
+      new Uint8Array(0),
+      new TextEncoder().encode('abc'),
+      new Uint8Array(55).fill(0x61),
+      new Uint8Array(56).fill(0x62),
+      new Uint8Array(63).fill(0x63),
+      new Uint8Array(64).fill(0x64),
+      new Uint8Array(65).fill(0x65),
+      new Uint8Array(128).map((_, idx) => idx & 0xff),
+    ];
+    for (const vec of vectors) {
+      const expected = crypto.createHash('sha256').update(vec).digest('hex');
+      expect(computeFileBufferHash(vec)).toBe(expected);
+      const ab = vec.buffer.slice(vec.byteOffset, vec.byteOffset + vec.byteLength) as ArrayBuffer;
+      expect(computeFileBufferHash(ab)).toBe(expected);
+    }
+    // Non-zero byteOffset Uint8Array view
+    const padded = new Uint8Array([0x99, 0x88, 0x61, 0x62, 0x63, 0x77]);
+    const subView = padded.subarray(2, 5);
+    expect(computeFileBufferHash(subView)).toBe(
+      crypto.createHash('sha256').update(Buffer.from('abc')).digest('hex')
+    );
+
+    // 2. Identical workbook uploaded twice under different filenames or different targetMonth slots
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('林远航');
+    ws.getCell('A1').value = '传感与仪器中心员工月工作考评表';
+    ws.getCell('A2').value = '姓名：林远航';
+    ws.getCell('B3').value = '1. 纵向项目执行\n【24工业MEMS】完成高温振动试验 - 12';
+    ws.getCell('C3').value = 12;
+    ws.getCell('C11').value = 12;
+    const rawBuf = new Uint8Array((await wb.xlsx.writeBuffer()) as ArrayBuffer);
+    const expectedHash = crypto.createHash('sha256').update(rawBuf).digest('hex');
+
+    const copyA: MonthlyFileInput = {
+      filename: '林远航-7月.xlsx',
+      buffer: rawBuf,
+    };
+    const copyB: MonthlyFileInput = {
+      filename: '林远航-8月.xlsx',
+      buffer: rawBuf.slice(),
+    };
+    const copySlot9: MonthlyFileInput = {
+      filename: '月度考评表.xlsx',
+      buffer: rawBuf.slice(),
+      targetMonth: 9,
+    };
+
+    const parsedA = await parseMonthlyWorkbook(copyA);
+    const parsedB = await parseMonthlyWorkbook(copyB);
+    const parsedSlot9 = await parseMonthlyWorkbook(copySlot9);
+    expect(parsedA.fileHash).toBe(expectedHash);
+    expect(parsedB.fileHash).toBe(expectedHash);
+    expect(parsedSlot9.fileHash).toBe(expectedHash);
+
+    const legacyWithoutHash: MonthlyReportParsed = { ...parsedA, fileHash: undefined };
+    const dedupResult = deduplicateReportsByFileHash([
+      parsedA,
+      parsedB,
+      parsedSlot9,
+      legacyWithoutHash,
+    ]);
+    expect(dedupResult.uniqueReports).toEqual([parsedA, legacyWithoutHash]);
+    expect(dedupResult.duplicateReports).toEqual([parsedB, parsedSlot9]);
+
+    // ingestMonthlyFiles deduplicates BEFORE month bucketing so workdays are NEVER doubled
+    const bundle = await ingestMonthlyFiles([copyA, copyB, copySlot9]);
+    expect(bundle.coveredMonths).toEqual([7]);
+    expect(bundle.reports).toHaveLength(1);
+    const totalDays = bundle.reports.reduce((acc, r) => acc + r.computedCategorySumDays, 0);
+    expect(totalDays).toBe(12);
+
+    // partitionReportsByEmployeeYear also deduplicates by fileHash BEFORE month bucketing
+    const partitions = partitionReportsByEmployeeYear([parsedA, parsedB, parsedSlot9]);
+    expect(partitions).toHaveLength(1);
+    expect(partitions[0].reports).toHaveLength(1);
+    expect(partitions[0].reports[0].month).toBe(7);
+
+    // Duplicate against seedReports is also suppressed
+    const bundleWithSeed = await ingestMonthlyFiles([copyB], undefined, {
+      seedReports: [parsedA],
+    });
+    expect(bundleWithSeed.coveredMonths).toEqual([7]);
+    expect(bundleWithSeed.reports).toHaveLength(1);
+  });
+
+  it('P1 #2 (independent yearSource): preserves explicit year from 2025年考评表.xlsx and 2026年考评表.xlsx even without explicit month or with slot binding', async () => {
+    async function makeYearOnlyFile(
       filename: string,
       content: string,
-      lastModifiedIso: string
+      opts?: { a1?: string; targetMonth?: number }
     ): Promise<MonthlyFileInput> {
       const wb = new ExcelJS.Workbook();
       const ws = wb.addWorksheet('林远航');
-      ws.getCell('A1').value = '传感与仪器中心员工月工作考评表';
+      ws.getCell('A1').value = opts?.a1 ?? '传感与仪器中心员工月工作考评表';
       ws.getCell('A2').value = '姓名：林远航';
-      ws.getCell('B3').value = `1. 纵向项目执行\n${content} - 12`;
-      ws.getCell('C3').value = 12;
-      ws.getCell('C11').value = 12;
+      ws.getCell('B3').value = `1. 纵向项目执行\n${content} - 10`;
+      ws.getCell('C3').value = 10;
+      ws.getCell('C11').value = 10;
       const raw = await wb.xlsx.writeBuffer();
       return {
         filename,
         buffer: new Uint8Array(raw as ArrayBuffer),
-        lastModified: Date.parse(lastModifiedIso),
+        ...(opts?.targetMonth !== undefined ? { targetMonth: opts.targetMonth } : {}),
       };
     }
 
-    // Created/saved in August (2026-08-14) -> July (7月) summary
-    const augSavedFile = await makeHeaderlessWorkbook(
-      '月度工作总结.xlsx',
-      '【24工业MEMS】完成高温振动试验',
-      '2026-08-14T09:30:00+08:00'
-    );
-    // Created/saved in early January 2027 (2027-01-08) -> December 2026 (12月) summary
-    const janNextYearSavedFile = await makeHeaderlessWorkbook(
-      '月度工作总结_年末终版.xlsx',
-      '【24工业MEMS】完成年度课题结题归档',
-      '2027-01-08T14:20:00+08:00'
-    );
+    const file2025 = await makeYearOnlyFile('2025年考评表.xlsx', '完成2025年度器件标定');
+    const file2026 = await makeYearOnlyFile('2026年考评表.xlsx', '完成2026年度器件标定');
 
-    const parsedJuly = await parseMonthlyWorkbook(augSavedFile);
-    expect(parsedJuly.month).toBe(7);
-    expect(parsedJuly.yearHint).toBe(2026);
-    expect(parsedJuly.monthSource).toBe('file_timestamp');
+    const parsed2025 = await parseMonthlyWorkbook(file2025);
+    const parsed2026 = await parseMonthlyWorkbook(file2026);
 
-    const bundle = await ingestMonthlyFiles([janNextYearSavedFile, augSavedFile]);
-    expect(bundle.year).toBe(2026);
-    expect(bundle.employeeName).toBe('林远航');
-    expect(bundle.coveredMonths).toEqual([7, 12]);
-    expect(bundle.missingMonths).toEqual([1, 2, 3, 4, 5, 6, 8, 9, 10, 11]);
+    expect(parsed2025.month).toBe(1);
+    expect(parsed2025.monthSource).toBe('fallback');
+    expect(parsed2025.yearHint).toBe(2025);
+    expect(parsed2025.yearSource).toBe('filename');
+    expect(hasExplicitReportYear(parsed2025)).toBe(true);
+
+    expect(parsed2026.month).toBe(1);
+    expect(parsed2026.monthSource).toBe('fallback');
+    expect(parsed2026.yearHint).toBe(2026);
+    expect(parsed2026.yearSource).toBe('filename');
+    expect(hasExplicitReportYear(parsed2026)).toBe(true);
+
+    // Partition separates 2025 and 2026 cleanly
+    const partitions = partitionReportsByEmployeeYear([parsed2025, parsed2026]);
+    expect(partitions.map((p) => p.key)).toEqual(['林远航::2025', '林远航::2026']);
+    expect(partitions[0].year).toBe(2025);
+    expect(partitions[1].year).toBe(2026);
+
+    // Strict isolation in ingestMonthlyFiles rejects cross-year mix
+    await expect(
+      ingestMonthlyFiles([file2025, file2026], undefined, { strictIsolation: true })
+    ).rejects.toThrow(/检测到不同年度的月报混入.*2025年.*2026年/);
+
+    // Same guarantee when bound explicitly to slot 7
+    const slot2025 = await makeYearOnlyFile('2025年考评表.xlsx', '2025年7月器件试验', {
+      targetMonth: 7,
+    });
+    const slot2026 = await makeYearOnlyFile('2026年考评表.xlsx', '2026年7月器件试验', {
+      targetMonth: 7,
+    });
+    const parsedSlot2025 = await parseMonthlyWorkbook(slot2025);
+    const parsedSlot2026 = await parseMonthlyWorkbook(slot2026);
+    expect(parsedSlot2025.month).toBe(7);
+    expect(parsedSlot2025.monthSource).toBe('slot');
+    expect(parsedSlot2025.yearSource).toBe('filename');
+    expect(hasExplicitReportYear(parsedSlot2025)).toBe(true);
+    expect(parsedSlot2026.month).toBe(7);
+    expect(parsedSlot2026.monthSource).toBe('slot');
+    expect(parsedSlot2026.yearSource).toBe('filename');
+    expect(hasExplicitReportYear(parsedSlot2026)).toBe(true);
+
+    const slotPartitions = partitionReportsByEmployeeYear([parsedSlot2025, parsedSlot2026]);
+    expect(slotPartitions.map((p) => p.key)).toEqual(['林远航::2025', '林远航::2026']);
+    await expect(
+      ingestMonthlyFiles([slot2025, slot2026], undefined, { strictIsolation: true })
+    ).rejects.toThrow(/检测到不同年度的月报混入.*2025年.*2026年/);
+
+    // Sheet-period explicit year without month
+    const a1YearOnly = await makeYearOnlyFile('月度考评表.xlsx', '2025年台账整理', {
+      a1: '2025年传感与仪器中心员工月工作考评表',
+    });
+    const parsedA1Year = await parseMonthlyWorkbook(a1YearOnly);
+    expect(parsedA1Year.yearHint).toBe(2025);
+    expect(parsedA1Year.yearSource).toBe('sheet_period');
+    expect(hasExplicitReportYear(parsedA1Year)).toBe(true);
+
+    // Legacy serialized report without yearSource falls back to regex check
+    const legacyExplicit: MonthlyReportParsed = {
+      ...parsed2025,
+      yearSource: undefined,
+    };
+    const legacyNoYear: MonthlyReportParsed = {
+      ...parsed2025,
+      yearSource: undefined,
+      periodText: '7月',
+      filename: '月度考评表.xlsx',
+    };
+    expect(hasExplicitReportYear(legacyExplicit)).toBe(true);
+    expect(hasExplicitReportYear(legacyNoYear)).toBe(false);
   });
 
-  it('recovers all 10 exact months [1..10] of Chen Shi real fixtures from docProps timestamps alone when filenames and A1 dates are stripped, and resolves stale copied A1 headers', async () => {
-    const shuffledMonths = [7, 2, 10, 1, 9, 4, 6, 3, 8, 5];
-    const strippedInputs: MonthlyFileInput[] = [];
-    const staleCopiedHeaderInputs: MonthlyFileInput[] = [];
+  it('single-slot targetMonth binds monthSource="slot" over stale A1/filename while preserving yearSource, and never infers month from timestamps', async () => {
+    const wb = new ExcelJS.Workbook();
+    wb.created = new Date('2026-08-14T09:30:00+08:00');
+    wb.modified = new Date('2026-08-15T09:30:00+08:00');
+    const ws = wb.addWorksheet('林远航');
+    ws.getCell('A1').value = '传感与仪器中心员工月工作考评表';
+    ws.getCell('A2').value = '姓名：林远航';
+    ws.getCell('B3').value = '1. 纵向项目执行\n【24工业MEMS】完成高温振动试验 - 12';
+    ws.getCell('C3').value = 12;
+    ws.getCell('C11').value = 12;
+    const raw = new Uint8Array((await wb.xlsx.writeBuffer()) as ArrayBuffer);
 
-    for (let i = 0; i < shuffledMonths.length; i++) {
-      const m = shuffledMonths[i];
-      const orig = loadFixture(m);
-      const wb1 = new ExcelJS.Workbook();
-      await wb1.xlsx.load(orig.buffer as any);
-      const origCreated = wb1.created;
-      const origModified = wb1.modified;
+    // Without targetMonth, filename month, or A1 month -> strictly fallback (no timestamp inference)
+    const parsedNoMonth = await parseMonthlyWorkbook({
+      filename: '月度考评表.xlsx',
+      buffer: raw,
+      lastModified: Date.parse('2026-08-14T09:30:00+08:00'),
+    });
+    expect(parsedNoMonth.month).toBe(1);
+    expect(parsedNoMonth.monthSource).toBe('fallback');
+    expect(parsedNoMonth.yearSource).toBe('fallback');
+    expect(hasExplicitReportYear(parsedNoMonth)).toBe(false);
+    expect('timestampInference' in parsedNoMonth).toBe(false);
 
-      // Strip reporting period date from A1 while preserving real Office docProps timestamps
-      wb1.worksheets[0].getCell('A1').value = '传感与仪器中心员工月工作考评表';
-      wb1.created = origCreated as Date;
-      wb1.modified = origModified as Date;
-      const strippedBuf = new Uint8Array((await wb1.xlsx.writeBuffer()) as ArrayBuffer);
-      strippedInputs.push({
-        filename: `员工月度考评表_未命名副本_${String.fromCharCode(65 + i)}.xlsx`,
-        buffer: strippedBuf,
-      });
+    // With targetMonth=11 over a workbook whose A1 says 2025年2月 and filename says 3月
+    const wbStale = new ExcelJS.Workbook();
+    const wsStale = wbStale.addWorksheet('林远航');
+    wsStale.getCell('A1').value = '2025年2月工作考评表';
+    wsStale.getCell('A2').value = '姓名：林远航';
+    wsStale.getCell('B3').value = '1. 纵向项目执行\n【24工业MEMS】完成年度试验汇总 - 15';
+    wsStale.getCell('C3').value = 15;
+    wsStale.getCell('C11').value = 15;
+    const staleBuf = new Uint8Array((await wbStale.xlsx.writeBuffer()) as ArrayBuffer);
 
-      // Simulate forgetting to update A1 after copying Month 1's workbook across all 10 months
-      const wb2 = new ExcelJS.Workbook();
-      await wb2.xlsx.load(orig.buffer as any);
-      wb2.worksheets[0].getCell('A1').value =
-        '传感与仪器中心员工月工作考评表\n部门：传感与仪器中心        2025年12月26日-2026年1月25日';
-      wb2.created = origCreated as Date;
-      wb2.modified = origModified as Date;
-      const staleBuf = new Uint8Array((await wb2.xlsx.writeBuffer()) as ArrayBuffer);
-      staleCopiedHeaderInputs.push({
-        filename: `员工月度考评表_复用模板_${String.fromCharCode(65 + i)}.xlsx`,
-        buffer: staleBuf,
-      });
-    }
+    const parsedSlot = await parseMonthlyWorkbook({
+      filename: '林远航-3月.xlsx',
+      buffer: staleBuf,
+      targetMonth: 11,
+    });
+    expect(parsedSlot.month).toBe(11);
+    expect(parsedSlot.monthSource).toBe('slot');
+    expect(parsedSlot.yearHint).toBe(2025);
+    expect(parsedSlot.yearSource).toBe('sheet_period');
+    expect(parsedSlot.actualItems[0].month).toBe(11);
+    expect(parsedSlot.actualItems[0].spanId).toBe('M11#actual.cat1.i0');
+    expect(parsedSlot.displayName).toBe('林远航-11月');
+  });
 
-    const strippedBundle = await ingestMonthlyFiles(strippedInputs);
-    expect(strippedBundle.employeeName).toBe('陈实');
-    expect(strippedBundle.year).toBe(2026);
-    expect(strippedBundle.coveredMonths).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-    expect(strippedBundle.missingMonths).toEqual([11, 12]);
-    expect(strippedBundle.reports.every((r) => r.monthSource === 'file_timestamp')).toBe(true);
+  it('parseStrictBatchFilename strictly accepts 姓名-月份 variants and rejects non-conforming filenames', () => {
+    expect(parseStrictBatchFilename('陈实-1月.xlsx')).toEqual({
+      employeeName: '陈实',
+      month: 1,
+      year: null,
+    });
+    expect(parseStrictBatchFilename('陈实-04.xlsx')).toEqual({
+      employeeName: '陈实',
+      month: 4,
+      year: null,
+    });
+    expect(parseStrictBatchFilename('陈实－12月.xlsx')).toEqual({
+      employeeName: '陈实',
+      month: 12,
+      year: null,
+    });
+    expect(parseStrictBatchFilename('林远航—9月.xls')).toEqual({
+      employeeName: '林远航',
+      month: 9,
+      year: null,
+    });
+    expect(parseStrictBatchFilename('2026年陈实-7月.xlsx')).toEqual({
+      employeeName: '陈实',
+      month: 7,
+      year: 2026,
+    });
+    expect(parseStrictBatchFilename('2026-陈实-7月.xlsx')).toEqual({
+      employeeName: '陈实',
+      month: 7,
+      year: 2026,
+    });
+    expect(parseStrictBatchFilename('C:\\reports\\2026年林远航-08.xlsx')).toEqual({
+      employeeName: '林远航',
+      month: 8,
+      year: 2026,
+    });
 
-    const staleHeaderBundle = await ingestMonthlyFiles(staleCopiedHeaderInputs);
-    expect(staleHeaderBundle.employeeName).toBe('陈实');
-    expect(staleHeaderBundle.year).toBe(2026);
-    expect(staleHeaderBundle.coveredMonths).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-    expect(staleHeaderBundle.missingMonths).toEqual([11, 12]);
+    // Rejects non-conforming filenames
+    expect(parseStrictBatchFilename('月度考评表.xlsx')).toBeNull();
+    expect(parseStrictBatchFilename('2026年考评表.xlsx')).toBeNull();
+    expect(parseStrictBatchFilename('1月.xlsx')).toBeNull();
+    expect(parseStrictBatchFilename('陈实-13月.xlsx')).toBeNull();
+    expect(parseStrictBatchFilename('陈实-0月.xlsx')).toBeNull();
+    expect(parseStrictBatchFilename('考评表_副本.xlsx')).toBeNull();
+    expect(parseStrictBatchFilename('2026-7月.xlsx')).toBeNull();
+    expect(parseStrictBatchFilename('1234-7月.xlsx')).toBeNull();
+    expect(parseStrictBatchFilename('-7月.xlsx')).toBeNull();
+    expect(parseStrictBatchFilename('考评表-7月.xlsx')).toBeNull();
+  });
+
+  it('formatNormalizedReportDisplayName formats 姓名-X月 without .xlsx and stays synchronized across parse, rebind, partition, and backfill', async () => {
+    expect(formatNormalizedReportDisplayName('陈实', 4)).toBe('陈实-4月');
+    expect(formatNormalizedReportDisplayName(' 林 远 航 ', 12)).toBe('林远航-12月');
+    expect(formatNormalizedReportDisplayName('', 1)).toBe('未填姓名-1月');
+    expect(formatNormalizedReportDisplayName(null, 2)).toBe('未填姓名-2月');
+    expect(formatNormalizedReportDisplayName('未知姓名', 3)).toBe('未填姓名-3月');
+
+    // Placeholder employeeName report + real employeeName report -> displayName backfills cleanly
+    const wbUnnamed = new ExcelJS.Workbook();
+    const ws1 = wbUnnamed.addWorksheet('Sheet1');
+    ws1.getCell('A1').value = '2026年1月工作考评表';
+    ws1.getCell('A2').value = '姓名：';
+    ws1.getCell('B3').value = '1. 纵向项目执行\n完成1月试验任务 - 8';
+    ws1.getCell('C3').value = 8;
+    ws1.getCell('C11').value = 8;
+    const unnamedBuf = new Uint8Array((await wbUnnamed.xlsx.writeBuffer()) as ArrayBuffer);
+
+    const parsedUnnamed = await parseMonthlyWorkbook({
+      filename: '月度考评表.xlsx',
+      buffer: unnamedBuf,
+    });
+    expect(parsedUnnamed.displayName).toBe('未填姓名-1月');
+    expect(parsedUnnamed.displayName).not.toContain('.xlsx');
+
+    const rebound = rebindParsedReportMonth(parsedUnnamed, 5, 2026, 'slot');
+    expect(rebound.displayName).toBe('未填姓名-5月');
+
+    const namedInput = await buildMonthlyWorkbookFromOnlineDraft({
+      year: 2026,
+      month: 2,
+      employeeName: '陈实',
+      entries: {
+        1: { content: '完成2月试验任务 - 10', days: 10 },
+      },
+    });
+    const parsedNamed = await parseMonthlyWorkbook(namedInput);
+    expect(parsedNamed.displayName).toBe('陈实-2月');
+
+    const partitions = partitionReportsByEmployeeYear([parsedUnnamed, parsedNamed]);
+    expect(partitions).toHaveLength(1);
+    expect(partitions[0].reports.map((r) => r.displayName)).toEqual(['陈实-1月', '陈实-2月']);
+
+    const bundle = assembleIngestionBundleFromReports([parsedUnnamed, parsedNamed]);
+    expect(bundle.reports.map((r) => r.displayName)).toEqual(['陈实-1月', '陈实-2月']);
   });
 });
