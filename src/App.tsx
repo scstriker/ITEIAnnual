@@ -217,6 +217,10 @@ interface SavedPartitionWorkspace {
   ledger: CanonicalAnnualLedger | null;
 }
 
+function normalizeEmp(name?: string | null): string {
+  return (name ?? '').replace(/[\u3000\s]+/g, '').trim();
+}
+
 function stripSpreadsheetExt(filename: string): string {
   return filename.replace(/\.xlsx?$/i, '');
 }
@@ -750,6 +754,7 @@ export function App(): JSX.Element {
   const [llmStatus, setLlmStatus] = useState<'offline' | 'ready' | 'running'>('offline');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [invalidBatchFilenames, setInvalidBatchFilenames] = useState<string[]>([]);
   const [duplicateFileNotices, setDuplicateFileNotices] = useState<DuplicateFileNotice[]>([]);
   const [pendingMonthReplacements, setPendingMonthReplacements] = useState<
     PendingMonthReplacement[]
@@ -941,6 +946,7 @@ export function App(): JSX.Element {
     setIsProcessing(false);
     setLlmStatus((prev) => (prev === 'running' ? 'ready' : prev));
     setErrorMessage(null);
+    setInvalidBatchFilenames([]);
     setDuplicateFileNotices([]);
     setPendingMonthReplacements([]);
   }, []);
@@ -958,10 +964,18 @@ export function App(): JSX.Element {
   }, [toastMessage]);
 
   useEffect(() => {
-    if (duplicateFileNotices.length === 0 && pendingMonthReplacements.length === 0) return;
+    if (
+      invalidBatchFilenames.length === 0 &&
+      duplicateFileNotices.length === 0 &&
+      pendingMonthReplacements.length === 0
+    ) {
+      return;
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (duplicateFileNotices.length > 0) {
+        if (invalidBatchFilenames.length > 0) {
+          setInvalidBatchFilenames([]);
+        } else if (duplicateFileNotices.length > 0) {
           setDuplicateFileNotices([]);
         } else if (pendingMonthReplacements.length > 0) {
           setPendingMonthReplacements((prev) => prev.slice(1));
@@ -970,7 +984,7 @@ export function App(): JSX.Element {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [duplicateFileNotices.length, pendingMonthReplacements.length]);
+  }, [invalidBatchFilenames.length, duplicateFileNotices.length, pendingMonthReplacements.length]);
 
   useEffect(() => {
     if (__ITEI_CANVAS_STANDALONE__ || !shouldProbeWorkerApi()) return;
@@ -1703,6 +1717,7 @@ export function App(): JSX.Element {
       nextYearLocked: boolean;
       patchesOverride?: LlmDisambiguationPatch[];
       cleanContext?: boolean;
+      preservePartitionYear?: boolean;
     }): Promise<boolean> => {
       setErrorMessage(null);
       userMutationSeqRef.current += 1;
@@ -1726,15 +1741,17 @@ export function App(): JSX.Element {
       setIsProcessing(true);
       try {
         const useClean = params.cleanContext === true;
-        const targetYear = params.nextYearLocked
-          ? bundle?.year ?? params.metaHint.year
-          : params.metaHint.year;
+        const establishedYear =
+          !useClean && (params.preservePartitionYear || params.nextYearLocked)
+            ? (bundle?.year ?? params.metaHint.year)
+            : 0;
+        const targetYear = establishedYear || params.metaHint.year;
         const built = await buildWorkspaceFromInputs({
           key:
             activePartitionKey ??
             `${params.metaHint.employeeName || '未填姓名'}::${targetYear || DEFAULT_YEAR}`,
           partitionEmployeeName: params.metaHint.employeeName,
-          partitionYear: params.nextYearLocked ? (bundle?.year ?? params.metaHint.year) : 0,
+          partitionYear: establishedYear,
           nextSeedReports: params.nextSeedReports,
           nextMonthlyFiles: params.nextMonthlyFiles,
           nextFilesByMonth: params.nextFilesByMonth,
@@ -1763,9 +1780,21 @@ export function App(): JSX.Element {
               : '未填姓名'
         }::${built.bundle?.year || built.meta.year || DEFAULT_YEAR}`;
 
+        const existingPartitionsSnapshot = {
+          ...partitionsByKey,
+          ...liveUploadContextRef.current.partitionsByKey,
+        };
+        const hasKeyCollision =
+          !useClean &&
+          Boolean(activePartitionKey) &&
+          activePartitionKey !== canonicalKey &&
+          Boolean(existingPartitionsSnapshot[canonicalKey]);
+        const safePartitionKey =
+          hasKeyCollision && activePartitionKey ? activePartitionKey : canonicalKey;
+
         const finalizedWs: SavedPartitionWorkspace = {
           ...built,
-          key: canonicalKey,
+          key: safePartitionKey,
           label: formatPartitionLabel(built.meta.employeeName, built.meta.year),
         };
 
@@ -1778,13 +1807,17 @@ export function App(): JSX.Element {
         }
         setPartitionsByKey((prev) => {
           if (useClean || Object.keys(prev).length <= 1) {
-            return { [canonicalKey]: finalizedWs };
+            return { [safePartitionKey]: finalizedWs };
           }
           const next = { ...prev };
-          if (activePartitionKey && activePartitionKey !== canonicalKey) {
+          if (activePartitionKey && activePartitionKey !== safePartitionKey) {
+            if (prev[safePartitionKey]) {
+              next[activePartitionKey] = { ...finalizedWs, key: activePartitionKey };
+              return next;
+            }
             delete next[activePartitionKey];
           }
-          next[canonicalKey] = finalizedWs;
+          next[safePartitionKey] = finalizedWs;
           return next;
         });
         return true;
@@ -2014,13 +2047,27 @@ export function App(): JSX.Element {
             const resolvedKey =
               singlePart?.key ??
               `${fallbackEmpForIncoming || '未填姓名'}::${fallbackYearForIncoming || DEFAULT_YEAR}`;
+            const resolvedEmp = singlePart?.employeeName ?? fallbackEmpForIncoming;
             const resolvedYear = singlePart?.year ?? entry.report.yearHint;
 
-            const existingTargetWs =
+            let existingTargetWs: SavedPartitionWorkspace | null =
               savedMapSnapshot[resolvedKey] ??
               (isPlaceholderOnlyActive && activeSnapshot && activeSnapshot.year === resolvedYear
                 ? activeSnapshot
                 : null);
+
+            if (
+              !existingTargetWs &&
+              activeSnapshot &&
+              !activeSnapshot.isFrozen &&
+              !existingHasCommittedYear &&
+              (isPlaceholderOnlyActive ||
+                normalizeEmp(activeSnapshot.employeeName) === normalizeEmp(resolvedEmp) ||
+                (isPlaceholderEmployeeName(activeSnapshot.employeeName) &&
+                  isPlaceholderEmployeeName(resolvedEmp)))
+            ) {
+              existingTargetWs = activeSnapshot;
+            }
 
             if (existingTargetWs?.isFrozen) {
               frozenTargetBlocked = true;
@@ -2136,7 +2183,7 @@ export function App(): JSX.Element {
               ? ctx.meta.year
               : existingHasCommittedYear && activeSnapshot
                 ? activeSnapshot.year
-                : undefined,
+                : fallbackYearForIncoming,
             pinnedYears,
             pinnedEmployees,
           });
@@ -2402,8 +2449,8 @@ export function App(): JSX.Element {
           [item.month]: item.incomingFile,
         };
         const existingReps = targetWs.bundle?.reports ?? targetWs.seedReports ?? [];
-        for (const rep of existingReps) {
-          if (rep.month === item.month) continue;
+        const remainingReports = existingReps.filter((r) => r.month !== item.month);
+        for (const rep of remainingReports) {
           if (!nextFilesByMonth[rep.month] && !nextSeedReports.some((s) => s.month === rep.month)) {
             nextSeedReports.push(rep);
           }
@@ -2418,10 +2465,19 @@ export function App(): JSX.Element {
           ? item.incomingReport.employeeName
           : targetWs.employeeName;
 
+        const remainingHasCommittedYear =
+          targetWs.yearLocked || remainingReports.some((r) => hasExplicitReportYear(r));
+        const nextYear =
+          !remainingHasCommittedYear &&
+          hasExplicitReportYear(item.incomingReport) &&
+          item.incomingReport.yearHint > 0
+            ? item.incomingReport.yearHint
+            : targetWs.year;
+
         const builtWs = await buildWorkspaceFromInputs({
           key: targetWs.key,
           partitionEmployeeName: resolvedEmpName,
-          partitionYear: targetWs.year,
+          partitionYear: nextYear,
           isFrozen: false,
           nextSeedReports,
           nextMonthlyFiles,
@@ -2431,7 +2487,7 @@ export function App(): JSX.Element {
           nextPriorBaseline: targetWs.priorBaseline,
           metaHint: {
             ...targetWs.meta,
-            year: targetWs.year,
+            year: nextYear,
             employeeName: !isPlaceholderEmployeeName(targetWs.meta.employeeName)
               ? targetWs.meta.employeeName
               : !isPlaceholderEmployeeName(resolvedEmpName)
@@ -2457,12 +2513,20 @@ export function App(): JSX.Element {
             ? builtWs.meta.employeeName
             : '未填姓名';
         const finalYear =
-          builtWs.bundle?.year || builtWs.meta.year || targetWs.year || DEFAULT_YEAR;
+          builtWs.bundle?.year || builtWs.meta.year || nextYear || DEFAULT_YEAR;
         const canonicalKey = `${finalEmpKeyName}::${finalYear}`;
+
+        const collidingWs =
+          targetWs.key !== canonicalKey ? savedMapSnapshot[canonicalKey] : undefined;
+        if (collidingWs?.isFrozen) {
+          setErrorMessage('目标工作区月报源文件已冻结，不可再替换或修改。');
+          return;
+        }
+        const resolvedFinalKey = collidingWs ? targetWs.key : canonicalKey;
 
         const finalizedWs: SavedPartitionWorkspace = {
           ...builtWs,
-          key: canonicalKey,
+          key: resolvedFinalKey,
           label: formatPartitionLabel(builtWs.meta.employeeName, finalYear),
           isFrozen: false,
         };
@@ -2470,17 +2534,24 @@ export function App(): JSX.Element {
         const nextPartitionsMap: Record<string, SavedPartitionWorkspace> = {
           ...savedMapSnapshot,
         };
-        if (targetWs.key !== canonicalKey) {
+        if (targetWs.key !== resolvedFinalKey) {
           delete nextPartitionsMap[targetWs.key];
         }
-        nextPartitionsMap[canonicalKey] = finalizedWs;
+        nextPartitionsMap[resolvedFinalKey] = finalizedWs;
 
         liveUploadContextRef.current = {
           ...liveUploadContextRef.current,
           partitionsByKey: nextPartitionsMap,
         };
         setPartitionsByKey(nextPartitionsMap);
-        if (ctx.activePartitionKey === targetWs.key || ctx.activePartitionKey === canonicalKey) {
+        if (targetWs.key !== resolvedFinalKey) {
+          setPendingMonthReplacements((prev) =>
+            prev.map((p) =>
+              p.partitionKey === targetWs.key ? { ...p, partitionKey: resolvedFinalKey } : p,
+            ),
+          );
+        }
+        if (ctx.activePartitionKey === targetWs.key || ctx.activePartitionKey === resolvedFinalKey) {
           applyPartitionToActiveState(finalizedWs);
         }
         setToastMessage(`已替换 ${item.month} 月工作总结（${item.incomingDisplayName}）。`);
@@ -2530,6 +2601,7 @@ export function App(): JSX.Element {
       setIsProcessing(false);
       setLlmStatus((prev) => (prev === 'running' ? 'ready' : prev));
       setErrorMessage(null);
+      setInvalidBatchFilenames([]);
       setDuplicateFileNotices([]);
       setPendingMonthReplacements([]);
       applyPartitionToActiveState(target);
@@ -2569,6 +2641,7 @@ export function App(): JSX.Element {
         nextPriorBaseline: priorBaseline,
         metaHint: meta,
         nextYearLocked: yearLocked,
+        preservePartitionYear: true,
       });
       if (ok) {
         setToastMessage(
@@ -2612,6 +2685,7 @@ export function App(): JSX.Element {
           nextPriorBaseline: priorBaseline,
           metaHint: meta,
           nextYearLocked: yearLocked,
+          preservePartitionYear: true,
         });
         if (ok) {
           setToastMessage(
@@ -2636,6 +2710,7 @@ export function App(): JSX.Element {
         nextPriorBaseline: priorBaseline,
         metaHint: meta,
         nextYearLocked: yearLocked,
+        preservePartitionYear: true,
       });
       if (ok) {
         setToastMessage(
@@ -2779,6 +2854,7 @@ export function App(): JSX.Element {
         nextPriorBaseline: parsedPrior,
         metaHint: meta,
         nextYearLocked: yearLocked,
+        preservePartitionYear: true,
       });
       if (ok) {
         setToastMessage(`已应用上年度考核表《${name}》基线信息。`);
@@ -3711,6 +3787,7 @@ export function App(): JSX.Element {
         [frozenSnap.key]: frozenSnap,
       }));
     }
+    setInvalidBatchFilenames([]);
     setDuplicateFileNotices([]);
     setPendingMonthReplacements([]);
     const remaining = ledger.arbitrations.filter((a) => !confirmedArbitrationSet.has(a.id)).length;
@@ -3806,6 +3883,7 @@ export function App(): JSX.Element {
           onRemoveMonth={(month) => void handleRemoveMonthByNumber(month)}
           onEnterWorkbench={handleEnterWorkbench}
           onUploadError={(msg) => setErrorMessage(msg)}
+          onBatchFilenameRejected={(names) => setInvalidBatchFilenames(names)}
           onCaptureGuardToken={captureGuardToken}
           onIsGuardTokenValid={isGuardTokenValid}
         />
@@ -3867,8 +3945,46 @@ export function App(): JSX.Element {
         </div>
       )}
 
-      {/* 重复文件 Hash 自动拦截弹窗 */}
-      {duplicateFileNotices.length > 0 ? (
+      {/* 批量命名拦截 / 重复文件 Hash 拦截 / 同月份替换确认（按优先级单层展示） */}
+      {invalidBatchFilenames.length > 0 ? (
+        <div
+          className="itei-modal-backdrop"
+          onClick={() => setInvalidBatchFilenames([])}
+        >
+          <div
+            className="itei-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="itei-invalid-batch-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="itei-modal-head">
+              <h3 id="itei-invalid-batch-title" className="itei-modal-title">
+                批量上传文件名不符合规范
+              </h3>
+            </div>
+            <div className="itei-modal-body">
+              <p className="itei-modal-text">
+                以下文件不符合「姓名-月份」命名格式（例如：陈实-1月、陈实-04），已被自动拦截。请修改文件名后重新批量上传，或直接点击下方对应月份槽位逐个上传：
+              </p>
+              <ul className="itei-modal-alert-list">
+                {invalidBatchFilenames.map((name, idx) => (
+                  <li key={`${name}-${idx}`}>{name}</li>
+                ))}
+              </ul>
+            </div>
+            <div className="itei-modal-actions">
+              <button
+                type="button"
+                className="itei-btn-primary itei-btn-sm"
+                onClick={() => setInvalidBatchFilenames([])}
+              >
+                <span>我知道了</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : duplicateFileNotices.length > 0 ? (
         <div
           className="itei-modal-backdrop"
           onClick={() => setDuplicateFileNotices([])}

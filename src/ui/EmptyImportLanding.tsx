@@ -62,6 +62,7 @@ export interface EmptyImportLandingProps {
   onRemoveMonth?: (month: number) => void;
   onEnterWorkbench?: () => void;
   onUploadError?: (message: string) => void;
+  onBatchFilenameRejected?: (filenames: string[]) => void;
   onCaptureGuardToken?: () => string;
   onIsGuardTokenValid?: (token?: string) => boolean;
 }
@@ -75,6 +76,7 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
     onRemoveMonth,
     onEnterWorkbench,
     onUploadError,
+    onBatchFilenameRejected,
     onCaptureGuardToken,
     onIsGuardTokenValid,
   } = props;
@@ -132,14 +134,18 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
     if (!hasOpenModal) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setConfirmStage(null);
-        setIsBatchGuideOpen(false);
-        setInvalidBatchFilenames([]);
+        if (invalidBatchFilenames.length > 0) {
+          setInvalidBatchFilenames([]);
+        } else if (isBatchGuideOpen) {
+          setIsBatchGuideOpen(false);
+        } else if (confirmStage !== null) {
+          setConfirmStage(null);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hasOpenModal]);
+  }, [hasOpenModal, invalidBatchFilenames.length, isBatchGuideOpen, confirmStage]);
 
   const coveredMonths = useMemo(
     () => bundle?.coveredMonths ?? ledger?.coveredMonths ?? [],
@@ -272,7 +278,11 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
     }
 
     if (rejected.length > 0) {
-      setInvalidBatchFilenames(rejected);
+      if (onBatchFilenameRejected) {
+        onBatchFilenameRejected(rejected);
+      } else {
+        setInvalidBatchFilenames(rejected);
+      }
     }
     if (validPairs.length === 0) {
       return;
@@ -535,8 +545,46 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
         </button>
       </div>
 
-      {/* 批量上传命名规范提示弹窗 */}
-      {isBatchGuideOpen ? (
+      {/* 批量上传文件名不合规拦截 / 命名规范提示 / 三阶段汇总冻结确认弹窗（单层互斥展示） */}
+      {invalidBatchFilenames.length > 0 ? (
+        <div
+          className="itei-modal-backdrop"
+          onClick={() => setInvalidBatchFilenames([])}
+        >
+          <div
+            className="itei-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="itei-invalid-batch-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="itei-modal-head">
+              <h3 id="itei-invalid-batch-title" className="itei-modal-title">
+                批量上传文件名不符合规范
+              </h3>
+            </div>
+            <div className="itei-modal-body">
+              <p className="itei-modal-text">
+                以下文件不符合「姓名-月份」命名格式（例如：陈实-1月、陈实-04），已被自动拦截。请修改文件名后重新批量上传，或直接点击下方对应月份槽位逐个上传：
+              </p>
+              <ul className="itei-modal-alert-list">
+                {invalidBatchFilenames.map((name, idx) => (
+                  <li key={`${name}-${idx}`}>{name}</li>
+                ))}
+              </ul>
+            </div>
+            <div className="itei-modal-actions">
+              <button
+                type="button"
+                className="itei-btn-primary itei-btn-sm"
+                onClick={() => setInvalidBatchFilenames([])}
+              >
+                <span>我知道了</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : isBatchGuideOpen ? (
         <div
           className="itei-modal-backdrop"
           onClick={() => setIsBatchGuideOpen(false)}
@@ -579,51 +627,7 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
             </div>
           </div>
         </div>
-      ) : null}
-
-      {/* 批量上传文件名不合规拦截弹窗 */}
-      {invalidBatchFilenames.length > 0 ? (
-        <div
-          className="itei-modal-backdrop"
-          onClick={() => setInvalidBatchFilenames([])}
-        >
-          <div
-            className="itei-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="itei-invalid-batch-title"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="itei-modal-head">
-              <h3 id="itei-invalid-batch-title" className="itei-modal-title">
-                批量上传文件名不符合规范
-              </h3>
-            </div>
-            <div className="itei-modal-body">
-              <p className="itei-modal-text">
-                以下文件不符合「姓名-月份」命名格式（例如：陈实-1月、陈实-04），已被自动拦截。请修改文件名后重新批量上传，或直接点击下方对应月份槽位逐个上传：
-              </p>
-              <ul className="itei-modal-alert-list">
-                {invalidBatchFilenames.map((name, idx) => (
-                  <li key={`${name}-${idx}`}>{name}</li>
-                ))}
-              </ul>
-            </div>
-            <div className="itei-modal-actions">
-              <button
-                type="button"
-                className="itei-btn-primary itei-btn-sm"
-                onClick={() => setInvalidBatchFilenames([])}
-              >
-                <span>我知道了</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {/* 三阶段汇总冻结确认弹窗 */}
-      {confirmStage !== null ? (
+      ) : confirmStage !== null ? (
         <div
           className="itei-modal-backdrop"
           onClick={() => setConfirmStage(null)}
