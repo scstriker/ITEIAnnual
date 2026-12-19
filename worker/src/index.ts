@@ -224,6 +224,40 @@ export function createAnnualApiRouter(options: AnnualRouterOptions = {}): Hono<a
       };
     }
 
+    const authPayload = {
+      cloudflareAccessConfigured: cfAccessConfigured,
+      iteiNavSessionConfigured,
+      devBypass,
+      identityBound,
+      authMode: env.AUTH_MODE ?? null,
+      loginUrl,
+      logoutUrl,
+    };
+
+    if (!authResult.ok && authResult.status === 503) {
+      return c.json(
+        {
+          ok: false,
+          service: 'itei-annual-worker',
+          degraded: true,
+          provider: activeProvider,
+          activeProvider,
+          llmConfigured: activeProvider !== 'offline-deterministic',
+          providers,
+          auth: authPayload,
+          viewer: {
+            authenticated: false,
+            code: authResult.code,
+          },
+          error: {
+            code: authResult.code,
+            message: authResult.message,
+          },
+        },
+        503,
+      );
+    }
+
     const viewer = authResult.ok
       ? {
           authenticated: true,
@@ -247,15 +281,7 @@ export function createAnnualApiRouter(options: AnnualRouterOptions = {}): Hono<a
         activeProvider,
         llmConfigured: activeProvider !== 'offline-deterministic',
         providers,
-        auth: {
-          cloudflareAccessConfigured: cfAccessConfigured,
-          iteiNavSessionConfigured,
-          devBypass,
-          identityBound,
-          authMode: env.AUTH_MODE ?? null,
-          loginUrl,
-          logoutUrl,
-        },
+        auth: authPayload,
         viewer,
       },
       200,
@@ -279,7 +305,9 @@ export function createAnnualApiRouter(options: AnnualRouterOptions = {}): Hono<a
     }
 
     const logoutUrl = env.ITEINAV_LOGOUT_URL?.trim() || '/logout';
-    c.header('Clear-Site-Data', '"cache", "cookies", "storage"');
+    // Preserve HttpOnly session cookie so the subsequent navigation to ITEINav's `/logout`
+    // can revoke the server-side D1 session and clear session cookies itself.
+    c.header('Clear-Site-Data', '"cache", "storage"');
     c.header('Cache-Control', 'no-store');
     return c.json(
       {

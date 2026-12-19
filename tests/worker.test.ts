@@ -1995,6 +1995,265 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
       expect(outageErr.error.code).toBe('identity_unavailable');
     });
 
+    it('fails closed with 403 when env.IDENTITY.getAccountByEmail is bound and a valid CF Access JWT lacks an email claim (Service Token)', async () => {
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === `${TEAM_DOMAIN}/cdn-cgi/access/certs`) {
+          return new Response(JSON.stringify(jwksPayload), { status: 200 });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+
+      const serviceTokenClaims = validClaims();
+      delete serviceTokenClaims.email;
+      serviceTokenClaims.sub = 'service-token-ci-runner-01';
+      const serviceTokenJwt = await signAccessJwt(serviceTokenClaims);
+
+      const getAccountByEmail = vi.fn(async () => ({
+        id: 'id-should-not-be-called',
+        username: 'unexpected',
+        email: 'unexpected@itei.cn',
+        role: 'admin',
+        active: true,
+      }));
+      const env: AnnualWorkerEnv = {
+        ENVIRONMENT: 'production',
+        AUTH_MODE: 'access',
+        CF_ACCESS_TEAM_DOMAIN: TEAM_DOMAIN,
+        CF_ACCESS_AUD: ACCESS_AUD,
+        IDENTITY: { getAccountByEmail },
+        ALLOW_MEMORY_QUOTA_FALLBACK: 'true',
+      };
+
+      const postRes = await app.fetch(
+        new Request('https://annual.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'https://annual.sensor-cloud.org',
+            'cf-access-jwt-assertion': serviceTokenJwt,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        env,
+      );
+      expect(postRes.status).toBe(403);
+      const postJson = (await postRes.json()) as { ok: boolean; error: { code: string; message: string } };
+      expect(postJson.ok).toBe(false);
+      expect(postJson.error.code).toBe('account_disabled');
+      expect(postJson.error.message).toContain('邮箱声明');
+      expect(getAccountByEmail).not.toHaveBeenCalled();
+
+      const healthRes = await app.fetch(
+        new Request('https://annual.sensor-cloud.org/api/annual/health', {
+          headers: { 'cf-access-jwt-assertion': serviceTokenJwt },
+        }),
+        env,
+      );
+      expect(healthRes.status).toBe(200);
+      const healthJson = (await healthRes.json()) as {
+        viewer: { authenticated: boolean; code?: string };
+      };
+      expect(healthJson.viewer).toEqual({
+        authenticated: false,
+        code: 'account_disabled',
+      });
+    });
+
+    it('returns HTTP 503 on GET /api/annual/health when auth backend has a transient 503 outage (identity_unavailable / access_unavailable)', async () => {
+      const sessionEnv: AnnualWorkerEnv = {
+        ENVIRONMENT: 'production',
+        AUTH_MODE: 'session',
+        IDENTITY: {
+          getAccountByEmail: vi.fn(async () => null),
+          getAccountBySession: vi.fn(async () => {
+            throw new Error('D1 identity RPC temporarily unreachable');
+          }),
+        },
+      };
+
+      const sessionHealthRes = await app.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/health', {
+          headers: {
+            cookie: '__Secure-better-auth.session_token=sess_live_token_abc123',
+          },
+        }),
+        sessionEnv,
+      );
+      expect(sessionHealthRes.status).toBe(503);
+      expect(sessionHealthRes.headers.get('cache-control')).toBe('no-store');
+      const sessionHealthJson = (await sessionHealthRes.json()) as {
+        ok: boolean;
+        degraded?: boolean;
+        service?: string;
+        viewer: { authenticated: boolean; code?: string };
+        error?: { code: string; message: string };
+      };
+      expect(sessionHealthJson.ok).toBe(false);
+      expect(sessionHealthJson.degraded).toBe(true);
+      expect(sessionHealthJson.service).toBe('itei-annual-worker');
+      expect(sessionHealthJson.viewer).toEqual({
+        authenticated: false,
+        code: 'identity_unavailable',
+      });
+      expect(sessionHealthJson.error?.code).toBe('identity_unavailable');
+
+      // Also verify CF Access JWKS transient 503 outage returns HTTP 503 with access_unavailable
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+        return new Response('JWKS upstream outage', { status: 500 });
+      });
+      const validJwt = await signAccessJwt(validClaims());
+      const accessHealthRes = await app.fetch(
+        new Request('https://annual.sensor-cloud.org/api/annual/health', {
+          headers: { 'cf-access-jwt-assertion': validJwt },
+        }),
+        {
+          ENVIRONMENT: 'production',
+          CF_ACCESS_TEAM_DOMAIN: TEAM_DOMAIN,
+          CF_ACCESS_AUD: ACCESS_AUD,
+        },
+      );
+      expect(accessHealthRes.status).toBe(503);
+      const accessHealthJson = (await accessHealthRes.json()) as {
+        ok: boolean;
+        degraded?: boolean;
+        viewer: { authenticated: boolean; code?: string };
+        error?: { code: string };
+      };
+      expect(accessHealthJson.ok).toBe(false);
+      expect(accessHealthJson.degraded).toBe(true);
+      expect(accessHealthJson.viewer).toEqual({
+        authenticated: false,
+        code: 'access_unavailable',
+      });
+      expect(accessHealthJson.error?.code).toBe('access_unavailable');
+    });
+
+    it('returns 403 forbidden_role (not account_disabled) for active IDENTITY accounts with disallowed role, while preserving account_disabled for inactive accounts', async () => {
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === `${TEAM_DOMAIN}/cdn-cgi/access/certs`) {
+          return new Response(JSON.stringify(jwksPayload), { status: 200 });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+
+      const activeGuestAccount: IdentityDirectoryAccount = {
+        id: 'id-guest',
+        username: 'guest_user',
+        email: 'guest@itei.cn',
+        role: 'guest',
+        active: true,
+        name: '访客账号',
+      };
+      const inactiveGuestAccount: IdentityDirectoryAccount = {
+        ...activeGuestAccount,
+        active: false,
+      };
+
+      // 1. Session RPC path: active + role:'guest' -> 403 forbidden_role
+      const sessionEnv: AnnualWorkerEnv = {
+        ENVIRONMENT: 'production',
+        AUTH_MODE: 'session',
+        IDENTITY: {
+          getAccountByEmail: vi.fn(async () => activeGuestAccount),
+          getAccountBySession: vi.fn(async () => activeGuestAccount),
+        },
+        ALLOW_MEMORY_QUOTA_FALLBACK: 'true',
+      };
+      const sessionPostRes = await app.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'https://nav.sensor-cloud.org',
+            cookie: '__Secure-better-auth.session_token=sess_guest_token_001',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        sessionEnv,
+      );
+      expect(sessionPostRes.status).toBe(403);
+      const sessionErr = (await sessionPostRes.json()) as { ok: boolean; error: { code: string; message: string } };
+      expect(sessionErr.ok).toBe(false);
+      expect(sessionErr.error.code).toBe('forbidden_role');
+      expect(sessionErr.error.message).toBe('当前账号无访问年度工作总结应用的权限。');
+
+      const sessionHealthRes = await app.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/health', {
+          headers: { cookie: '__Secure-better-auth.session_token=sess_guest_token_001' },
+        }),
+        sessionEnv,
+      );
+      expect(sessionHealthRes.status).toBe(200);
+      const sessionHealthJson = (await sessionHealthRes.json()) as {
+        viewer: { authenticated: boolean; code?: string };
+      };
+      expect(sessionHealthJson.viewer).toEqual({
+        authenticated: false,
+        code: 'forbidden_role',
+      });
+
+      // 2. Email RPC path (CF Access JWT): active + role:'guest' -> 403 forbidden_role
+      const validJwt = await signAccessJwt(validClaims({ email: 'guest@itei.cn' }));
+      const emailEnv: AnnualWorkerEnv = {
+        ENVIRONMENT: 'production',
+        AUTH_MODE: 'access',
+        CF_ACCESS_TEAM_DOMAIN: TEAM_DOMAIN,
+        CF_ACCESS_AUD: ACCESS_AUD,
+        IDENTITY: {
+          getAccountByEmail: vi.fn(async () => activeGuestAccount),
+        },
+        ALLOW_MEMORY_QUOTA_FALLBACK: 'true',
+      };
+      const emailPostRes = await app.fetch(
+        new Request('https://annual.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'https://annual.sensor-cloud.org',
+            'cf-access-jwt-assertion': validJwt,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        emailEnv,
+      );
+      expect(emailPostRes.status).toBe(403);
+      const emailErr = (await emailPostRes.json()) as { ok: boolean; error: { code: string; message: string } };
+      expect(emailErr.ok).toBe(false);
+      expect(emailErr.error.code).toBe('forbidden_role');
+      expect(emailErr.error.message).toBe('当前账号无访问年度工作总结应用的权限。');
+
+      // 3. Precedence: inactive + role:'guest' -> active check runs FIRST -> 403 account_disabled
+      const inactiveEnv: AnnualWorkerEnv = {
+        ENVIRONMENT: 'production',
+        AUTH_MODE: 'session',
+        IDENTITY: {
+          getAccountByEmail: vi.fn(async () => inactiveGuestAccount),
+          getAccountBySession: vi.fn(async () => inactiveGuestAccount),
+        },
+        ALLOW_MEMORY_QUOTA_FALLBACK: 'true',
+      };
+      const inactivePostRes = await app.fetch(
+        new Request('https://nav.sensor-cloud.org/api/annual/disambiguate', {
+          method: 'POST',
+          headers: {
+            origin: 'https://nav.sensor-cloud.org',
+            cookie: '__Secure-better-auth.session_token=sess_inactive_guest_001',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(SAMPLE_DISAMBIGUATE_REQ),
+        }),
+        inactiveEnv,
+      );
+      expect(inactivePostRes.status).toBe(403);
+      const inactiveErr = (await inactivePostRes.json()) as { ok: boolean; error: { code: string; message: string } };
+      expect(inactiveErr.error.code).toBe('account_disabled');
+      expect(inactiveErr.error.message).toBe('当前 ITEINav 账号已停用或未激活，无法访问。');
+    });
+
     it('returns default auth.loginUrl, auth.logoutUrl, auth.identityBound, auth.authMode on GET /api/annual/health and supports custom URLs', async () => {
       const defaultRes = await app.fetch(
         new Request('https://nav.sensor-cloud.org/api/annual/health'),
@@ -2047,7 +2306,9 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
         {},
       );
       expect(okRes.status).toBe(200);
-      expect(okRes.headers.get('clear-site-data')).toBe('"cache", "cookies", "storage"');
+      const clearSiteData = okRes.headers.get('clear-site-data');
+      expect(clearSiteData).toBe('"cache", "storage"');
+      expect(clearSiteData).not.toContain('cookies');
       expect(okRes.headers.get('cache-control')).toBe('no-store');
       expect(okRes.headers.get('x-content-type-options')).toBe('nosniff');
       expect(await okRes.json()).toEqual({
@@ -2152,7 +2413,9 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
       );
       expect(logoutRes).not.toBeNull();
       expect(logoutRes!.status).toBe(200);
-      expect(logoutRes!.headers.get('clear-site-data')).toBe('"cache", "cookies", "storage"');
+      const subpathClearSiteData = logoutRes!.headers.get('clear-site-data');
+      expect(subpathClearSiteData).toBe('"cache", "storage"');
+      expect(subpathClearSiteData).not.toContain('cookies');
       expect(logoutRes!.headers.get('cache-control')).toBe('no-store');
       expect(await logoutRes!.json()).toEqual({ ok: true, logoutUrl: '/logout' });
 

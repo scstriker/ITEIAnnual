@@ -624,13 +624,21 @@ function buildIdentityAuthSuccess(
   method: AuthMethod,
   fallbackEmail?: string,
 ): AuthResult {
-  const normalizedRole = typeof account.role === 'string' ? account.role.trim() : '';
-  if (isAccountDisabledOrBanned(account) || !ALLOWED_ACCOUNT_ROLES.has(normalizedRole)) {
+  if (isAccountDisabledOrBanned(account)) {
     return {
       ok: false,
       status: 403,
       code: 'account_disabled',
-      message: '当前 ITEINav 账号已停用或无访问权限，无法访问。',
+      message: '当前 ITEINav 账号已停用或未激活，无法访问。',
+    };
+  }
+  const normalizedRole = typeof account.role === 'string' ? account.role.trim() : '';
+  if (!ALLOWED_ACCOUNT_ROLES.has(normalizedRole)) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'forbidden_role',
+      message: '当前账号无访问年度工作总结应用的权限。',
     };
   }
   const email = account.email?.trim() || fallbackEmail;
@@ -687,7 +695,15 @@ export async function verifyZeroTrustRequest(
   if (cfJwt && teamDomain && audience) {
     const cfResult = await verifyCloudflareAccessToken(cfJwt, teamDomain, audience, options);
     if (cfResult.ok) {
-      if (env.IDENTITY && typeof env.IDENTITY.getAccountByEmail === 'function' && cfResult.email) {
+      if (env.IDENTITY && typeof env.IDENTITY.getAccountByEmail === 'function') {
+        if (!cfResult.email) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'account_disabled',
+            message: 'Cloudflare Access 凭证缺少邮箱声明，无法完成 ITEINav 账号校验。',
+          };
+        }
         let account: IdentityDirectoryAccount | null;
         try {
           account = await env.IDENTITY.getAccountByEmail(cfResult.email);
