@@ -21,17 +21,17 @@ export function formatSignedDaysValue(val: number): string {
 export function getArbitrationKindLabel(kind: ArbitrationKind): string {
   switch (kind) {
     case 'HOURS_CONFLICT':
-      return '工时差异';
+      return '天数对不上';
     case 'PHANTOM_HOURS_CONFIRM':
-      return '无正文工时';
+      return '有天数缺内容';
     case 'ENTITY_MERGE':
-      return '跨月更名';
+      return '疑似同一项工作';
     case 'CATEGORY_DRIFT':
-      return '跨类归口';
+      return '分类归属确认';
     case 'FRAGMENT_DISCARD':
-      return '残缺片段';
+      return '不完整文字';
     case 'PHASE_REGRESSION':
-      return '阶段回退';
+      return '进度顺序确认';
   }
 }
 
@@ -47,32 +47,32 @@ export function isWarningArbitrationKind(kind: ArbitrationKind): boolean {
 export function getAnomalyTypeLabel(type: IngestionAnomalyType): string {
   switch (type) {
     case 'HOURS_MISMATCH':
-      return '分项与小计不一致';
+      return '明细合计与小计不一致';
     case 'FORMULA_HARDCODE_DIFF':
-      return '合计公式差异';
+      return '总计数字对不上';
     case 'PHANTOM_HOURS':
-      return '无正文工时';
+      return '有天数缺工作内容';
     case 'TRUNCATED_FRAGMENT':
-      return '残缺文本片段';
+      return '文字不完整';
     case 'MISSING_EMPLOYEE_NAME':
-      return '姓名缺失已自动识别';
+      return '已自动识别姓名';
     case 'STALE_SHEET2_DATE':
-      return '附表日期残留';
+      return '附表日期有残留';
     case 'BROKEN_SHEET2_BANNER':
-      return '附表横幅错位已兼容';
+      return '附表表头已自动兼容';
     case 'MISSING_MONTHS':
       return '缺少部分月份';
     case 'DUPLICATE_MONTH_OVERRIDDEN':
-      return '同月份已按新文件覆盖';
+      return '同月份已按新文件更新';
   }
 }
 
 export function getSegmentModeLabel(mode: RevisionDecisionMode): string {
   switch (mode) {
     case 'accepted':
-      return '已审阅';
+      return '完整版';
     case 'pending':
-      return '待审阅';
+      return '完整版';
     case 'concise':
       return '精简版';
     case 'reverted':

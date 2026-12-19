@@ -129,25 +129,36 @@ function makeMockLedger(): CanonicalAnnualLedger {
   };
 }
 
-describe('AssessmentWordView (Unified Exact 32x10 Word Layout & Side Inspector)', () => {
-  it('renders unified formal Word A4 cover + exact 10-col assessment grid without redline clutter on paper', () => {
+describe('AssessmentWordView (Exact 32x10 Word Layout, Editable Cover & Inline Cards)', () => {
+  it('renders formal Word A4 cover with inline editing, exact 10-col grid, and Canvas-style inline segment edit & provenance cards', () => {
     const ledger = makeMockLedger();
     const onUpdateSegment = vi.fn();
     const onUpdateDocField = vi.fn();
+    const onChangeMeta = vi.fn();
 
     const { container } = render(
       <AssessmentWordView
         ledger={ledger}
-        inspectorOpen={true}
         onUpdateSegment={onUpdateSegment}
         onUpdateDocField={onUpdateDocField}
+        onChangeMeta={onChangeMeta}
       />,
     );
 
     // 封面与 10 列固定宽度网格
     expect(screen.getByText('仪综所2026年度')).toBeDefined();
     expect(screen.getByText('考核表')).toBeDefined();
+    expect(screen.getByRole('button', { name: /直达「一、本人述职」正文/ })).toBeDefined();
     expect(container.querySelectorAll('col[class^="itei-wcol-"]').length).toBe(10);
+
+    // 封面字段原地点击修改
+    fireEvent.click(screen.getByTitle('点击修改技术职务'));
+    const jobInput = screen.getByLabelText('修改封面技术职务') as HTMLInputElement;
+    fireEvent.change(jobInput, { target: { value: '高级工程师' } });
+    fireEvent.blur(jobInput);
+    expect(onChangeMeta).toHaveBeenCalledWith(
+      expect.objectContaining({ jobTitle: '高级工程师' }),
+    );
 
     // 严格对齐 Word 考核表第二部分（考核结果 10 列加权网格与签字/公章/备注）
     expect(screen.getByText(/本人签字：/)).toBeDefined();
@@ -165,29 +176,31 @@ describe('AssessmentWordView (Unified Exact 32x10 Word Layout & Side Inspector)'
     expect(screen.getAllByText('（2）纵向项目申报').length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText(/纵向项目申报（0天）/)).toBeNull();
 
-    // 主纸张统一为干净正式版式，不再布满 <del>/<ins>
+    // 主纸张统一为干净正式版式，无待审阅/pending 等工程标签，无右侧旧审阅窗格
     const paper = screen.getByLabelText('仪综所年度考核表正文');
     expect(paper.querySelectorAll('del').length).toBe(0);
     expect(paper.querySelectorAll('ins').length).toBe(0);
-
-    // 右侧审阅窗格显示中文状态（无英文 pending）与月报出处
-    expect(screen.getByText('待审阅')).toBeDefined();
+    expect(screen.queryByText('待审阅')).toBeNull();
     expect(screen.queryByText('pending')).toBeNull();
-    expect(screen.getByText(/5 月 B8/)).toBeDefined();
-    expect(screen.getByText(/6 月 B7/)).toBeDefined();
 
-    // 版本切换（精简版 / 月报原句）
+    // 点击项目段落原地展开编辑与出处卡
+    fireEvent.click(screen.getByText(/收敛形成 8 类核心指标簇实施规格书并上线运行/));
     fireEvent.click(screen.getByRole('button', { name: '精简版' }));
     expect(onUpdateSegment).toHaveBeenCalledWith('seg-mdes', { mode: 'concise' });
 
     fireEvent.click(screen.getByRole('button', { name: '月报原句' }));
     expect(onUpdateSegment).toHaveBeenCalledWith('seg-mdes', { mode: 'reverted' });
 
-    // 可编辑汇总段落（带完成 / 取消）
+    // 展开月报原始出处
+    fireEvent.click(screen.getByRole('button', { name: /查看月报原始出处/ }));
+    expect(screen.getByText(/5 月 B8/)).toBeDefined();
+    expect(screen.getByText(/6 月 B7/)).toBeDefined();
+
+    // 原地编辑自由段落（点击完成修改合拢）
     fireEvent.click(screen.getByText('工作扎实严谨，注重工具链沉淀。'));
     const editor = screen.getByLabelText(/编辑：自我评价/) as HTMLTextAreaElement;
     fireEvent.change(editor, { target: { value: '工作扎实严谨，按期完成各项任务。' } });
-    fireEvent.click(screen.getByRole('button', { name: '完成' }));
+    fireEvent.click(screen.getByRole('button', { name: '完成修改' }));
     expect(onUpdateDocField).toHaveBeenCalledWith(
       'selfEvaluation',
       '工作扎实严谨，按期完成各项任务。',

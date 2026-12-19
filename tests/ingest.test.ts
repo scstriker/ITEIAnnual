@@ -522,4 +522,101 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     expect(serialized).toContain('林远航');
     expect(serialized).not.toMatch(/陈实|李春霞|23球管|光子CT/);
   });
+
+  it('infers report month from file creation/save timestamp (1-month lag rule: Aug save -> July report, Jan next year -> Dec report) when filename and A1 carry no month', async () => {
+    async function makeHeaderlessWorkbook(
+      filename: string,
+      content: string,
+      lastModifiedIso: string
+    ): Promise<MonthlyFileInput> {
+      const wb = new ExcelJS.Workbook();
+      const ws = wb.addWorksheet('林远航');
+      ws.getCell('A1').value = '传感与仪器中心员工月工作考评表';
+      ws.getCell('A2').value = '姓名：林远航';
+      ws.getCell('B3').value = `1. 纵向项目执行\n${content} - 12`;
+      ws.getCell('C3').value = 12;
+      ws.getCell('C11').value = 12;
+      const raw = await wb.xlsx.writeBuffer();
+      return {
+        filename,
+        buffer: new Uint8Array(raw as ArrayBuffer),
+        lastModified: Date.parse(lastModifiedIso),
+      };
+    }
+
+    // Created/saved in August (2026-08-14) -> July (7月) summary
+    const augSavedFile = await makeHeaderlessWorkbook(
+      '月度工作总结.xlsx',
+      '【24工业MEMS】完成高温振动试验',
+      '2026-08-14T09:30:00+08:00'
+    );
+    // Created/saved in early January 2027 (2027-01-08) -> December 2026 (12月) summary
+    const janNextYearSavedFile = await makeHeaderlessWorkbook(
+      '月度工作总结_年末终版.xlsx',
+      '【24工业MEMS】完成年度课题结题归档',
+      '2027-01-08T14:20:00+08:00'
+    );
+
+    const parsedJuly = await parseMonthlyWorkbook(augSavedFile);
+    expect(parsedJuly.month).toBe(7);
+    expect(parsedJuly.yearHint).toBe(2026);
+    expect(parsedJuly.monthSource).toBe('file_timestamp');
+
+    const bundle = await ingestMonthlyFiles([janNextYearSavedFile, augSavedFile]);
+    expect(bundle.year).toBe(2026);
+    expect(bundle.employeeName).toBe('林远航');
+    expect(bundle.coveredMonths).toEqual([7, 12]);
+    expect(bundle.missingMonths).toEqual([1, 2, 3, 4, 5, 6, 8, 9, 10, 11]);
+  });
+
+  it('recovers all 10 exact months [1..10] of Chen Shi real fixtures from docProps timestamps alone when filenames and A1 dates are stripped, and resolves stale copied A1 headers', async () => {
+    const shuffledMonths = [7, 2, 10, 1, 9, 4, 6, 3, 8, 5];
+    const strippedInputs: MonthlyFileInput[] = [];
+    const staleCopiedHeaderInputs: MonthlyFileInput[] = [];
+
+    for (let i = 0; i < shuffledMonths.length; i++) {
+      const m = shuffledMonths[i];
+      const orig = loadFixture(m);
+      const wb1 = new ExcelJS.Workbook();
+      await wb1.xlsx.load(orig.buffer as any);
+      const origCreated = wb1.created;
+      const origModified = wb1.modified;
+
+      // Strip reporting period date from A1 while preserving real Office docProps timestamps
+      wb1.worksheets[0].getCell('A1').value = '传感与仪器中心员工月工作考评表';
+      wb1.created = origCreated as Date;
+      wb1.modified = origModified as Date;
+      const strippedBuf = new Uint8Array((await wb1.xlsx.writeBuffer()) as ArrayBuffer);
+      strippedInputs.push({
+        filename: `员工月度考评表_未命名副本_${String.fromCharCode(65 + i)}.xlsx`,
+        buffer: strippedBuf,
+      });
+
+      // Simulate forgetting to update A1 after copying Month 1's workbook across all 10 months
+      const wb2 = new ExcelJS.Workbook();
+      await wb2.xlsx.load(orig.buffer as any);
+      wb2.worksheets[0].getCell('A1').value =
+        '传感与仪器中心员工月工作考评表\n部门：传感与仪器中心        2025年12月26日-2026年1月25日';
+      wb2.created = origCreated as Date;
+      wb2.modified = origModified as Date;
+      const staleBuf = new Uint8Array((await wb2.xlsx.writeBuffer()) as ArrayBuffer);
+      staleCopiedHeaderInputs.push({
+        filename: `员工月度考评表_复用模板_${String.fromCharCode(65 + i)}.xlsx`,
+        buffer: staleBuf,
+      });
+    }
+
+    const strippedBundle = await ingestMonthlyFiles(strippedInputs);
+    expect(strippedBundle.employeeName).toBe('陈实');
+    expect(strippedBundle.year).toBe(2026);
+    expect(strippedBundle.coveredMonths).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    expect(strippedBundle.missingMonths).toEqual([11, 12]);
+    expect(strippedBundle.reports.every((r) => r.monthSource === 'file_timestamp')).toBe(true);
+
+    const staleHeaderBundle = await ingestMonthlyFiles(staleCopiedHeaderInputs);
+    expect(staleHeaderBundle.employeeName).toBe('陈实');
+    expect(staleHeaderBundle.year).toBe(2026);
+    expect(staleHeaderBundle.coveredMonths).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    expect(staleHeaderBundle.missingMonths).toEqual([11, 12]);
+  });
 });

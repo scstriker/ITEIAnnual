@@ -7,9 +7,11 @@ import {
   type ITEICategoryId,
   type MonthlyFileInput,
   type MonthlyReportParsed,
+  type MonthInferenceSource,
   type RawWorkItem,
   type SheetIpRow,
   type SheetProjectRow,
+  type TimestampPeriodInference,
 } from './contract';
 
 const DEFAULT_TARGET_YEAR = 2026;
@@ -287,6 +289,97 @@ function parseMonthYearFromFilename(filename: string): { year: number | null; mo
   }
 
   return { year, month: null };
+}
+
+const MIN_PLAUSIBLE_TIMESTAMP_YEAR = 2020;
+const MAX_TEMPLATE_CREATED_DRIFT_MS = 45 * 86400 * 1000;
+const SHANGHAI_UTC_OFFSET_MS = 8 * 3600 * 1000;
+const ITEI_REPORTING_CUTOFF_DAY = 25;
+
+function isPlausibleWorkbookDate(d: unknown): d is Date {
+  if (!(d instanceof Date)) return false;
+  const ms = d.getTime();
+  if (!Number.isFinite(ms)) return false;
+  const yr = d.getUTCFullYear();
+  return yr >= MIN_PLAUSIBLE_TIMESTAMP_YEAR && yr <= 2100;
+}
+
+/**
+ * Resolve the effective save/creation timestamp for a monthly `.xlsx` workbook:
+ * - Ignores ExcelJS constructor synthetic timestamps (`created === modified` within 1.5s) in favor of `fileLastModified`.
+ * - Ignores ancient template creation timestamps (such as the 2015-06-05 ITEI blank template) in favor of `workbook.modified` or `fileLastModified`.
+ */
+function extractEffectiveWorkbookDate(
+  workbook: ExcelJS.Workbook,
+  fileLastModified?: number
+): Date | null {
+  const wbCreated = workbook.created;
+  const wbModified = workbook.modified;
+  const hasFileMtime =
+    typeof fileLastModified === 'number' &&
+    Number.isFinite(fileLastModified) &&
+    fileLastModified > 0;
+  const rawFileDate = hasFileMtime ? new Date(fileLastModified) : null;
+  const validFileDate = isPlausibleWorkbookDate(rawFileDate) ? rawFileDate : null;
+
+  const isSyntheticExcelJsDefault =
+    wbCreated instanceof Date &&
+    wbModified instanceof Date &&
+    Number.isFinite(wbCreated.getTime()) &&
+    Number.isFinite(wbModified.getTime()) &&
+    Math.abs(wbModified.getTime() - wbCreated.getTime()) <= 1500;
+
+  if (isSyntheticExcelJsDefault) {
+    return validFileDate;
+  }
+
+  if (isPlausibleWorkbookDate(wbCreated)) {
+    if (!isPlausibleWorkbookDate(wbModified)) {
+      return wbCreated;
+    }
+    const createdToModifiedMs = wbModified.getTime() - wbCreated.getTime();
+    if (createdToModifiedMs >= 0 && createdToModifiedMs <= MAX_TEMPLATE_CREATED_DRIFT_MS) {
+      return wbCreated;
+    }
+  }
+
+  if (isPlausibleWorkbookDate(wbModified)) {
+    return wbModified;
+  }
+
+  return validFileDate;
+}
+
+/**
+ * Infer reporting `(year, month)` from a file timestamp in UTC+8 (ITEI 25th-of-month cutoff rule):
+ * - Days 1..25 of month M (e.g. saved Aug 1–25): current month cycle has not closed yet -> report is for month M - 1 (July).
+ * - Days 26..31 of month M (e.g. saved Jan 26, Sep 28): month M cycle just closed -> primary month M, with M - 1 as lag fallback if month M collides in a batch.
+ */
+export function inferReportPeriodFromDate(date: Date): TimestampPeriodInference {
+  const timestampMs = date.getTime();
+  const shanghai = new Date(timestampMs + SHANGHAI_UTC_OFFSET_MS);
+  const calYear = shanghai.getUTCFullYear();
+  const calMonth = shanghai.getUTCMonth() + 1;
+  const calDay = shanghai.getUTCDate();
+
+  const prevMonth = calMonth === 1 ? 12 : calMonth - 1;
+  const prevYear = calMonth === 1 ? calYear - 1 : calYear;
+
+  if (calDay <= ITEI_REPORTING_CUTOFF_DAY) {
+    return {
+      year: prevYear,
+      month: prevMonth,
+      timestampMs,
+    };
+  }
+
+  return {
+    year: calYear,
+    month: calMonth,
+    lagYear: prevYear,
+    lagMonth: prevMonth,
+    timestampMs,
+  };
 }
 
 function isPlausibleChineseName(candidate: string): boolean {
@@ -758,19 +851,38 @@ export async function parseMonthlyWorkbook(
 
   const anomalies: IngestionAnomaly[] = [];
 
-  // 1. Detect month & yearHint from Sheet1!A1 (or B1/C1) with filename fallback
+  // 1. Detect month & yearHint from Sheet1!A1 (or B1/C1), filename, or file creation/save timestamp
   const a1Raw =
     getCellText(sheet1.getCell('A1')) ||
     getCellText(sheet1.getCell('B1')) ||
     getCellText(sheet1.getCell('C1'));
   const periodParsed = parsePeriodFromText(a1Raw);
   const fnParsed = parseMonthYearFromFilename(input.filename);
+  const effectiveDate = extractEffectiveWorkbookDate(workbook, input.lastModified);
+  const timestampInference = effectiveDate ? inferReportPeriodFromDate(effectiveDate) : undefined;
 
-  const month = periodParsed.month ?? fnParsed.month ?? 1;
+  let month: number;
+  let monthSource: MonthInferenceSource;
+  if (periodParsed.month !== null) {
+    month = periodParsed.month;
+    monthSource = 'sheet_period';
+  } else if (fnParsed.month !== null) {
+    month = fnParsed.month;
+    monthSource = 'filename';
+  } else if (timestampInference) {
+    month = timestampInference.month;
+    monthSource = 'file_timestamp';
+  } else {
+    month = 1;
+    monthSource = 'fallback';
+  }
+
   const hasExplicitYear = periodParsed.year !== null || fnParsed.year !== null;
-  const yearHint = periodParsed.year ?? fnParsed.year ?? DEFAULT_TARGET_YEAR;
+  const yearHint =
+    periodParsed.year ?? fnParsed.year ?? timestampInference?.year ?? DEFAULT_TARGET_YEAR;
   const periodText =
     periodParsed.matchedPeriodText ||
+    (monthSource === 'file_timestamp' ? `${yearHint}年${month}月` : '') ||
     a1Raw.replace(/\u3000/g, ' ').trim() ||
     (hasExplicitYear ? `${yearHint}年${month}月` : `${month}月`);
 
@@ -974,6 +1086,8 @@ export async function parseMonthlyWorkbook(
     filename: input.filename,
     employeeName,
     periodText,
+    monthSource,
+    ...(timestampInference ? { timestampInference } : {}),
     categoryActualDays,
     categoryItemizedSumDays,
     reportedTotalDays,
@@ -992,7 +1106,216 @@ function normalizeEmployeeName(name?: string | null): string {
 }
 
 export function hasExplicitReportYear(report: MonthlyReportParsed): boolean {
+  if (report.monthSource === 'file_timestamp') {
+    return false;
+  }
   return /(20\d{2})/.test(report.periodText ?? '') || /(20\d{2})/.test(report.filename ?? '');
+}
+
+function getReportContentSignature(report: MonthlyReportParsed): string {
+  return report.actualItems
+    .map((it) => `${it.categoryId}:${it.cleanedText}:${it.itemizedDays ?? ''}`)
+    .join('||');
+}
+
+export function rebindParsedReportMonth(
+  report: MonthlyReportParsed,
+  nextMonth: number,
+  nextYearHint: number,
+  nextSource: MonthInferenceSource = 'file_timestamp'
+): MonthlyReportParsed {
+  if (
+    report.month === nextMonth &&
+    report.yearHint === nextYearHint &&
+    report.monthSource === nextSource
+  ) {
+    return report;
+  }
+
+  const oldPrefix = `M${pad2(report.month)}`;
+  const newPrefix = `M${pad2(nextMonth)}`;
+  const oldLeadRe = new RegExp(`^${report.month}月`);
+
+  const replacePrefix = (val: string): string =>
+    val.startsWith(oldPrefix) ? `${newPrefix}${val.slice(oldPrefix.length)}` : val;
+
+  return {
+    ...report,
+    month: nextMonth,
+    yearHint: nextYearHint,
+    monthSource: nextSource,
+    periodText:
+      nextSource === 'file_timestamp' ? `${nextYearHint}年${nextMonth}月` : report.periodText,
+    actualItems: report.actualItems.map((it) => ({
+      ...it,
+      month: nextMonth,
+      spanId: replacePrefix(it.spanId),
+    })),
+    planItems: report.planItems.map((it) => ({
+      ...it,
+      month: nextMonth,
+      spanId: replacePrefix(it.spanId),
+    })),
+    projectRows: report.projectRows.map((row) => ({
+      ...row,
+      month: nextMonth,
+    })),
+    ipRows: report.ipRows.map((row) => ({
+      ...row,
+      month: nextMonth,
+    })),
+    anomalies: report.anomalies.map((anom) => ({
+      ...anom,
+      ...(anom.month === report.month ? { month: nextMonth } : {}),
+      id: replacePrefix(anom.id),
+      ...(anom.spanId ? { spanId: replacePrefix(anom.spanId) } : {}),
+      message: anom.message.replace(oldLeadRe, `${nextMonth}月`),
+    })),
+  };
+}
+
+/**
+ * Resolve month collisions across a batch of parsed reports (preserving 1-to-1 array positions):
+ * 1. When a user copies a previous month's `.xlsx` template without putting a month in the filename AND forgets
+ *    to update `Sheet1!A1`, multiple distinct reports collide on the same `sheet_period` month — use each file's
+ *    save/creation timestamp to recover its actual month.
+ * 2. When a report saved on days 26..31 via `file_timestamp` collides with a next-month days 1..25 save (e.g. a
+ *    late March report saved Apr 27 alongside an April report saved May 22), shift the earlier report to its `-1` lag month.
+ */
+export function disambiguateBatchReportMonths(
+  inputReports: MonthlyReportParsed[]
+): MonthlyReportParsed[] {
+  if (inputReports.length <= 1) return inputReports;
+
+  const working = [...inputReports];
+
+  const realNames = new Set<string>();
+  for (const r of working) {
+    const cleaned = normalizeEmployeeName(r.employeeName);
+    if (!isPlaceholderEmployeeName(cleaned)) {
+      realNames.add(cleaned);
+    }
+  }
+  const placeholderOwner = realNames.size === 1 ? Array.from(realNames)[0] : '未填姓名';
+
+  const indicesByOwner = new Map<string, number[]>();
+  working.forEach((r, idx) => {
+    const cleaned = normalizeEmployeeName(r.employeeName);
+    const owner = !isPlaceholderEmployeeName(cleaned) ? cleaned : placeholderOwner;
+    const list = indicesByOwner.get(owner);
+    if (list) {
+      list.push(idx);
+    } else {
+      indicesByOwner.set(owner, [idx]);
+    }
+  });
+
+  for (const ownerIndices of indicesByOwner.values()) {
+    if (ownerIndices.length <= 1) continue;
+
+    // Pass 1: Stale Sheet1!A1 copy-paste recovery when filenames carry no explicit month
+    const byMonth = new Map<number, number[]>();
+    for (const idx of ownerIndices) {
+      const m = working[idx].month;
+      const group = byMonth.get(m);
+      if (group) {
+        group.push(idx);
+      } else {
+        byMonth.set(m, [idx]);
+      }
+    }
+
+    for (const [m, groupIndices] of byMonth.entries()) {
+      if (groupIndices.length < 2) continue;
+      const sigs = new Set(groupIndices.map((i) => getReportContentSignature(working[i])));
+      if (sigs.size < 2) continue;
+
+      const keeperRank = (idx: number): [number, number] => {
+        const rep = working[idx];
+        const fnM = parseMonthYearFromFilename(rep.filename).month;
+        const ts = rep.timestampInference;
+        if (fnM === m) return [0, ts?.timestampMs ?? idx];
+        if (ts?.month === m) return [1, ts.timestampMs];
+        if (ts?.lagMonth === m) return [2, ts.timestampMs];
+        return [3, ts?.timestampMs ?? Number.MAX_SAFE_INTEGER];
+      };
+
+      const sortedForKeeper = [...groupIndices].sort((a, b) => {
+        const [ra, ta] = keeperRank(a);
+        const [rb, tb] = keeperRank(b);
+        return ra !== rb ? ra - rb : ta - tb;
+      });
+      const keeperIdx = sortedForKeeper[0];
+      const keeperSig = getReportContentSignature(working[keeperIdx]);
+
+      for (const idx of groupIndices) {
+        if (idx === keeperIdx) continue;
+        const rep = working[idx];
+        if (rep.monthSource !== 'sheet_period') continue;
+        if (parseMonthYearFromFilename(rep.filename).month !== null) continue;
+        const ts = rep.timestampInference;
+        if (!ts) continue;
+        if (getReportContentSignature(rep) === keeperSig) continue;
+
+        if (ts.month !== m) {
+          working[idx] = rebindParsedReportMonth(rep, ts.month, ts.year, 'file_timestamp');
+        } else if (ts.lagMonth !== undefined && ts.lagMonth !== m) {
+          working[idx] = rebindParsedReportMonth(
+            rep,
+            ts.lagMonth,
+            ts.lagYear ?? ts.year,
+            'file_timestamp'
+          );
+        }
+      }
+    }
+
+    // Pass 2: Days 26..31 timestamp lag fallback when primary month collides with an unambiguous occupant
+    const fixedOccupiedMonths = new Set<number>();
+    const lagCandidates: number[] = [];
+
+    for (const idx of ownerIndices) {
+      const rep = working[idx];
+      if (
+        rep.monthSource === 'file_timestamp' &&
+        rep.timestampInference?.lagMonth !== undefined
+      ) {
+        lagCandidates.push(idx);
+      } else {
+        fixedOccupiedMonths.add(rep.month);
+      }
+    }
+
+    lagCandidates.sort(
+      (a, b) =>
+        (working[a].timestampInference?.timestampMs ?? 0) -
+        (working[b].timestampInference?.timestampMs ?? 0)
+    );
+
+    for (let pos = 0; pos < lagCandidates.length; pos++) {
+      const idx = lagCandidates[pos];
+      const rep = working[idx];
+      const ts = rep.timestampInference!;
+      const primaryM = rep.month;
+      const lagM = ts.lagMonth!;
+      const lagY = ts.lagYear ?? rep.yearHint;
+      const laterLagTargetsSamePrimary = lagCandidates
+        .slice(pos + 1)
+        .some((laterIdx) => working[laterIdx].month === primaryM);
+
+      if (
+        (fixedOccupiedMonths.has(primaryM) || laterLagTargetsSamePrimary) &&
+        !fixedOccupiedMonths.has(lagM)
+      ) {
+        working[idx] = rebindParsedReportMonth(rep, lagM, lagY, 'file_timestamp');
+        fixedOccupiedMonths.add(lagM);
+      } else {
+        fixedOccupiedMonths.add(primaryM);
+      }
+    }
+  }
+
+  return working;
 }
 
 /**
@@ -1000,7 +1323,7 @@ export function hasExplicitReportYear(report: MonthlyReportParsed): boolean {
  * without throwing, deduplicating each bucket by parsed `month` (later wins) and sorting ascending.
  */
 export function partitionReportsByEmployeeYear(
-  reports: MonthlyReportParsed[],
+  rawReports: MonthlyReportParsed[],
   hints?: {
     fallbackEmployeeName?: string;
     fallbackYear?: number;
@@ -1008,7 +1331,8 @@ export function partitionReportsByEmployeeYear(
     pinnedEmployees?: ReadonlyMap<MonthlyReportParsed, string>;
   }
 ): ReportTenantPartition[] {
-  if (reports.length === 0) return [];
+  if (rawReports.length === 0) return [];
+  const reports = disambiguateBatchReportMonths(rawReports);
 
   const realNamesInBatch = new Set<string>();
   for (const r of reports) {
@@ -1026,8 +1350,11 @@ export function partitionReportsByEmployeeYear(
       ? Array.from(realNamesInBatch)[0]
       : (validHintName ?? '未填姓名');
 
-  const resolvedNames = reports.map((r) => {
-    const pinnedEmp = normalizeEmployeeName(hints?.pinnedEmployees?.get(r));
+  const resolvedNames = reports.map((r, idx) => {
+    const orig = rawReports[idx];
+    const pinnedEmp = normalizeEmployeeName(
+      hints?.pinnedEmployees?.get(r) ?? hints?.pinnedEmployees?.get(orig)
+    );
     if (!isPlaceholderEmployeeName(pinnedEmp)) return pinnedEmp;
     const cleaned = normalizeEmployeeName(r.employeeName);
     return !isPlaceholderEmployeeName(cleaned) ? cleaned : placeholderTargetName;
@@ -1036,7 +1363,8 @@ export function partitionReportsByEmployeeYear(
   const explicitYearsByEmployee = new Map<string, Set<number>>();
   const allExplicitYears = new Set<number>();
   reports.forEach((r, idx) => {
-    const pinnedYr = hints?.pinnedYears?.get(r);
+    const orig = rawReports[idx];
+    const pinnedYr = hints?.pinnedYears?.get(r) ?? hints?.pinnedYears?.get(orig);
     if (typeof pinnedYr === 'number' && Number.isFinite(pinnedYr) && pinnedYr > 0) {
       const emp = resolvedNames[idx];
       let set = explicitYearsByEmployee.get(emp);
@@ -1076,8 +1404,9 @@ export function partitionReportsByEmployeeYear(
   >();
 
   reports.forEach((r, idx) => {
+    const orig = rawReports[idx];
     const employeeName = resolvedNames[idx];
-    const pinnedYr = hints?.pinnedYears?.get(r);
+    const pinnedYr = hints?.pinnedYears?.get(r) ?? hints?.pinnedYears?.get(orig);
     let year: number;
     if (typeof pinnedYr === 'number' && Number.isFinite(pinnedYr) && pinnedYr > 0) {
       year = pinnedYr;
@@ -1320,16 +1649,16 @@ export async function ingestMonthlyFiles(
 ): Promise<IngestionBundle> {
   const byMonth = new Map<number, MonthlyReportParsed>();
   const duplicateAnomalies: IngestionAnomaly[] = [];
-  const allObservedReports: MonthlyReportParsed[] = [];
-
-  for (const seed of options?.seedReports ?? []) {
-    allObservedReports.push(seed);
-    byMonth.set(seed.month, seed);
-  }
+  const rawObservedReports: MonthlyReportParsed[] = [...(options?.seedReports ?? [])];
 
   for (const input of inputs) {
     const parsed = await parseMonthlyWorkbook(input);
-    allObservedReports.push(parsed);
+    rawObservedReports.push(parsed);
+  }
+
+  const allObservedReports = disambiguateBatchReportMonths(rawObservedReports);
+
+  for (const parsed of allObservedReports) {
     const existing = byMonth.get(parsed.month);
     if (existing) {
       duplicateAnomalies.push({

@@ -3,11 +3,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import JSZip from 'jszip';
 import {
   IconAlertCircle,
-  IconChecks,
-  IconFileSpreadsheet,
-  IconFileWord,
-  IconLayoutSidebarRight,
-  IconPresentation,
   IconX,
 } from '@tabler/icons-react';
 import {
@@ -26,6 +21,7 @@ import {
   type UserMetaSupplement,
 } from './core/contract';
 import {
+  disambiguateBatchReportMonths,
   hasExplicitReportYear,
   isPlaceholderEmployeeName,
   parseMonthlyWorkbook,
@@ -62,14 +58,14 @@ import { exportAnnualPptx } from './exporters/pptxExporter';
 import {
   AppHeader,
   type AppHeaderViewer,
+  type CanvasView,
   type PartitionOptionItem,
 } from './ui/AppHeader';
 import { EmptyImportLanding } from './ui/EmptyImportLanding';
-import { WorkbenchSidebar, type SidebarTab } from './ui/WorkbenchSidebar';
+import { DataCheckPanel, WorkbenchSidebar } from './ui/WorkbenchSidebar';
 import { AssessmentWordView, type EditableDocField } from './ui/AssessmentWordView';
 import { ExcelLedgerInlinePreview, PptxDeckInlinePreview } from './ui/SlideAndLedgerPreview';
 
-type CanvasView = 'word' | 'excel' | 'pptx';
 type SegmentOverridePatch = PersistedSegmentOverride;
 
 const DEFAULT_YEAR = 2026;
@@ -238,17 +234,6 @@ function shouldProbeWorkerApi(): boolean {
   if (pathname.startsWith('/annual')) return true;
   if (typeof (globalThis.fetch as unknown as { mock?: unknown })?.mock === 'object') return true;
   return false;
-}
-
-function getInitialTheme(): 'light' | 'dark' {
-  if (typeof window === 'undefined') return 'light';
-  try {
-    const saved = window.localStorage?.getItem('itei-theme');
-    if (saved === 'dark' || saved === 'light') return saved;
-  } catch {
-    // ignore storage errors
-  }
-  return 'light';
 }
 
 function getSegmentOverrideKey(seg: Pick<RevisionSegment, 'segmentId' | 'projectId'>): string {
@@ -649,11 +634,13 @@ async function readApiErrorMessage(res: Response): Promise<string> {
 }
 
 export function App(): JSX.Element {
-  const [theme, setTheme] = useState<'light' | 'dark'>(getInitialTheme);
-  const [sidebarTab, setSidebarTab] = useState<SidebarTab>('data');
   const [canvasView, setCanvasView] = useState<CanvasView>('word');
-  const [inspectorOpen, setInspectorOpen] = useState<boolean>(true);
-  const [isExportOpen, setIsExportOpen] = useState<boolean>(false);
+  const [dataCheckOpen, setDataCheckOpen] = useState<boolean>(false);
+  const [confirmedArbitrationIds, setConfirmedArbitrationIds] = useState<Record<string, boolean>>(
+    {},
+  );
+  const [activeAnchorId, setActiveAnchorId] = useState<string>('itei-sec-duty');
+  const [hasVisitedWorkbench, setHasVisitedWorkbench] = useState<boolean>(false);
 
   const initialScope =
     __ITEI_CANVAS_STANDALONE__ || !shouldProbeWorkerApi() ? 'local-offline' : null;
@@ -693,6 +680,7 @@ export function App(): JSX.Element {
     Record<number, PersistedMonthInlineDraft>
   >({});
   const [ledger, setLedger] = useState<CanonicalAnnualLedger | null>(null);
+  const [hasEnteredWorkbench, setHasEnteredWorkbench] = useState<boolean>(false);
 
   const [viewer, setViewer] = useState<AppHeaderViewer | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -710,6 +698,8 @@ export function App(): JSX.Element {
   const isExplicitlyUnauthenticatedRef = useRef<boolean>(false);
   const activePartitionKeyRef = useRef<string | null>(null);
   const activeDraftsByMonthRef = useRef<Record<number, PersistedMonthInlineDraft>>({});
+  const hasEnteredWorkbenchRef = useRef<boolean>(false);
+  hasEnteredWorkbenchRef.current = hasEnteredWorkbench;
   const isApplyingHydrationRef = useRef<boolean>(false);
   const isProcessingRef = useRef<boolean>(false);
   const lastSavedAtRef = useRef<number>(0);
@@ -866,9 +856,13 @@ export function App(): JSX.Element {
     setActiveDraftsByMonth({});
     setLandingDraftsByMonth({});
     setLedger(null);
-    setSidebarTab('data');
+    hasEnteredWorkbenchRef.current = false;
+    setHasEnteredWorkbench(false);
+    setHasVisitedWorkbench(false);
     setCanvasView('word');
-    setIsExportOpen(false);
+    setDataCheckOpen(false);
+    setConfirmedArbitrationIds({});
+    setActiveAnchorId('itei-sec-duty');
     setIsProcessing(false);
     setLlmStatus((prev) => (prev === 'running' ? 'ready' : prev));
     setErrorMessage(null);
@@ -876,14 +870,9 @@ export function App(): JSX.Element {
 
   useEffect(() => {
     if (typeof document !== 'undefined') {
-      document.documentElement.setAttribute('data-theme', theme);
+      document.documentElement.setAttribute('data-theme', 'light');
     }
-    try {
-      window.localStorage?.setItem('itei-theme', theme);
-    } catch {
-      // ignore storage errors
-    }
-  }, [theme]);
+  }, []);
 
   useEffect(() => {
     if (!toastMessage) return;
@@ -1199,6 +1188,13 @@ export function App(): JSX.Element {
                 persisted.activePartitionKey && restoredPartitions[persisted.activePartitionKey]
                   ? persisted.activePartitionKey
                   : restoredKeys[0];
+              const nextEntered = persisted.hasEnteredWorkbench ?? true;
+              hasEnteredWorkbenchRef.current = nextEntered;
+              setHasEnteredWorkbench(nextEntered);
+              setHasVisitedWorkbench(nextEntered);
+              setDataCheckOpen(
+                (restoredPartitions[chosenKey]?.ledger?.arbitrations.length ?? 0) > 0,
+              );
               setPartitionsByKey(restoredPartitions);
               applyPartitionToActiveState(restoredPartitions[chosenKey]);
             }
@@ -1268,6 +1264,10 @@ export function App(): JSX.Element {
                 persisted.activePartitionKey && restoredPartitions[persisted.activePartitionKey]
                   ? persisted.activePartitionKey
                   : restoredKeys[0];
+              const nextEntered = persisted.hasEnteredWorkbench ?? true;
+              hasEnteredWorkbenchRef.current = nextEntered;
+              setHasEnteredWorkbench(nextEntered);
+              setHasVisitedWorkbench(nextEntered);
               setPartitionsByKey(restoredPartitions);
               applyPartitionToActiveState(restoredPartitions[chosenKey]);
               setLandingDraftsByMonth(restoredLandingDrafts);
@@ -1287,11 +1287,13 @@ export function App(): JSX.Element {
     partitionsByKey: Record<string, SavedPartitionWorkspace>;
     activeSnapshot: SavedPartitionWorkspace | null;
     landingDraftsByMonth: Record<number, PersistedMonthInlineDraft>;
+    hasEnteredWorkbench: boolean;
   }>({
     activePartitionKey: null,
     partitionsByKey: {},
     activeSnapshot: null,
     landingDraftsByMonth: {},
+    hasEnteredWorkbench: false,
   });
 
   const activeWorkspaceSnapshotForRefs = snapshotCurrentActiveWorkspace();
@@ -1301,6 +1303,7 @@ export function App(): JSX.Element {
     partitionsByKey,
     activeSnapshot: activeWorkspaceSnapshotForRefs,
     landingDraftsByMonth,
+    hasEnteredWorkbench,
   };
 
   liveUploadContextRef.current = {
@@ -1371,6 +1374,7 @@ export function App(): JSX.Element {
         activePartitionKey: snap.activePartitionKey,
         partitionsByKey: persistedMap,
         landingDraftsByMonth: snap.landingDraftsByMonth,
+        hasEnteredWorkbench: snap.hasEnteredWorkbench,
         updatedAt: now,
       };
       lastSavedAtRef.current = now;
@@ -1415,6 +1419,7 @@ export function App(): JSX.Element {
     segmentOverrides,
     activeDraftsByMonth,
     landingDraftsByMonth,
+    hasEnteredWorkbench,
     ledger,
   ]);
 
@@ -1706,9 +1711,21 @@ export function App(): JSX.Element {
           };
 
           const existingActiveReports = ctx.bundle?.reports ?? ctx.seedReports;
-          for (const rep of existingActiveReports) {
-            registerPair(rep, ctx.filesByMonth[rep.month]);
-          }
+          const pairedEntries: Array<{ report: MonthlyReportParsed; file?: MonthlyFileInput }> = [
+            ...existingActiveReports.map((rep) => ({
+              report: rep,
+              file: ctx.filesByMonth[rep.month],
+            })),
+            ...incomingReports.map((rep, idx) => ({
+              report: rep,
+              file: incoming[idx],
+            })),
+          ];
+
+          const combined = disambiguateBatchReportMonths(pairedEntries.map((entry) => entry.report));
+          combined.forEach((rep, idx) => {
+            registerPair(rep, pairedEntries[idx].file);
+          });
 
           const pinnedYears = new Map<MonthlyReportParsed, number>();
           const pinnedEmployees = new Map<MonthlyReportParsed, string>();
@@ -1719,7 +1736,8 @@ export function App(): JSX.Element {
               existingActiveReports.some((r) => hasExplicitReportYear(r)));
 
           if (existingHasCommittedYear && activeSnapshot) {
-            for (const rep of existingActiveReports) {
+            for (let i = 0; i < existingActiveReports.length; i += 1) {
+              const rep = combined[i];
               pinnedYears.set(rep, activeSnapshot.year);
               if (!isPlaceholderEmployeeName(activeSnapshot.employeeName)) {
                 pinnedEmployees.set(rep, activeSnapshot.employeeName);
@@ -1727,7 +1745,6 @@ export function App(): JSX.Element {
             }
           }
 
-          const combined = [...existingActiveReports, ...incomingReports];
           const partitions = partitionReportsByEmployeeYear(combined, {
             fallbackEmployeeName: ctx.meta.employeeName,
             fallbackYear: ctx.yearLocked
@@ -1743,7 +1760,7 @@ export function App(): JSX.Element {
             return;
           }
 
-          const lastIncoming = incomingReports[incomingReports.length - 1];
+          const lastIncoming = combined[combined.length - 1];
           const targetPartition =
             partitions.find((p) =>
               p.reports.some(
@@ -1922,7 +1939,7 @@ export function App(): JSX.Element {
             setToastMessage(priorConflictNotice);
           } else if (splitOccurred) {
             setToastMessage('检测到不同人员或年度的月报，已按姓名与年度自动分仓隔离。');
-          } else {
+          } else if (hasEnteredWorkbenchRef.current) {
             const totalLoadedMonths =
               nextActiveWs.bundle?.reports.length ??
               nextActiveWs.monthlyFiles.length + nextActiveWs.seedReports.length;
@@ -1971,7 +1988,6 @@ export function App(): JSX.Element {
       setIsProcessing(false);
       setLlmStatus((prev) => (prev === 'running' ? 'ready' : prev));
       setErrorMessage(null);
-      setIsExportOpen(false);
       applyPartitionToActiveState(target);
       setToastMessage(`已切换至「${target.label}」独立工作区。`);
     },
@@ -2085,9 +2101,11 @@ export function App(): JSX.Element {
         cleanContext: true,
       });
       if (ok && workspaceEpochRef.current === reqEpoch) {
+        hasEnteredWorkbenchRef.current = true;
+        setHasEnteredWorkbench(true);
+        setHasVisitedWorkbench(true);
         setCanvasView('word');
-        setSidebarTab('data');
-        setToastMessage('已载入 1–10 月示例数据，可在左侧核对工时或在右侧直接审阅导出。');
+        setToastMessage('已载入 1–10 月示例数据，可直接审阅或导出。');
       }
     } catch (err) {
       if (workspaceEpochRef.current === reqEpoch) {
@@ -2424,14 +2442,46 @@ export function App(): JSX.Element {
     ],
   );
 
+  const confirmedArbitrationSet = useMemo(
+    () =>
+      new Set(
+        Object.keys(confirmedArbitrationIds).filter((id) => Boolean(confirmedArbitrationIds[id])),
+      ),
+    [confirmedArbitrationIds],
+  );
+
+  const pendingCheckCount = useMemo(
+    () => (ledger?.arbitrations ?? []).filter((a) => !confirmedArbitrationSet.has(a.id)).length,
+    [ledger, confirmedArbitrationSet],
+  );
+
+  const handleConfirmArbitration = useCallback(
+    (arbitrationId: string) => {
+      const nextMap = { ...confirmedArbitrationIds, [arbitrationId]: true };
+      setConfirmedArbitrationIds(nextMap);
+      const remaining = (ledger?.arbitrations ?? []).filter((a) => !nextMap[a.id]).length;
+      if (remaining === 0) {
+        setDataCheckOpen(false);
+        setToastMessage('各项数据均已确认，右侧核对栏已自动收起。');
+      } else {
+        setToastMessage('已确认并同步更新考核表、台账与述职 PPT。');
+      }
+    },
+    [confirmedArbitrationIds, ledger],
+  );
+
   const handleAcceptAllRecommended = useCallback(() => {
     if (!bundle || !disambiguation || !ledger) return;
     userMutationSeqRef.current += 1;
     const rec: Record<string, string> = {};
+    const nextConfirmed: Record<string, boolean> = { ...confirmedArbitrationIds };
     for (const arb of ledger.arbitrations) {
       rec[arb.id] = arb.recommendedOptionId;
+      nextConfirmed[arb.id] = true;
     }
     setSelectedOptions(rec);
+    setConfirmedArbitrationIds(nextConfirmed);
+    setDataCheckOpen(false);
     const rawNextLedger = recomputeLedgerWithArbitrations({
       bundle,
       disambiguation,
@@ -2441,11 +2491,12 @@ export function App(): JSX.Element {
       llmSynthesisPatch: llmSynthPatch,
     });
     setLedger(applyUserDocumentOverrides(rawNextLedger, docFieldOverrides, segmentOverrides));
-    setToastMessage(`已采用全部 ${ledger.arbitrations.length} 项推荐核对方案。`);
+    setToastMessage(`已采用全部 ${ledger.arbitrations.length} 项推荐方案，右侧核对栏已自动收起。`);
   }, [
     bundle,
     disambiguation,
     ledger,
+    confirmedArbitrationIds,
     meta,
     priorBaseline,
     llmSynthPatch,
@@ -2616,10 +2667,12 @@ export function App(): JSX.Element {
         accountEpochRef.current += 1;
         userMutationSeqRef.current += 1;
         clearWorkspaceStateInternal();
+        hasEnteredWorkbenchRef.current = true;
+        setHasEnteredWorkbench(true);
+        setHasVisitedWorkbench(true);
         applyPartitionToActiveState(restoredWs);
         setPartitionsByKey({ [partKey]: restoredWs });
         setCanvasView('word');
-        setSidebarTab('data');
         setErrorMessage(null);
         setToastMessage(`已恢复「${restoredLedger.meta.employeeName || '考核人'}」的工作台进度。`);
       } catch {
@@ -2947,16 +3000,16 @@ export function App(): JSX.Element {
       const bytes = await exportAnnualXlsx(ledger);
       triggerBrowserDownload(
         bytes,
-        '年度总结.xlsx',
+        `${baseFileStem}年度工作台账.xlsx`,
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       );
-      setToastMessage('导出完成：年度总结.xlsx');
+      setToastMessage(`导出完成：${baseFileStem}年度工作台账.xlsx`);
     } catch (err) {
       setErrorMessage(err instanceof Error ? `导出年度台账失败：${err.message}` : '导出年度台账失败');
     } finally {
       setBusyExport(null);
     }
-  }, [ledger]);
+  }, [ledger, baseFileStem]);
 
   const handleExportCleanDocx = useCallback(async () => {
     if (!ledger) return;
@@ -2966,33 +3019,12 @@ export function App(): JSX.Element {
       const bytes = await exportAnnualDocx(ledger, { trackChangesMode: false });
       triggerBrowserDownload(
         bytes,
-        `${baseFileStem}年终总结_正式清稿.docx`,
+        `${baseFileStem}年终考核表.docx`,
         'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
       );
-      setToastMessage(`导出完成：${baseFileStem}年终总结_正式清稿.docx`);
+      setToastMessage(`导出完成：${baseFileStem}年终考核表.docx`);
     } catch (err) {
-      setErrorMessage(err instanceof Error ? `导出正式清稿失败：${err.message}` : '导出正式清稿失败');
-    } finally {
-      setBusyExport(null);
-    }
-  }, [ledger, baseFileStem]);
-
-  const handleExportTrackDocx = useCallback(async () => {
-    if (!ledger) return;
-    setBusyExport('docx-track');
-    setErrorMessage(null);
-    try {
-      const bytes = await exportAnnualDocx(ledger, { trackChangesMode: true });
-      triggerBrowserDownload(
-        bytes,
-        `${baseFileStem}年终总结_修订溯源版.docx`,
-        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      );
-      setToastMessage(`导出完成：${baseFileStem}年终总结_修订溯源版.docx`);
-    } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? `导出修订溯源版失败：${err.message}` : '导出修订溯源版失败',
-      );
+      setErrorMessage(err instanceof Error ? `导出考核表失败：${err.message}` : '导出考核表失败');
     } finally {
       setBusyExport(null);
     }
@@ -3022,20 +3054,18 @@ export function App(): JSX.Element {
     setBusyExport('zip');
     setErrorMessage(null);
     try {
-      const [xlsxBytes, cleanDocxBytes, trackDocxBytes, pptxBytes] = await Promise.all([
+      const [xlsxBytes, cleanDocxBytes, pptxBytes] = await Promise.all([
         exportAnnualXlsx(ledger),
         exportAnnualDocx(ledger, { trackChangesMode: false }),
-        exportAnnualDocx(ledger, { trackChangesMode: true }),
         exportAnnualPptx(ledger),
       ]);
       const zip = new JSZip();
-      zip.file('年度总结.xlsx', xlsxBytes);
-      zip.file(`${baseFileStem}年终总结_正式清稿.docx`, cleanDocxBytes);
-      zip.file(`${baseFileStem}年终总结_修订溯源版.docx`, trackDocxBytes);
+      zip.file(`${baseFileStem}年终考核表.docx`, cleanDocxBytes);
+      zip.file(`${baseFileStem}年度工作台账.xlsx`, xlsxBytes);
       zip.file(`${baseFileStem}述职报告.pptx`, pptxBytes);
       const zipBytes = await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
-      triggerBrowserDownload(zipBytes, `${baseFileStem}年度总结四件套.zip`, 'application/zip');
-      setToastMessage(`导出完成：${baseFileStem}年度总结四件套.zip`);
+      triggerBrowserDownload(zipBytes, `${baseFileStem}年度工作总结材料.zip`, 'application/zip');
+      setToastMessage(`导出完成：${baseFileStem}年度工作总结材料.zip（含考核表、台账、述职 PPT）`);
     } catch (err) {
       setErrorMessage(err instanceof Error ? `打包导出失败：${err.message}` : '打包导出失败');
     } finally {
@@ -3043,26 +3073,71 @@ export function App(): JSX.Element {
     }
   }, [ledger, baseFileStem]);
 
+  const handleEnterWorkbench = useCallback(() => {
+    if (!ledger) return;
+    userMutationSeqRef.current += 1;
+    hasEnteredWorkbenchRef.current = true;
+    setHasEnteredWorkbench(true);
+    setHasVisitedWorkbench(true);
+    const remaining = ledger.arbitrations.filter((a) => !confirmedArbitrationSet.has(a.id)).length;
+    setDataCheckOpen(remaining > 0);
+    setErrorMessage(null);
+  }, [ledger, confirmedArbitrationSet]);
+
+  const handleBackToCalendar = useCallback(() => {
+    userMutationSeqRef.current += 1;
+    hasEnteredWorkbenchRef.current = false;
+    setHasEnteredWorkbench(false);
+    setHasVisitedWorkbench(true);
+  }, []);
+
+  const handleJumpToSection = useCallback((anchorId: string) => {
+    setActiveAnchorId(anchorId);
+    setCanvasView('word');
+    const scrollNow = () => {
+      const target = document.getElementById(anchorId);
+      if (target && typeof target.scrollIntoView === 'function') {
+        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(scrollNow);
+    } else {
+      scrollNow();
+    }
+  }, []);
+
+  const showWorkbench = Boolean(ledger && hasEnteredWorkbench);
+  const showSidePanels = showWorkbench && canvasView !== 'pptx';
+  const showRightCheckPanel = showSidePanels && dataCheckOpen;
+
   return (
-    <div className="itei-app-shell">
+    <div className={`itei-app-shell ${showWorkbench ? 'is-workbench' : ''}`.trim()}>
       <AppHeader
-        ledger={ledger}
-        theme={theme}
-        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        ledger={showWorkbench ? ledger : null}
+        canvasView={canvasView}
+        onChangeCanvasView={setCanvasView}
+        onBackToCalendar={showWorkbench ? handleBackToCalendar : undefined}
+        dataCheckOpen={dataCheckOpen}
+        pendingCheckCount={pendingCheckCount}
+        onToggleDataCheck={showWorkbench ? () => setDataCheckOpen((v) => !v) : undefined}
         llmStatus={llmStatus}
-        onTriggerLlmEnhance={llmStatus === 'ready' ? handleTriggerLlmEnhance : undefined}
-        onExportWorkspaceJson={handleExportWorkspaceJson}
-        isExportOpen={isExportOpen}
-        onToggleExport={() => setIsExportOpen((v) => !v)}
+        onTriggerLlmEnhance={
+          showWorkbench && llmStatus === 'ready' ? handleTriggerLlmEnhance : undefined
+        }
         onExportXlsx={handleExportXlsx}
         onExportCleanDocx={handleExportCleanDocx}
-        onExportTrackChangesDocx={handleExportTrackDocx}
         onExportPptx={handleExportPptx}
         onExportAllZip={handleExportAllZip}
         busyExport={busyExport}
         partitions={partitionOptions}
         activePartitionKey={activePartitionKey}
-        onSelectPartition={handleSelectPartition}
+        onSelectPartition={(key) => {
+          setConfirmedArbitrationIds({});
+          const targetPart = partitionsByKey[key];
+          setDataCheckOpen((targetPart?.ledger?.arbitrations.length ?? 0) > 0);
+          handleSelectPartition(key);
+        }}
         viewer={viewer}
       />
 
@@ -3097,130 +3172,53 @@ export function App(): JSX.Element {
         </div>
       ) : null}
 
-      {!ledger ? (
+      {!ledger || !hasEnteredWorkbench ? (
         <EmptyImportLanding
-          defaultYear={meta.year}
-          priorFileName={priorFileName}
           isProcessing={isProcessing}
+          bundle={bundle}
+          ledger={ledger}
+          isReturningFromWorkbench={Boolean(ledger && hasVisitedWorkbench)}
           onUploadMonthly={(files, token) => void handleUploadMonthly(files, token)}
-          onUploadPriorDocx={(name, buf, token) => void handleUploadPriorDocx(name, buf, token)}
-          onLoadDemoSample={() => void handleLoadDemoSample()}
-          onImportWorkspaceJson={handleImportWorkspaceJson}
+          onEnterWorkbench={handleEnterWorkbench}
           onUploadError={(msg) => setErrorMessage(msg)}
-          draftsByMonth={landingDraftsByMonth}
-          onChangeDraftsByMonth={updateLandingDraftsByMonth}
           onCaptureGuardToken={captureGuardToken}
           onIsGuardTokenValid={isGuardTokenValid}
         />
       ) : (
-        <div className="itei-workbench">
-          <WorkbenchSidebar
-            key={activePartitionKey ?? 'workspace-default'}
-            workspaceKey={activePartitionKey ?? 'workspace-default'}
-            activeTab={sidebarTab}
-            onTabChange={setSidebarTab}
-            ledger={ledger}
-            bundle={bundle}
-            seedReports={seedReports}
-            monthlyFiles={monthlyFiles}
-            priorFileName={priorFileName}
-            meta={meta}
-            isProcessing={isProcessing}
-            canMutateDisambiguation={bundle !== null && disambiguation !== null}
-            canUndoProjectPatch={userDisambigPatches.length > 0}
-            onUploadMonthly={(files, token) => void handleUploadMonthly(files, token)}
-            onRemoveMonthlyFile={(idx) => void handleRemoveMonthlyFile(idx)}
-            onUploadPriorDocx={(name, buf, token) => void handleUploadPriorDocx(name, buf, token)}
-            onChangeMeta={handleChangeMeta}
-            onSelectArbitration={handleSelectArbitration}
-            onAcceptAllRecommended={handleAcceptAllRecommended}
-            onManualMerge={handleManualMerge}
-            onManualRename={handleManualRename}
-            onManualRecategorize={handleManualRecategorize}
-            onUndoProjectPatch={handleUndoProjectPatch}
-            onImportWorkspaceJson={handleImportWorkspaceJson}
-            onResetWorkspace={handleResetWorkspace}
-            onUploadError={(msg) => setErrorMessage(msg)}
-            draftsByMonth={activeDraftsByMonth}
-            onChangeDraftsByMonth={updateActiveDraftsByMonth}
-            onCaptureGuardToken={captureGuardToken}
-            onIsGuardTokenValid={isGuardTokenValid}
-          />
+        <div
+          className={`itei-workbench ${
+            canvasView === 'pptx'
+              ? 'is-ppt-view'
+              : showRightCheckPanel
+                ? 'is-right-open'
+                : 'is-right-closed'
+          }`.trim()}
+        >
+          {showSidePanels ? (
+            <WorkbenchSidebar
+              key={activePartitionKey ?? 'workspace-default'}
+              canvasView={canvasView}
+              ledger={ledger}
+              bundle={bundle}
+              monthlyFiles={monthlyFiles}
+              isProcessing={isProcessing}
+              activeAnchorId={activeAnchorId}
+              onJumpToSection={handleJumpToSection}
+              onUploadMonthly={(files, token) => void handleUploadMonthly(files, token)}
+              onRemoveMonthlyFile={(idx) => void handleRemoveMonthlyFile(idx)}
+              onUploadError={(msg) => setErrorMessage(msg)}
+              onCaptureGuardToken={captureGuardToken}
+              onIsGuardTokenValid={isGuardTokenValid}
+            />
+          ) : null}
 
           <main className="itei-canvas" aria-label="年度成稿主工作区">
-            <div className="itei-canvas-bar">
-              <div className="itei-canvas-tabs" role="tablist" aria-label="成稿视图切换">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={canvasView === 'word'}
-                  className={`itei-canvas-tab ${canvasView === 'word' ? 'is-active' : ''}`.trim()}
-                  onClick={() => setCanvasView('word')}
-                >
-                  <IconFileWord size={16} stroke={2} aria-hidden="true" />
-                  <span>考核表</span>
-                </button>
-
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={canvasView === 'excel'}
-                  className={`itei-canvas-tab ${canvasView === 'excel' ? 'is-active' : ''}`.trim()}
-                  onClick={() => setCanvasView('excel')}
-                >
-                  <IconFileSpreadsheet size={16} stroke={2} aria-hidden="true" />
-                  <span>Excel 台账</span>
-                </button>
-
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={canvasView === 'pptx'}
-                  className={`itei-canvas-tab ${canvasView === 'pptx' ? 'is-active' : ''}`.trim()}
-                  onClick={() => setCanvasView('pptx')}
-                >
-                  <IconPresentation size={16} stroke={2} aria-hidden="true" />
-                  <span>述职 PPT</span>
-                </button>
-              </div>
-
-              <div className="itei-canvas-tools">
-                {ledger.document.lintFixesApplied.length > 0 ? (
-                  <span className="itei-caption">
-                    规范校对已处理 {ledger.document.lintFixesApplied.length} 处
-                  </span>
-                ) : null}
-
-                {canvasView === 'word' ? (
-                  <>
-                    <button
-                      type="button"
-                      className="itei-btn-ghost itei-btn-xs"
-                      onClick={handleAcceptAllRevisions}
-                    >
-                      <IconChecks size={14} stroke={2} aria-hidden="true" />
-                      <span>全部标为已审阅</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="itei-btn itei-btn-xs"
-                      aria-pressed={inspectorOpen}
-                      onClick={() => setInspectorOpen((v) => !v)}
-                    >
-                      <IconLayoutSidebarRight size={14} stroke={2} aria-hidden="true" />
-                      <span>{inspectorOpen ? '收起出处栏' : '展开出处栏'}</span>
-                    </button>
-                  </>
-                ) : null}
-              </div>
-            </div>
-
             {canvasView === 'word' ? (
               <AssessmentWordView
                 ledger={ledger}
-                inspectorOpen={inspectorOpen}
                 onUpdateSegment={handleUpdateSegment}
                 onUpdateDocField={handleUpdateDocField}
+                onChangeMeta={(nextMeta) => handleChangeMeta(nextMeta)}
               />
             ) : canvasView === 'excel' ? (
               <ExcelLedgerInlinePreview ledger={ledger} />
@@ -3228,14 +3226,27 @@ export function App(): JSX.Element {
               <PptxDeckInlinePreview ledger={ledger} />
             )}
           </main>
+
+          {showRightCheckPanel ? (
+            <DataCheckPanel
+              ledger={ledger}
+              canMutateDisambiguation={bundle !== null && disambiguation !== null}
+              confirmedIds={confirmedArbitrationSet}
+              onSelectArbitration={handleSelectArbitration}
+              onConfirmArbitration={handleConfirmArbitration}
+              onAcceptAllRecommended={handleAcceptAllRecommended}
+              onClose={() => setDataCheckOpen(false)}
+            />
+          ) : null}
         </div>
       )}
 
       <footer className="itei-footer">
         <span className="itei-footer-deco" aria-hidden="true" />
         <span className="itei-footer-item">{meta.year} 年度</span>
-        <span className="itei-footer-item">机械工业仪器仪表综合技术经济研究所（ITEI）</span>
-        <span className="itei-footer-item itei-footer-right">本地浏览器安全处理</span>
+        <span className="itei-footer-item itei-footer-center">
+          机械工业仪器仪表综合技术经济研究所（ITEI）
+        </span>
       </footer>
     </div>
   );
