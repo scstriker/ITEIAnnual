@@ -3,10 +3,10 @@ import { IconChevronLeft, IconChevronRight } from '@tabler/icons-react';
 import iteiLogoUrl from '../../design/itei/assets/Logo/itei-logo.png';
 import {
   ITEI_CATEGORIES,
-  ITEI_CATEGORY_MAP,
   resolveActiveSegmentText,
   type CanonicalAnnualLedger,
 } from '../core/contract';
+import { DETAIL_MONTHS, buildMonthlyDetailSheetData } from '../core/monthlyDetailRows';
 import { formatDaysValue } from './labels';
 
 function stripLeadingFlagshipPrefix(text: string): string {
@@ -26,6 +26,8 @@ export function ExcelLedgerInlinePreview(props: { ledger: CanonicalAnnualLedger 
     () => ITEI_CATEGORIES.reduce((sum, cat) => sum + (ledger.categories[cat.id]?.projects.length ?? 0), 0),
     [ledger.categories],
   );
+
+  const detailData = useMemo(() => buildMonthlyDetailSheetData(ledger), [ledger]);
 
   return (
     <div className="itei-excel-shell" aria-label="年度工作台账在线预览">
@@ -104,7 +106,7 @@ export function ExcelLedgerInlinePreview(props: { ledger: CanonicalAnnualLedger 
                   <th className="itei-sticky-col">项目名称</th>
                   <th>所属分类</th>
                   <th>年度进展</th>
-                  {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map((m) => (
+                  {DETAIL_MONTHS.map((m) => (
                     <th key={m} className="is-center">
                       {m} 月
                     </th>
@@ -113,48 +115,75 @@ export function ExcelLedgerInlinePreview(props: { ledger: CanonicalAnnualLedger 
                 </tr>
               </thead>
               <tbody>
-                {ledger.projects.length === 0 ? (
+                {detailData.isEmpty ? (
                   <tr>
                     <td colSpan={16} className="itei-heat-empty">
                       暂无项目进度记录
                     </td>
                   </tr>
                 ) : (
-                  ledger.projects.map((p) => (
-                    <tr key={p.projectId}>
-                      <td className="itei-sticky-col">
-                        <strong>{p.canonicalName}</strong>
-                      </td>
-                      <td className="itei-nowrap">{ITEI_CATEGORY_MAP[p.categoryId].name}</td>
-                      <td className="itei-nowrap">
-                        {p.startPhase} → {p.currentPhase}
-                      </td>
-                      {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map((m) => {
-                        const cell = p.monthlyMatrix[m];
-                        return (
-                          <td
-                            key={m}
-                            className={cell?.active ? 'itei-heat-active' : 'itei-heat-empty'}
-                            title={cell?.active ? cell.summaryText : ''}
-                          >
-                            {cell?.active
-                              ? `${formatDaysValue(cell.allocatedDays)}天`
-                              : '—'}
+                  <>
+                    {detailData.projectRows.map((row) => (
+                      <tr key={row.projectId}>
+                        <td className="itei-sticky-col">
+                          <strong>{row.canonicalName}</strong>
+                        </td>
+                        <td className="itei-nowrap">{row.categoryName}</td>
+                        <td className="itei-nowrap">{row.progressText}</td>
+                        {DETAIL_MONTHS.map((m) => {
+                          const cell = row.monthlyCells[m];
+                          return (
+                            <td
+                              key={m}
+                              className={cell?.active ? 'itei-heat-active' : 'itei-heat-empty'}
+                              title={cell?.active ? cell.summaryText : ''}
+                            >
+                              {cell?.active
+                                ? `${formatDaysValue(cell.allocatedDays)}天`
+                                : '—'}
+                            </td>
+                          );
+                        })}
+                        <td className="is-num">
+                          <strong>{formatDaysValue(row.totalDays)} 天</strong>
+                        </td>
+                      </tr>
+                    ))}
+                    {detailData.nonProjectAdjustmentRow ? (
+                      <tr key={detailData.nonProjectAdjustmentRow.rowId}>
+                        <td className="itei-sticky-col">
+                          <strong>{detailData.nonProjectAdjustmentRow.label}</strong>
+                        </td>
+                        <td className="itei-nowrap">
+                          {detailData.nonProjectAdjustmentRow.categoryName}
+                        </td>
+                        <td className="itei-nowrap">
+                          {detailData.nonProjectAdjustmentRow.progressText}
+                        </td>
+                        {DETAIL_MONTHS.map((m) => (
+                          <td key={m} className="itei-heat-empty">
+                            —
                           </td>
-                        );
-                      })}
-                      <td className="is-num">
-                        <strong>{formatDaysValue(p.totalDays)} 天</strong>
-                      </td>
-                    </tr>
-                  ))
+                        ))}
+                        <td className="is-num">
+                          <strong>
+                            {formatDaysValue(detailData.nonProjectAdjustmentRow.totalDays)} 天
+                          </strong>
+                        </td>
+                      </tr>
+                    ) : null}
+                  </>
                 )}
               </tbody>
               <tfoot>
                 <tr>
                   <th className="itei-sticky-col">全年合计</th>
-                  <th colSpan={14}>共 {ledger.projects.length} 项工作</th>
-                  <th className="is-num">{formatDaysValue(ledger.totalAnnualDays)} 天</th>
+                  <th colSpan={14}>
+                    {detailData.nonProjectAdjustmentRow
+                      ? `共 ${detailData.projectCount} 项工作（含零散事项）`
+                      : `共 ${detailData.projectCount} 项工作`}
+                  </th>
+                  <th className="is-num">{formatDaysValue(detailData.totalAnnualDays)} 天</th>
                 </tr>
               </tfoot>
             </table>

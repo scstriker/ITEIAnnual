@@ -11,6 +11,7 @@ import {
   type RevisionSegment,
 } from '../src/core/contract';
 import { exportAnnualXlsx } from '../src/exporters/xlsxExporter';
+import { buildMonthlyDetailSheetData } from '../src/core/monthlyDetailRows';
 
 const WorkbookCtor: typeof ExcelJS.Workbook =
   ExcelJS.Workbook ?? (ExcelJS as unknown as { default: typeof ExcelJS }).default.Workbook;
@@ -841,5 +842,49 @@ describe('AC-007: exportAnnualXlsx 2-Sheet Plain-Chinese Ledger Exporter', () =>
     const d15 = ws1.getCell('D15').value as ExcelJS.CellFormulaValue;
     expect(d15.formula).toBe('SUM(D7:D14)');
     expect(d15.result ?? 0).toBe(0);
+  });
+
+  it('matches buildMonthlyDetailSheetData row-for-row with exported Sheet 2 rows and SUM formula', async () => {
+    const ledger = createRealisticChenShiLedger();
+    const detailData = buildMonthlyDetailSheetData(ledger);
+
+    expect(detailData.isEmpty).toBe(false);
+    expect(detailData.projectCount).toBe(ledger.projects.length);
+    expect(detailData.projectRows).toHaveLength(6);
+    expect(detailData.sumProjectDays).toBe(104.5);
+    expect(detailData.nonProjectDiff).toBe(2);
+    expect(detailData.nonProjectAdjustmentRow).toEqual({
+      rowId: '__non_project_adjustment__',
+      label: '其他零散工作',
+      categoryName: '零散事项',
+      progressText: '—',
+      totalDays: 2,
+    });
+    expect(detailData.totalAnnualDays).toBe(106.5);
+
+    const bytes = await exportAnnualXlsx(ledger);
+    const wb = new WorkbookCtor();
+    await wb.xlsx.load(bytes as unknown as ExcelJS.Buffer);
+    const ws2 = wb.getWorksheet('各月进度明细')!;
+
+    detailData.projectRows.forEach((pRow, idx) => {
+      const excelRowNum = 3 + idx;
+      expect(ws2.getCell(`A${excelRowNum}`).value).toBe(pRow.canonicalName);
+      expect(ws2.getCell(`B${excelRowNum}`).value).toBe(pRow.categoryName);
+      expect(ws2.getCell(`C${excelRowNum}`).value).toBe(pRow.progressText);
+      expect(ws2.getCell(`P${excelRowNum}`).value).toBe(pRow.totalDays);
+    });
+
+    const adjRowNum = 3 + detailData.projectRows.length;
+    expect(ws2.getCell(`A${adjRowNum}`).value).toBe(detailData.nonProjectAdjustmentRow!.label);
+    expect(ws2.getCell(`B${adjRowNum}`).value).toBe(detailData.nonProjectAdjustmentRow!.categoryName);
+    expect(ws2.getCell(`C${adjRowNum}`).value).toBe(detailData.nonProjectAdjustmentRow!.progressText);
+    expect(ws2.getCell(`P${adjRowNum}`).value).toBe(detailData.nonProjectAdjustmentRow!.totalDays);
+
+    const totalRowNum = adjRowNum + 1;
+    expect(ws2.getCell(`P${totalRowNum}`).value).toEqual({
+      formula: `SUM(P3:P${adjRowNum})`,
+      result: detailData.totalAnnualDays,
+    });
   });
 });

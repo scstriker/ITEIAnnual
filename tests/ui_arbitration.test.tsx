@@ -215,9 +215,8 @@ function makeTestLedger(totalOverride?: number): CanonicalAnnualLedger {
 }
 
 describe('AppHeader (ITEI Double-Row Workbar, Per-View Direct Export & Clean Branding)', () => {
-  it('renders official ITEI logo, double-row command bar, LLM trigger, data-check toggle, and per-view direct export without engineering clutter', async () => {
+  it('renders official ITEI logo, double-row command bar without 返回月历 when frozen, LLM trigger, data-check toggle, and per-view direct export without engineering clutter', async () => {
     const onTriggerLlm = vi.fn();
-    const onBackToCalendar = vi.fn();
     const onChangeView = vi.fn();
     const onToggleCheck = vi.fn();
     const fnXlsx = vi.fn(async () => {});
@@ -230,7 +229,6 @@ describe('AppHeader (ITEI Double-Row Workbar, Per-View Direct Export & Clean Bra
         ledger={makeTestLedger()}
         canvasView="word"
         onChangeCanvasView={onChangeView}
-        onBackToCalendar={onBackToCalendar}
         dataCheckOpen={true}
         pendingCheckCount={2}
         onToggleDataCheck={onToggleCheck}
@@ -249,13 +247,11 @@ describe('AppHeader (ITEI Double-Row Workbar, Per-View Direct Export & Clean Bra
     expect(screen.getByText('年度工作总结')).toBeTruthy();
     expect(screen.getByText(/陈实 · 2026 年度（已传 10 个月，共 172 天）/)).toBeTruthy();
 
-    // Engineering clutter is completely removed
+    // Engineering clutter & mutable calendar return button are completely absent in frozen workbench
     expect(screen.queryByRole('button', { name: /保存快照/ })).toBeNull();
     expect(screen.queryByRole('button', { name: /深色/ })).toBeNull();
     expect(screen.queryByText(/含修订批注/)).toBeNull();
-
-    fireEvent.click(screen.getByRole('button', { name: /返回月历/ }));
-    expect(onBackToCalendar).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', { name: /返回月历/ })).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: /智能润色/ }));
     expect(onTriggerLlm).toHaveBeenCalledTimes(1);
@@ -275,7 +271,6 @@ describe('AppHeader (ITEI Double-Row Workbar, Per-View Direct Export & Clean Bra
         ledger={makeTestLedger()}
         canvasView="excel"
         onChangeCanvasView={onChangeView}
-        onBackToCalendar={onBackToCalendar}
         dataCheckOpen={false}
         pendingCheckCount={0}
         onToggleDataCheck={onToggleCheck}
@@ -296,7 +291,6 @@ describe('AppHeader (ITEI Double-Row Workbar, Per-View Direct Export & Clean Bra
         ledger={makeTestLedger()}
         canvasView="pptx"
         onChangeCanvasView={onChangeView}
-        onBackToCalendar={onBackToCalendar}
         dataCheckOpen={false}
         pendingCheckCount={0}
         onToggleDataCheck={onToggleCheck}
@@ -313,71 +307,402 @@ describe('AppHeader (ITEI Double-Row Workbar, Per-View Direct Export & Clean Bra
     expect(fnPptx).toHaveBeenCalledTimes(1);
   });
 
-  it('renders authenticated ITEINav viewer badge and multi-tenant partition switcher when multiple workspaces exist', () => {
-    const onSelectPartition = vi.fn();
+  it('renders authenticated ITEINav viewer badge (with username fallback), explicit 切换汇总年度 selector across landing & workbench, and removes multi-person switcher', () => {
+    const onSelectYear = vi.fn();
+    const noopAsync = vi.fn(async () => {});
 
-    render(
+    const { rerender } = render(
+      <AppHeader
+        ledger={null}
+        canvasView="word"
+        llmStatus="offline"
+        onExportXlsx={noopAsync}
+        onExportCleanDocx={noopAsync}
+        onExportPptx={noopAsync}
+        onExportAllZip={noopAsync}
+        busyExport={null}
+        viewer={{ authenticated: true, subject: 'user-42', username: 'chenshi_dev', role: 'member' }}
+        selectedYear={2026}
+        onSelectYear={onSelectYear}
+      />,
+    );
+
+    // Username fallback when viewer.name is absent
+    expect(screen.getByLabelText('当前已登录账号').textContent).toBe('chenshi_dev');
+
+    // Multi-person partition switcher is completely removed
+    expect(screen.queryByLabelText('切换人员与年度工作区')).toBeNull();
+
+    // Explicit year switcher works on landing (ledger=null) with 2024~2027 年度
+    const yearSelect = screen.getByLabelText('切换汇总年度') as HTMLSelectElement;
+    expect(Array.from(yearSelect.options).map((o) => o.textContent)).toEqual([
+      '2024 年度',
+      '2025 年度',
+      '2026 年度',
+      '2027 年度',
+    ]);
+    expect(yearSelect.value).toBe('2026');
+    fireEvent.change(yearSelect, { target: { value: '2025' } });
+    expect(onSelectYear).toHaveBeenCalledWith(2025);
+
+    // Rerender on workbench (ledger!=null) with real viewer.name -> prefers name over username & keeps year switcher
+    rerender(
       <AppHeader
         ledger={makeTestLedger()}
         canvasView="word"
         llmStatus="offline"
-        onExportXlsx={vi.fn(async () => {})}
-        onExportCleanDocx={vi.fn(async () => {})}
-        onExportPptx={vi.fn(async () => {})}
-        onExportAllZip={vi.fn(async () => {})}
+        onExportXlsx={noopAsync}
+        onExportCleanDocx={noopAsync}
+        onExportPptx={noopAsync}
+        onExportAllZip={noopAsync}
         busyExport={null}
-        viewer={{ authenticated: true, subject: 'lin@itei.cn', name: '林远航', email: 'lin@itei.cn' }}
-        partitions={[
-          { key: '林远航::2026', label: '林远航 · 2026 年度' },
-          { key: '周明轩::2026', label: '周明轩 · 2026 年度' },
-        ]}
-        activePartitionKey="林远航::2026"
-        onSelectPartition={onSelectPartition}
+        viewer={{
+          authenticated: true,
+          subject: 'lin@itei.cn',
+          username: 'linyuanhang',
+          name: '林远航',
+          email: 'lin@itei.cn',
+          role: 'member',
+        }}
+        selectedYear={2025}
+        onSelectYear={onSelectYear}
+      />,
+    );
+    expect(screen.getByLabelText('当前已登录账号').textContent).toBe('林远航');
+    expect(screen.queryByLabelText('切换人员与年度工作区')).toBeNull();
+    const workbenchYearSelect = screen.getByLabelText('切换汇总年度') as HTMLSelectElement;
+    expect(workbenchYearSelect.value).toBe('2025');
+  });
+
+  it('[P2 #3] renders accurate workspace save status pill for idle, saving, saved, and retryable failed states', () => {
+    const onRetrySave = vi.fn();
+    const noopAsync = vi.fn(async () => {});
+
+    const { rerender } = render(
+      <AppHeader
+        ledger={makeTestLedger()}
+        canvasView="word"
+        llmStatus="offline"
+        onExportXlsx={noopAsync}
+        onExportCleanDocx={noopAsync}
+        onExportPptx={noopAsync}
+        onExportAllZip={noopAsync}
+        busyExport={null}
       />,
     );
 
-    expect(screen.getByLabelText('当前已登录账号').textContent).toBe('林远航');
-    const switcher = screen.getByLabelText('切换人员与年度工作区') as HTMLSelectElement;
-    expect(switcher.value).toBe('林远航::2026');
-    fireEvent.change(switcher, { target: { value: '周明轩::2026' } });
-    expect(onSelectPartition).toHaveBeenCalledWith('周明轩::2026');
+    // Default when saveStatus is omitted must be idle ('尚未保存'), NEVER falsely claiming '已自动保存'
+    const defaultPill = screen.getByRole('status');
+    expect(defaultPill.textContent).toBe('尚未保存');
+    expect(defaultPill.className).toContain('is-idle');
+
+    // Explicit saving state
+    rerender(
+      <AppHeader
+        ledger={makeTestLedger()}
+        canvasView="word"
+        llmStatus="offline"
+        saveStatus="saving"
+        onRetrySave={onRetrySave}
+        onExportXlsx={noopAsync}
+        onExportCleanDocx={noopAsync}
+        onExportPptx={noopAsync}
+        onExportAllZip={noopAsync}
+        busyExport={null}
+      />,
+    );
+    const savingPill = screen.getByRole('status');
+    expect(savingPill.textContent).toBe('正在保存...');
+    expect(savingPill.className).toContain('is-saving');
+
+    // Explicit saved state
+    rerender(
+      <AppHeader
+        ledger={makeTestLedger()}
+        canvasView="word"
+        llmStatus="offline"
+        saveStatus="saved"
+        onRetrySave={onRetrySave}
+        onExportXlsx={noopAsync}
+        onExportCleanDocx={noopAsync}
+        onExportPptx={noopAsync}
+        onExportAllZip={noopAsync}
+        busyExport={null}
+      />,
+    );
+    const savedPill = screen.getByRole('status');
+    expect(savedPill.textContent).toBe('已自动保存');
+    expect(savedPill.className).toContain('is-saved');
+
+    // Failed state with retry callback renders a clickable button
+    rerender(
+      <AppHeader
+        ledger={makeTestLedger()}
+        canvasView="word"
+        llmStatus="offline"
+        saveStatus="failed"
+        onRetrySave={onRetrySave}
+        onExportXlsx={noopAsync}
+        onExportCleanDocx={noopAsync}
+        onExportPptx={noopAsync}
+        onExportAllZip={noopAsync}
+        busyExport={null}
+      />,
+    );
+    const failedBtn = screen.getByRole('status');
+    expect(failedBtn.tagName).toBe('BUTTON');
+    expect(failedBtn.textContent).toBe('本地保存失败');
+    expect(failedBtn.className).toContain('is-failed');
+    fireEvent.click(failedBtn);
+    expect(onRetrySave).toHaveBeenCalledTimes(1);
+
+    // Failed state without retry callback renders non-button span
+    rerender(
+      <AppHeader
+        ledger={makeTestLedger()}
+        canvasView="word"
+        llmStatus="offline"
+        saveStatus="failed"
+        onExportXlsx={noopAsync}
+        onExportCleanDocx={noopAsync}
+        onExportPptx={noopAsync}
+        onExportAllZip={noopAsync}
+        busyExport={null}
+      />,
+    );
+    const failedSpan = screen.getByRole('status');
+    expect(failedSpan.tagName).toBe('SPAN');
+    expect(failedSpan.textContent).toBe('本地保存失败');
+    expect(failedSpan.className).toContain('is-failed');
+  });
+
+  it('[Batch C2] renders 退出登录 button beside authenticated viewer badge, handles isLoggingOut state, and hides button when unauthenticated', () => {
+    const onLogout = vi.fn();
+    const noopAsync = vi.fn(async () => {});
+
+    const { rerender } = render(
+      <AppHeader
+        ledger={null}
+        canvasView="word"
+        llmStatus="offline"
+        onExportXlsx={noopAsync}
+        onExportCleanDocx={noopAsync}
+        onExportPptx={noopAsync}
+        onExportAllZip={noopAsync}
+        busyExport={null}
+        viewer={{
+          authenticated: true,
+          subject: 'chenshi@itei.cn',
+          username: 'chenshi',
+          name: '陈实',
+          email: 'chenshi@itei.cn',
+          role: 'user',
+        }}
+        onLogout={onLogout}
+      />,
+    );
+
+    expect(screen.getByLabelText('当前已登录账号').textContent).toBe('陈实');
+    const logoutBtn = screen.getByRole('button', { name: '退出登录' }) as HTMLButtonElement;
+    expect(logoutBtn.className).toContain('itei-header-logout-btn');
+    expect(logoutBtn.disabled).toBe(false);
+
+    fireEvent.click(logoutBtn);
+    expect(onLogout).toHaveBeenCalledTimes(1);
+
+    // Loading state disables button and updates label to 正在退出...
+    rerender(
+      <AppHeader
+        ledger={null}
+        canvasView="word"
+        llmStatus="offline"
+        onExportXlsx={noopAsync}
+        onExportCleanDocx={noopAsync}
+        onExportPptx={noopAsync}
+        onExportAllZip={noopAsync}
+        busyExport={null}
+        viewer={{
+          authenticated: true,
+          subject: 'chenshi@itei.cn',
+          username: 'chenshi',
+          name: '陈实',
+        }}
+        onLogout={onLogout}
+        isLoggingOut={true}
+      />,
+    );
+    const busyLogoutBtn = screen.getByRole('button', { name: '正在退出...' }) as HTMLButtonElement;
+    expect(busyLogoutBtn.disabled).toBe(true);
+    fireEvent.click(busyLogoutBtn);
+    expect(onLogout).toHaveBeenCalledTimes(1);
+
+    // Unauthenticated viewer hides logout button completely
+    rerender(
+      <AppHeader
+        ledger={null}
+        canvasView="word"
+        llmStatus="offline"
+        onExportXlsx={noopAsync}
+        onExportCleanDocx={noopAsync}
+        onExportPptx={noopAsync}
+        onExportAllZip={noopAsync}
+        busyExport={null}
+        viewer={{ authenticated: false }}
+        onLogout={onLogout}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: /退出登录|正在退出/ })).toBeNull();
+
+    // Missing onLogout callback hides logout button even when authenticated
+    rerender(
+      <AppHeader
+        ledger={null}
+        canvasView="word"
+        llmStatus="offline"
+        onExportXlsx={noopAsync}
+        onExportCleanDocx={noopAsync}
+        onExportPptx={noopAsync}
+        onExportAllZip={noopAsync}
+        busyExport={null}
+        viewer={{ authenticated: true, subject: 'chenshi@itei.cn', name: '陈实' }}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: /退出登录|正在退出/ })).toBeNull();
   });
 });
 
-describe('EmptyImportLanding (Institutional Minimal Upload, Pure 3x4 Calendar, Hover Preview & Confirm Modal)', () => {
-  it('renders strictly a single institutional upload button initially without lead prose, .xlsx jargon, or tables', async () => {
+describe('EmptyImportLanding (Always-Visible 12-Slot Calendar, Strict Batch Gate, Normalized Names & 3-Stage Freeze Modal)', () => {
+  it('renders all 12 month slots immediately at 0 uploaded files and binds single-slot uploads directly to targetMonth without .xlsx jargon', async () => {
     const onUploadMonthly = vi.fn();
 
-    const { container } = render(
+    const { container, rerender } = render(
+      <EmptyImportLanding
+        isProcessing={false}
+        selectedYear={2025}
+        onUploadMonthly={onUploadMonthly}
+      />,
+    );
+
+    expect(screen.getByText('一、上传月度工作总结')).toBeTruthy();
+    expect(screen.getByText('2025 年度')).toBeTruthy();
+    expect(screen.queryByText('上传个人月工作考评表')).toBeNull();
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(container.textContent).not.toContain('.xlsx');
+
+    rerender(
+      <EmptyImportLanding
+        isProcessing={false}
+        selectedYear={2026}
+        onUploadMonthly={onUploadMonthly}
+      />,
+    );
+    expect(screen.getByText('2026 年度')).toBeTruthy();
+
+    // All 12 month slots are visible immediately from initial load
+    for (let m = 1; m <= 12; m += 1) {
+      expect(screen.getByText(`${m} 月`)).toBeTruthy();
+    }
+
+    // Generate button is disabled until at least 1 month is uploaded
+    const generateBtn = screen.getByRole('button', { name: '汇总生成年度考核表' }) as HTMLButtonElement;
+    expect(generateBtn.disabled).toBe(true);
+
+    // Click empty slot 4 月 -> pins targetMonth: 4 on single-file input
+    const slot4Btn = screen.getByRole('button', { name: /4 月未上传/ });
+    fireEvent.click(slot4Btn);
+
+    const singleInput = screen.getByLabelText('选择单月考评表 .xlsx 文件') as HTMLInputElement;
+    expect(singleInput.multiple).toBe(false);
+    const augTimestamp = Date.parse('2026-08-18T10:00:00+08:00');
+    const mockXlsx = new File([new Uint8Array([80, 75, 3, 4])], '任意草稿.xlsx', {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      lastModified: augTimestamp,
+    });
+    fireEvent.change(singleInput, { target: { files: [mockXlsx] } });
+
+    await waitFor(() => expect(onUploadMonthly).toHaveBeenCalledTimes(1));
+    const uploadedBatch = onUploadMonthly.mock.calls[0][0] as MonthlyFileInput[];
+    expect(uploadedBatch).toHaveLength(1);
+    expect(uploadedBatch[0].filename).toBe('任意草稿.xlsx');
+    expect(uploadedBatch[0].targetMonth).toBe(4);
+    expect(uploadedBatch[0].lastModified).toBe(augTimestamp);
+  });
+
+  it('enforces 一次性批量上传 naming prompt modal and strict 姓名-月份 filename validation', async () => {
+    const onUploadMonthly = vi.fn();
+
+    render(
       <EmptyImportLanding
         isProcessing={false}
         onUploadMonthly={onUploadMonthly}
       />,
     );
 
-    expect(screen.getByText('一、上传月度工作总结')).toBeTruthy();
-    expect(screen.getByText('上传个人月工作考评表')).toBeTruthy();
-    const buttons = container.querySelectorAll('button');
-    expect(buttons.length).toBe(1);
-    expect(buttons[0].textContent).toBe('从电脑选择文件');
-    expect(container.textContent).not.toContain('.xlsx');
-    expect(screen.queryByRole('table')).toBeNull();
+    // 1. Clicking 一次性批量上传 opens pre-upload naming prompt modal
+    fireEvent.click(screen.getByRole('button', { name: /一次性批量上传/ }));
+    const guideDialog = screen.getByRole('dialog');
+    expect(guideDialog.textContent).toContain('批量上传命名要求');
+    expect(guideDialog.textContent).toContain('姓名-月份');
+    expect(guideDialog.textContent).toContain('陈实-1月');
+    expect(within(guideDialog).getByRole('button', { name: '取消' })).toBeTruthy();
 
-    const xlsxInput = screen.getByLabelText('选择月度考评表 .xlsx 文件');
-    const augTimestamp = Date.parse('2026-08-18T10:00:00+08:00');
-    const mockXlsx = new File([new Uint8Array([80, 75, 3, 4])], '未命名月报.xlsx', {
+    fireEvent.click(within(guideDialog).getByRole('button', { name: '已按规范命名，选择文件' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // 2. Selecting invalid filenames opens rejection modal listing them without calling onUploadMonthly
+    const batchInput = screen.getByLabelText('批量选择月度考评表 .xlsx 文件') as HTMLInputElement;
+    expect(batchInput.multiple).toBe(true);
+    const invalid1 = new File([new Uint8Array([80, 75, 3, 4])], '月度考评表.xlsx', {
       type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      lastModified: augTimestamp,
     });
-    fireEvent.change(xlsxInput, { target: { files: [mockXlsx] } });
+    const invalid2 = new File([new Uint8Array([80, 75, 3, 4])], '2026年工作总结.xlsx', {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+    fireEvent.change(batchInput, { target: { files: [invalid1, invalid2] } });
+
+    const rejectDialog = await screen.findByRole('dialog');
+    expect(rejectDialog.textContent).toContain('批量上传文件名不符合规范');
+    expect(rejectDialog.textContent).toContain('月度考评表.xlsx');
+    expect(rejectDialog.textContent).toContain('2026年工作总结.xlsx');
+    expect(onUploadMonthly).not.toHaveBeenCalled();
+
+    fireEvent.click(within(rejectDialog).getByRole('button', { name: '我知道了' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // 3. Selecting valid 姓名-月份 files binds strict targetMonth
+    const valid1 = new File([new Uint8Array([80, 75, 3, 4])], '林远航-1月.xlsx', {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+    const valid2 = new File([new Uint8Array([80, 75, 3, 4])], '林远航-04.xlsx', {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+    fireEvent.change(batchInput, { target: { files: [valid1, valid2] } });
+
     await waitFor(() => expect(onUploadMonthly).toHaveBeenCalledTimes(1));
-    const uploadedBatch = onUploadMonthly.mock.calls[0][0] as MonthlyFileInput[];
-    expect(uploadedBatch[0].filename).toBe('未命名月报.xlsx');
-    expect(uploadedBatch[0].lastModified).toBe(augTimestamp);
+    const loaded = onUploadMonthly.mock.calls[0][0] as MonthlyFileInput[];
+    expect(loaded.map((f) => ({ name: f.filename, targetMonth: f.targetMonth }))).toEqual([
+      { name: '林远航-1月.xlsx', targetMonth: 1 },
+      { name: '林远航-04.xlsx', targetMonth: 4 },
+    ]);
+
+    // 4. Dragging and dropping a single arbitrary file onto slot 5 月 pins targetMonth: 5
+    onUploadMonthly.mockClear();
+    const slot5Btn = screen.getByRole('button', { name: /5 月未上传/ });
+    const droppedFile = new File([new Uint8Array([80, 75, 3, 4])], '随便命名.xlsx', {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+    fireEvent.drop(slot5Btn.parentElement!, {
+      dataTransfer: { files: [droppedFile] },
+    });
+    await waitFor(() => expect(onUploadMonthly).toHaveBeenCalledTimes(1));
+    const droppedLoaded = onUploadMonthly.mock.calls[0][0] as MonthlyFileInput[];
+    expect(droppedLoaded[0].filename).toBe('随便命名.xlsx');
+    expect(droppedLoaded[0].targetMonth).toBe(5);
   });
 
-  it('replaces dropzone with pure 3x4 calendar, keeps hover preview open across hover-intent bridge, and prompts confirmation dialog before generating', async () => {
+  it('displays normalized 姓名-X月 without .xlsx on filled slots & hover popover (with 替换/移除 and 240ms bridge), and enforces 3-stage confirmation before freezing', async () => {
     const onUploadMonthly = vi.fn();
+    const onRemoveMonth = vi.fn();
     const onEnterWorkbench = vi.fn();
     const onUploadError = vi.fn();
 
@@ -388,6 +713,7 @@ describe('EmptyImportLanding (Institutional Minimal Upload, Pure 3x4 Calendar, H
           month: 1,
           yearHint: 2026,
           filename: '月度工作总结模板-陈实-1月.xlsx',
+          displayName: '陈实-1月',
           employeeName: '陈实',
           periodText: '传感与仪器中心员工月工作考评表\n2025年12月26日-2026年1月25日',
           categoryActualDays: { 1: 15, 2: 0, 3: 0, 4: 0, 5: 0, 6: 9.5, 7: 2, 8: 2 },
@@ -404,67 +730,97 @@ describe('EmptyImportLanding (Institutional Minimal Upload, Pure 3x4 Calendar, H
       ],
     };
 
-    const { rerender } = render(
+    const { container, rerender } = render(
       <EmptyImportLanding
         isProcessing={false}
         bundle={bundleWithReport}
         ledger={makeTestLedger()}
         onUploadMonthly={onUploadMonthly}
+        onRemoveMonth={onRemoveMonth}
         onEnterWorkbench={onEnterWorkbench}
         onUploadError={onUploadError}
       />,
     );
 
     // Oversized >20MB xlsx is rejected before reading bytes
-    const xlsxInput = screen.getByLabelText('选择月度考评表 .xlsx 文件');
-    const oversizedFile = new File([new Uint8Array([1, 2, 3])], 'oversized.xlsx', {
+    const batchInput = screen.getByLabelText('批量选择月度考评表 .xlsx 文件');
+    const oversizedFile = new File([new Uint8Array([1, 2, 3])], '陈实-2月.xlsx', {
       type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     });
     Object.defineProperty(oversizedFile, 'size', { value: 21 * 1024 * 1024 });
-    fireEvent.change(xlsxInput, { target: { files: [oversizedFile] } });
+    fireEvent.change(batchInput, { target: { files: [oversizedFile] } });
     expect(onUploadError).toHaveBeenCalledWith(expect.stringContaining('超过 20 MB 大小上限'));
     expect(onUploadMonthly).not.toHaveBeenCalled();
 
-    // Original dropzone is replaced in-place by pure 3x4 calendar (zero tables!)
-    expect(screen.queryByText('上传个人月工作考评表')).toBeNull();
-    expect(screen.queryByRole('table')).toBeNull();
+    // Normalized display name shown on slot, ZERO .xlsx anywhere
+    expect(container.textContent).not.toContain('.xlsx');
     expect(screen.getByText('陈实 · 2026 年度')).toBeTruthy();
     expect(screen.getByRole('status').textContent).toBe('已上传 10 / 12 个月（缺 11 月、12 月）');
+    expect(screen.getByText('陈实-1月')).toBeTruthy();
 
-    // Hovering Month 1 opens minimal file info tooltip; leaving cell briefly does NOT close it immediately (hover-intent grace)
-    const m1Cell = screen.getByLabelText('1 月已上传，工作量 28.5 天');
+    // Hovering Month 1 opens popover with normalized name (no .xlsx), clean period, workdays, and 替换/移除 buttons; keeps 240ms hover-intent grace
+    const m1Cell = screen.getByLabelText(/1 月已上传.*28\.5 天/);
     fireEvent.mouseEnter(m1Cell.parentElement!);
     const tooltip = screen.getByRole('tooltip', { name: '1 月文件信息' });
-    expect(tooltip.textContent).toContain('月度工作总结模板-陈实-1月.xlsx');
+    expect(tooltip.textContent).toContain('陈实-1月');
+    expect(tooltip.textContent).not.toContain('.xlsx');
     expect(tooltip.textContent).toContain('2025年12月26日-2026年1月25日');
     expect(tooltip.textContent).toContain('工作量 28.5 天');
+    expect(within(tooltip).getByRole('button', { name: /替换/ })).toBeTruthy();
+    expect(within(tooltip).getByRole('button', { name: /移除/ })).toBeTruthy();
 
     fireEvent.mouseLeave(m1Cell.parentElement!);
-    // Moving mouse onto tooltip within 240ms cancels close timer so tooltip stays visible
     fireEvent.mouseEnter(tooltip);
     await new Promise((r) => setTimeout(r, 260));
     expect(screen.getByRole('tooltip', { name: '1 月文件信息' })).toBeTruthy();
 
-    // Leaving tooltip closes it cleanly after grace delay
-    fireEvent.mouseLeave(tooltip);
+    // Clicking 移除 calls onRemoveMonth(1)
+    fireEvent.click(within(tooltip).getByRole('button', { name: /移除/ }));
+    expect(onRemoveMonth).toHaveBeenCalledWith(1);
+
+    // Re-open hover preview and verify leaving closes it after grace delay
+    fireEvent.mouseEnter(m1Cell.parentElement!);
+    const tooltipAgain = screen.getByRole('tooltip', { name: '1 月文件信息' });
+    fireEvent.mouseLeave(tooltipAgain);
     await waitFor(() => {
       expect(screen.queryByRole('tooltip', { name: '1 月文件信息' })).toBeNull();
     });
 
-    // Incomplete confirmation modal: 返回补传 vs 确认生成
-    expect(screen.getByRole('button', { name: '继续添加文件' })).toBeTruthy();
+    // 3-Stage Confirmation Modal (Incomplete: 10 / 12 months)
     fireEvent.click(screen.getByRole('button', { name: '汇总生成年度考核表' }));
-    const dialog = screen.getByRole('dialog');
-    expect(dialog.textContent).toContain('目前共上传 10 个月工作总结，尚缺 11 月、12 月');
-    fireEvent.click(within(dialog).getByRole('button', { name: '返回补传' }));
+
+    // Stage 1: Checklist
+    const stage1 = screen.getByRole('dialog');
+    expect(stage1.textContent).toContain('第 1 / 3 步：核对各月文件清单');
+    expect(stage1.textContent).toContain('陈实-1月');
+    expect(stage1.textContent).toContain('未上传');
+    expect(stage1.textContent).not.toContain('.xlsx');
+    fireEvent.click(within(stage1).getByRole('button', { name: '返回修改' }));
     expect(screen.queryByRole('dialog')).toBeNull();
-    expect(onEnterWorkbench).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole('button', { name: '汇总生成年度考核表' }));
-    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '确认生成' }));
-    expect(onEnterWorkbench).toHaveBeenCalledTimes(1);
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '清单无误，下一步' }));
 
-    // Rerender with full 12/12 months covered -> shows complete status, hides 继续添加文件, and shows full-year modal copy
+    // Stage 2: Missing-month risk disclosure
+    const stage2 = screen.getByRole('dialog');
+    expect(stage2.textContent).toContain('第 2 / 3 步：完整度与风险告知');
+    expect(stage2.textContent).toContain('目前共上传 10 / 12 个月，尚缺 11 月、12 月');
+    expect(stage2.textContent).toContain('缺失月份将不计入年度总工时与述职内容');
+    fireEvent.click(within(stage2).getByRole('button', { name: '上一步' }));
+    expect(screen.getByRole('dialog').textContent).toContain('第 1 / 3 步：核对各月文件清单');
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '清单无误，下一步' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '我已知晓，下一步' }));
+
+    // Stage 3: Final irreversible freeze warning
+    const stage3 = screen.getByRole('dialog');
+    expect(stage3.textContent).toContain('第 3 / 3 步：最终冻结确认');
+    expect(stage3.textContent).toContain('立即冻结且不可再修改、补传或移除');
+    expect(onEnterWorkbench).not.toHaveBeenCalled();
+    fireEvent.click(within(stage3).getByRole('button', { name: '确认冻结并生成' }));
+    expect(onEnterWorkbench).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // Rerender with full 12/12 months covered -> Stage 2 shows full-year copy
     const completeBundle: IngestionBundle = {
       ...SAMPLE_BUNDLE,
       coveredMonths: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
@@ -480,12 +836,13 @@ describe('EmptyImportLanding (Institutional Minimal Upload, Pure 3x4 Calendar, H
       />,
     );
     expect(screen.getByRole('status').textContent).toBe('全年 12 个月已收齐');
-    expect(screen.queryByRole('button', { name: '继续添加文件' })).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: '汇总生成年度考核表' }));
-    const fullDialog = screen.getByRole('dialog');
-    expect(fullDialog.textContent).toContain('已收齐 2026 年全年 12 个月工作总结（陈实，累计工作量 240 天），确认生成？');
-    fireEvent.click(within(fullDialog).getByRole('button', { name: '取消' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '清单无误，下一步' }));
+    const fullStage2 = screen.getByRole('dialog');
+    expect(fullStage2.textContent).toContain('已收齐 2026 年全年 12 个月工作总结（陈实，累计工作量 240 天）');
+    fireEvent.click(within(fullStage2).getByRole('button', { name: '上一步' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '返回修改' }));
     expect(screen.queryByRole('dialog')).toBeNull();
   });
 
@@ -515,8 +872,9 @@ describe('EmptyImportLanding (Institutional Minimal Upload, Pure 3x4 Calendar, H
         }),
     });
 
-    const xlsxInput = screen.getByLabelText('选择月度考评表 .xlsx 文件');
-    fireEvent.change(xlsxInput, { target: { files: [slowFile] } });
+    fireEvent.click(screen.getByRole('button', { name: /3 月未上传/ }));
+    const singleInput = screen.getByLabelText('选择单月考评表 .xlsx 文件');
+    fireEvent.change(singleInput, { target: { files: [slowFile] } });
 
     // Token must already be captured synchronously BEFORE arrayBuffer() resolves
     expect(onCaptureGuardToken).toHaveBeenCalledTimes(1);
@@ -528,23 +886,23 @@ describe('EmptyImportLanding (Institutional Minimal Upload, Pure 3x4 Calendar, H
   });
 });
 
-describe('WorkbenchSidebar & DataCheckPanel (Plan 1 Narrow Left Rail + Right On-Demand Data Check)', () => {
-  it('renders section jump nav, compact monthly file list with safe confirmation before removal, and excludes deleted features (attachments, prior docx, snapshot, reset, inline form)', () => {
-    const onRemoveMonthlyFile = vi.fn();
+describe('WorkbenchSidebar & DataCheckPanel (Frozen Read-Only Left Rail + Right On-Demand Data Check)', () => {
+  it('renders section jump nav, frozen 已冻结 badge, normalized 姓名-X月 rows (no .xlsx) for read-only preview, and hides all upload/remove/reset controls when frozen', () => {
     const onJumpToSection = vi.fn();
     const files: MonthlyFileInput[] = [
-      { filename: '2026年1月.xlsx', buffer: new Uint8Array([1, 2, 3]) },
+      { filename: '2026年1月.xlsx', buffer: new Uint8Array([1, 2, 3]), targetMonth: 1 },
     ];
 
-    render(
+    const { container } = render(
       <WorkbenchSidebar
         canvasView="word"
         ledger={makeTestLedger()}
         bundle={SAMPLE_BUNDLE}
         monthlyFiles={files}
+        isFrozen={true}
         onJumpToSection={onJumpToSection}
         onUploadMonthly={vi.fn()}
-        onRemoveMonthlyFile={onRemoveMonthlyFile}
+        onRemoveMonthlyFile={vi.fn()}
       />,
     );
 
@@ -552,7 +910,15 @@ describe('WorkbenchSidebar & DataCheckPanel (Plan 1 Narrow Left Rail + Right On-
     fireEvent.click(screen.getByRole('button', { name: '一、本人述职' }));
     expect(onJumpToSection).toHaveBeenCalledWith('itei-sec-duty');
 
-    // Removed features must be absent
+    // Frozen badge shown; zero .xlsx suffix anywhere in sidebar
+    expect(screen.getByText('已冻结')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '陈实-1月' })).toBeTruthy();
+    expect(container.textContent).not.toContain('.xlsx');
+
+    // All upload, remove, reset, and deleted features must be absent
+    expect(screen.queryByRole('button', { name: /补传月报/ })).toBeNull();
+    expect(screen.queryByLabelText('追加导入月度考评表 .xlsx 文件')).toBeNull();
+    expect(screen.queryByRole('button', { name: /移除/ })).toBeNull();
     expect(screen.queryByText(/考核表附图/)).toBeNull();
     expect(screen.queryByText(/恢复快照/)).toBeNull();
     expect(screen.queryByText(/清空重来/)).toBeNull();
@@ -560,13 +926,13 @@ describe('WorkbenchSidebar & DataCheckPanel (Plan 1 Narrow Left Rail + Right On-
     expect(screen.queryByText(/工时守恒/)).toBeNull();
     expect(screen.queryByText(/项目归并台账/)).toBeNull();
 
-    // Removing a file requires explicit modal confirmation
-    fireEvent.click(screen.getByRole('button', { name: '移除文件 2026年1月.xlsx' }));
-    expect(onRemoveMonthlyFile).not.toHaveBeenCalled();
-    const dialog = screen.getByRole('dialog');
-    expect(dialog.textContent).toContain('确认移除月报文件');
-    fireEvent.click(within(dialog).getByRole('button', { name: '确认移除' }));
-    expect(onRemoveMonthlyFile).toHaveBeenCalledWith(0);
+    // Clicking normalized row opens read-only preview modal without .xlsx in header
+    fireEvent.click(screen.getByRole('button', { name: '陈实-1月' }));
+    const previewDialog = screen.getByRole('dialog');
+    expect(previewDialog.textContent).toContain('1 月原始月报摘录 — 陈实-1月');
+    expect(previewDialog.textContent).not.toContain('.xlsx');
+    fireEvent.click(within(previewDialog).getByRole('button', { name: '关闭' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
   it('renders plain-Chinese DataCheckPanel with radio selection, single confirm, accept-all, and aligned empty state', () => {

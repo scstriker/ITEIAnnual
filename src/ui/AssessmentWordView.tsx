@@ -21,9 +21,11 @@ export type EditableDocField =
   | 'suggestions';
 
 type CoverEditableField = 'employeeName' | 'department' | 'jobTitle';
+type SegmentDraftMode = 'accepted' | 'concise' | 'reverted' | 'custom';
 
 export interface AssessmentWordViewProps {
   ledger: CanonicalAnnualLedger;
+  partitionKey?: string;
   onUpdateSegment: (
     segmentId: string,
     patch: Partial<Pick<RevisionSegment, 'mode' | 'customText'>>,
@@ -77,8 +79,10 @@ function getEditableSegmentText(seg: RevisionSegment): string {
 }
 
 export function AssessmentWordView(props: AssessmentWordViewProps): JSX.Element {
-  const { ledger, onUpdateSegment, onUpdateDocField, onChangeMeta } = props;
+  const { ledger, partitionKey, onUpdateSegment, onUpdateDocField, onChangeMeta } = props;
   const { document: doc } = ledger;
+  const workspaceIdentityKey =
+    partitionKey ?? `${ledger.meta.employeeName}::${ledger.meta.year}`;
 
   // 封面字段原地编辑
   const [editingCoverField, setEditingCoverField] = useState<CoverEditableField | null>(null);
@@ -91,14 +95,33 @@ export function AssessmentWordView(props: AssessmentWordViewProps): JSX.Element 
   // 八大类项目段落原地编辑与出处卡
   const [activeSegmentId, setActiveSegmentId] = useState<string | null>(null);
   const [segDraft, setSegDraft] = useState<string>('');
+  const [segDraftMode, setSegDraftMode] = useState<SegmentDraftMode | null>(null);
   const [showProvenance, setShowProvenance] = useState<boolean>(false);
+
+  // 切换人员/年度工作区时立即清空所有未提交草稿，防止跨工作区串写
+  const [prevWorkspaceKey, setPrevWorkspaceKey] = useState<string>(workspaceIdentityKey);
+  if (prevWorkspaceKey !== workspaceIdentityKey) {
+    setPrevWorkspaceKey(workspaceIdentityKey);
+    setEditingCoverField(null);
+    setCoverDraft('');
+    setEditingField(null);
+    setFieldDraft('');
+    setActiveSegmentId(null);
+    setSegDraft('');
+    setSegDraftMode(null);
+    setShowProvenance(false);
+  }
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setEditingCoverField(null);
+        setCoverDraft('');
         setEditingField(null);
+        setFieldDraft('');
         setActiveSegmentId(null);
+        setSegDraft('');
+        setSegDraftMode(null);
         setShowProvenance(false);
       }
     };
@@ -115,6 +138,7 @@ export function AssessmentWordView(props: AssessmentWordViewProps): JSX.Element 
   const commitCoverEdit = (): void => {
     if (!editingCoverField || !onChangeMeta) {
       setEditingCoverField(null);
+      setCoverDraft('');
       return;
     }
     const trimmed = coverDraft.trim();
@@ -123,15 +147,19 @@ export function AssessmentWordView(props: AssessmentWordViewProps): JSX.Element 
       [editingCoverField]: trimmed || ledger.meta[editingCoverField],
     };
     setEditingCoverField(null);
+    setCoverDraft('');
     onChangeMeta(nextMeta);
   };
 
   const beginEditField = (field: EditableDocField, currentValue: string): void => {
     if (editingField === field) {
       setEditingField(null);
+      setFieldDraft('');
       return;
     }
     setActiveSegmentId(null);
+    setSegDraft('');
+    setSegDraftMode(null);
     setShowProvenance(false);
     setEditingField(field);
     setFieldDraft(currentValue);
@@ -141,32 +169,47 @@ export function AssessmentWordView(props: AssessmentWordViewProps): JSX.Element 
     if (editingField) {
       onUpdateDocField(editingField, fieldDraft);
       setEditingField(null);
+      setFieldDraft('');
     }
   };
 
   const beginEditSegment = (seg: RevisionSegment): void => {
     if (activeSegmentId === seg.segmentId) {
       setActiveSegmentId(null);
+      setSegDraft('');
+      setSegDraftMode(null);
       setShowProvenance(false);
       return;
     }
     setEditingField(null);
+    setFieldDraft('');
     setActiveSegmentId(seg.segmentId);
     setSegDraft(getEditableSegmentText(seg));
+    setSegDraftMode(seg.mode === 'pending' ? 'accepted' : seg.mode);
     setShowProvenance(false);
   };
 
   const commitEditSegment = (seg: RevisionSegment): void => {
-    const rawVal = segDraft;
-    const needsLeadingComma =
-      seg.titlePrefix.startsWith('【') &&
-      rawVal.trim().length > 0 &&
-      !/^[，,：:]/.test(rawVal);
-    onUpdateSegment(seg.segmentId, {
-      mode: 'custom',
-      customText: needsLeadingComma ? `，${rawVal}` : rawVal,
-    });
+    if (
+      segDraftMode === 'accepted' ||
+      segDraftMode === 'concise' ||
+      segDraftMode === 'reverted'
+    ) {
+      onUpdateSegment(seg.segmentId, { mode: segDraftMode });
+    } else {
+      const rawVal = segDraft;
+      const needsLeadingComma =
+        seg.titlePrefix.startsWith('【') &&
+        rawVal.trim().length > 0 &&
+        !/^[，,：:]/.test(rawVal);
+      onUpdateSegment(seg.segmentId, {
+        mode: 'custom',
+        customText: needsLeadingComma ? `，${rawVal}` : rawVal,
+      });
+    }
     setActiveSegmentId(null);
+    setSegDraft('');
+    setSegDraftMode(null);
     setShowProvenance(false);
   };
 
@@ -174,13 +217,13 @@ export function AssessmentWordView(props: AssessmentWordViewProps): JSX.Element 
     seg: RevisionSegment,
     mode: 'accepted' | 'concise' | 'reverted',
   ): void => {
-    onUpdateSegment(seg.segmentId, { mode });
     const nextText =
       mode === 'concise'
         ? seg.conciseFinalText
         : mode === 'reverted'
           ? seg.rawConcatFallbackText
           : seg.insertedFinalText;
+    setSegDraftMode(mode);
     setSegDraft(nextText.replace(/^[，,]/, ''));
   };
 
@@ -216,6 +259,7 @@ export function AssessmentWordView(props: AssessmentWordViewProps): JSX.Element 
                 commitCoverEdit();
               } else if (e.key === 'Escape') {
                 setEditingCoverField(null);
+                setCoverDraft('');
               }
             }}
           />
@@ -299,7 +343,10 @@ export function AssessmentWordView(props: AssessmentWordViewProps): JSX.Element 
                 <button
                   type="button"
                   className="itei-btn itei-btn-sm"
-                  onClick={() => setEditingField(null)}
+                  onClick={() => {
+                    setEditingField(null);
+                    setFieldDraft('');
+                  }}
                 >
                   <IconX size={14} stroke={2} aria-hidden="true" />
                   <span>取消</span>
@@ -513,9 +560,7 @@ export function AssessmentWordView(props: AssessmentWordViewProps): JSX.Element 
                                       <button
                                         type="button"
                                         className={`itei-seg-ver-btn ${
-                                          seg.mode === 'accepted' || seg.mode === 'pending'
-                                            ? 'is-active'
-                                            : ''
+                                          segDraftMode === 'accepted' ? 'is-active' : ''
                                         }`.trim()}
                                         onClick={() => switchSegmentVersion(seg, 'accepted')}
                                       >
@@ -524,7 +569,7 @@ export function AssessmentWordView(props: AssessmentWordViewProps): JSX.Element 
                                       <button
                                         type="button"
                                         className={`itei-seg-ver-btn ${
-                                          seg.mode === 'concise' ? 'is-active' : ''
+                                          segDraftMode === 'concise' ? 'is-active' : ''
                                         }`.trim()}
                                         onClick={() => switchSegmentVersion(seg, 'concise')}
                                       >
@@ -533,7 +578,7 @@ export function AssessmentWordView(props: AssessmentWordViewProps): JSX.Element 
                                       <button
                                         type="button"
                                         className={`itei-seg-ver-btn ${
-                                          seg.mode === 'reverted' ? 'is-active' : ''
+                                          segDraftMode === 'reverted' ? 'is-active' : ''
                                         }`.trim()}
                                         onClick={() => switchSegmentVersion(seg, 'reverted')}
                                       >
@@ -547,7 +592,10 @@ export function AssessmentWordView(props: AssessmentWordViewProps): JSX.Element 
                                     aria-label="直接修改文字"
                                     className="itei-iec-textarea"
                                     value={segDraft}
-                                    onChange={(e) => setSegDraft(e.target.value)}
+                                    onChange={(e) => {
+                                      setSegDraft(e.target.value);
+                                      setSegDraftMode('custom');
+                                    }}
                                   />
 
                                   <div className="itei-iec-footer">
@@ -583,6 +631,8 @@ export function AssessmentWordView(props: AssessmentWordViewProps): JSX.Element 
                                         className="itei-btn itei-btn-sm"
                                         onClick={() => {
                                           setActiveSegmentId(null);
+                                          setSegDraft('');
+                                          setSegDraftMode(null);
                                           setShowProvenance(false);
                                         }}
                                       >
