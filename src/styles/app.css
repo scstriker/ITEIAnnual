@@ -1157,6 +1157,11 @@ button.itei-save-pill.is-failed:hover {
   word-break: break-word;
 }
 
+.itei-modal-alert-list.is-danger {
+  background-color: var(--danger-bg);
+  border-left-color: var(--brand-red);
+}
+
 .itei-modal-alert-list li + li {
   margin-top: 4px;
 }

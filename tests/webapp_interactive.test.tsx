@@ -216,12 +216,14 @@ async function makeCustomWorkbookFile(params: {
   filename: string;
   periodHeader: string;
   employeeName: string;
+  sheetName?: string;
+  omitA2Name?: boolean;
   entries: Partial<Record<ITEICategoryId, { content: string; days: number }>>;
 }): Promise<File> {
   const wb = new ExcelJS.Workbook();
-  const ws = wb.addWorksheet(params.employeeName || 'Sheet1');
+  const ws = wb.addWorksheet(params.sheetName ?? (params.employeeName || 'Sheet1'));
   ws.getCell('A1').value = params.periodHeader;
-  ws.getCell('A2').value = `姓名：${params.employeeName}`;
+  ws.getCell('A2').value = params.omitA2Name ? '' : `姓名：${params.employeeName}`;
   ws.getCell('B2').value = '工作内容';
   ws.getCell('C2').value = '工作量';
 
@@ -278,6 +280,11 @@ async function completeThreeStageFreeze(): Promise<void> {
   fireEvent.click(await screen.findByRole('button', { name: '清单无误，下一步' }));
   fireEvent.click(await screen.findByRole('button', { name: '我已知晓，下一步' }));
   fireEvent.click(await screen.findByRole('button', { name: '确认冻结并生成' }));
+}
+
+function switchSummaryYear(year: number): void {
+  const yearSelect = screen.getByLabelText('切换汇总年度') as HTMLSelectElement;
+  fireEvent.change(yearSelect, { target: { value: String(year) } });
 }
 
 async function uploadOnLandingAndEnter(files: File[]): Promise<void> {
@@ -642,7 +649,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
     });
   });
 
-  it('automatically separates different employees into isolated workspaces with header switcher across landing and frozen workbench (Link-P0-02)', async () => {
+  it('rejects cross-person monthly reports via modal without creating multi-person partitions or contaminating owner workspace (Plan B / Link-P0-02)', async () => {
     const fileAlice = await makeCustomWorkbookFile({
       filename: '林远航-1月.xlsx',
       periodHeader: '2026年1月工作考评表',
@@ -651,45 +658,58 @@ describe('Interactive Single-Page Workbench Flows', () => {
         1: { content: '【24工业MEMS】传感器寿命测试 - 14', days: 14 },
       },
     });
-    const fileBob = await makeCustomWorkbookFile({
-      filename: '周明轩-1月.xlsx',
-      periodHeader: '2026年1月工作考评表',
+    const fileBobBatch = await makeCustomWorkbookFile({
+      filename: '周明轩-2月.xlsx',
+      periodHeader: '2026年2月工作考评表',
       employeeName: '周明轩',
       entries: {
         7: { content: '《工业总线协议一致性规范》起草 - 19', days: 19 },
       },
     });
+    const fileBobSingle = await makeCustomWorkbookFile({
+      filename: '周明轩-3月.xlsx',
+      periodHeader: '2026年3月工作考评表',
+      employeeName: '周明轩',
+      entries: {
+        7: { content: '《工业总线协议一致性规范》终审 - 12', days: 12 },
+      },
+    });
 
     render(<App />);
+    // Mixed batch: 林远航 locks owner, 周明轩 is rejected cleanly
     fireEvent.change(screen.getByLabelText('批量选择月度考评表 .xlsx 文件'), {
-      target: { files: [fileAlice, fileBob] },
+      target: { files: [fileAlice, fileBobBatch] },
     });
 
-    await waitFor(() => {
-      expect(
-        screen.getByText('检测到不同人员或年度的月报，已按姓名与年度自动分仓隔离。'),
-      ).toBeTruthy();
-    });
+    const rejectModal = await screen.findByRole('dialog');
+    expect(rejectModal.textContent).toContain('以下月报因人员或年度不符已被拦截');
+    expect(rejectModal.textContent).toContain('周明轩-2月');
+    expect(rejectModal.textContent).toContain('周明轩');
+    expect(rejectModal.textContent).toContain('林远航');
+    fireEvent.click(within(rejectModal).getByRole('button', { name: '我知道了' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // Zero multi-person switcher; strictly 林远航 with 1/12 months
+    expect(screen.queryByLabelText('切换人员与年度工作区')).toBeNull();
+    expect(screen.getByText('林远航 · 2026 年度')).toBeTruthy();
+    expect(screen.getByText('已上传 1 / 12 个月（尚缺 11 个月）')).toBeTruthy();
+
+    // Subsequent single-slot upload of 周明轩 is also rejected
+    uploadViaSlot(3, fileBobSingle);
+    const secondRejectModal = await screen.findByRole('dialog');
+    expect(secondRejectModal.textContent).toContain('以下月报因人员或年度不符已被拦截');
+    expect(secondRejectModal.textContent).toContain('周明轩');
+    fireEvent.click(within(secondRejectModal).getByRole('button', { name: '我知道了' }));
+
+    expect(screen.getByText('已上传 1 / 12 个月（尚缺 11 个月）')).toBeTruthy();
+
     await completeThreeStageFreeze();
-
-    const switcher = screen.getByLabelText('切换人员与年度工作区') as HTMLSelectElement;
-    expect(switcher.options.length).toBe(2);
-    expect(switcher.value).toBe('周明轩::2026');
-    expect(screen.getByText(/周明轩 · 2026 年度（已传 1 个月，共 19 天）/)).toBeTruthy();
-
-    // Switch to 林远航 (still on unfrozen landing calendar) -> freeze 林远航 too
-    fireEvent.change(switcher, { target: { value: '林远航::2026' } });
-    await waitFor(() => {
-      const landing = screen.getByRole('main', { name: '上传月度工作总结' });
-      expect(within(landing).getByText('林远航 · 2026 年度')).toBeTruthy();
-    });
-    await completeThreeStageFreeze();
-
     await waitFor(() => {
       expect(screen.getByText(/林远航 · 2026 年度（已传 1 个月，共 14 天）/)).toBeTruthy();
     });
     const paper = screen.getByLabelText('仪综所年度考核表正文');
     expect(paper.textContent).not.toContain('工业总线协议一致性规范');
+    expect(paper.textContent).not.toContain('周明轩');
   });
 
   it('blocks false toast on corrupt upload, removes pre-freeze month via hover popover, and isolates cleanly when last monthly report is removed (Link-P0-03 & P1-A)', async () => {
@@ -1190,8 +1210,35 @@ describe('Interactive Single-Page Workbench Flows', () => {
     expect(screen.getByText(/已传 1 个月，共 17 天/)).toBeTruthy();
   });
 
-  it('preserves assigned year of yearless reports in an established 2025 workspace when a 2026 same-month report is appended pre-freeze ([R3-P1-2])', async () => {
+  it('supports explicit single-user multi-year switching (2025 <-> 2026), keeps frozen 2026 isolated from editable 2025, and preserves yearless reports in selected year ([R3-P1-2])', async () => {
     render(<App />);
+
+    // Default year is 2026; upload 2026 M2 and freeze 2026 first
+    const m2_2026 = await makeCustomWorkbookFile({
+      filename: '2026-林远航-2月.xlsx',
+      periodHeader: '2026年2月工作考评表',
+      employeeName: '林远航',
+      entries: { 6: { content: '2026年2月新平台升级迭代 - 9', days: 9 } },
+    });
+    fireEvent.change(screen.getByLabelText('批量选择月度考评表 .xlsx 文件'), {
+      target: { files: [m2_2026] },
+    });
+    await waitFor(() => {
+      expect(screen.getByText('林远航 · 2026 年度')).toBeTruthy();
+    });
+    await completeThreeStageFreeze();
+    await waitFor(() => {
+      expect(screen.getByText(/2026 年度（已传 1 个月，共 9 天）/)).toBeTruthy();
+      expect(screen.getByText('已冻结')).toBeTruthy();
+    });
+
+    // Switch top-bar year dropdown to 2025 -> clean editable 12 slots displaying 2025 年度 at 0 files!
+    switchSummaryYear(2025);
+    await waitFor(() => {
+      const landing = screen.getByRole('main', { name: '上传月度工作总结' });
+      expect(within(landing).getByText('2025 年度')).toBeTruthy();
+      expect(within(landing).getByText('已上传 0 / 12 个月')).toBeTruthy();
+    });
 
     const m1_2025 = await makeCustomWorkbookFile({
       filename: '2025-林远航-1月.xlsx',
@@ -1211,37 +1258,20 @@ describe('Interactive Single-Page Workbench Flows', () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByText('林远航 · 2025 年度')).toBeTruthy();
-      expect(screen.getByText('已上传 2 / 12 个月（尚缺 10 个月）')).toBeTruthy();
-    });
-
-    const m2_2026 = await makeCustomWorkbookFile({
-      filename: '2026-林远航-2月.xlsx',
-      periodHeader: '2026年2月工作考评表',
-      employeeName: '林远航',
-      entries: { 6: { content: '2026年2月新平台升级迭代 - 9', days: 9 } },
-    });
-
-    fireEvent.change(screen.getByLabelText('批量选择月度考评表 .xlsx 文件'), {
-      target: { files: [m2_2026] },
-    });
-
-    await waitFor(() => {
       const landing = screen.getByRole('main', { name: '上传月度工作总结' });
-      expect(within(landing).getByText('林远航 · 2026 年度')).toBeTruthy();
-      expect(within(landing).getByText('已上传 1 / 12 个月（尚缺 11 个月）')).toBeTruthy();
+      expect(within(landing).getByText('林远航 · 2025 年度')).toBeTruthy();
+      expect(within(landing).getByText('已上传 2 / 12 个月（尚缺 10 个月）')).toBeTruthy();
     });
 
-    // Freeze 2026 partition
-    await completeThreeStageFreeze();
+    // Switch back to 2026 -> 2026 is STILL frozen with 9 days
+    switchSummaryYear(2026);
     await waitFor(() => {
       expect(screen.getByText(/2026 年度（已传 1 个月，共 9 天）/)).toBeTruthy();
+      expect(screen.getByText('已冻结')).toBeTruthy();
     });
 
-    // Switch back to 2025 partition (still on landing) and freeze it -> verify both 2025 months preserved!
-    const partitionSwitcher = screen.getByLabelText('切换人员与年度工作区') as HTMLSelectElement;
-    fireEvent.change(partitionSwitcher, { target: { value: '林远航::2025' } });
-
+    // Switch back to 2025 -> still editable 2/12 months, then freeze 2025 -> both 2025 months preserved!
+    switchSummaryYear(2025);
     await waitFor(() => {
       const landing = screen.getByRole('main', { name: '上传月度工作总结' });
       expect(within(landing).getByText('林远航 · 2025 年度')).toBeTruthy();
@@ -1679,9 +1709,9 @@ describe('Interactive Single-Page Workbench Flows', () => {
     expect(within(card2).getByRole('button', { name: /确认采用/ })).toBeTruthy();
   });
 
-  it('[P2 #1-B] scopes arbitration confirmations per partition with zero cross-person leakage and preserves confirmation across A -> B -> A switches', async () => {
-    const fileAlice = await makeCustomWorkbookFile({
-      filename: '林远航-4月.xlsx',
+  it('[P2 #1-B] scopes arbitration confirmations per year with zero cross-year leakage and preserves confirmation across 2026 -> 2025 -> 2026 switches', async () => {
+    const file2026 = await makeCustomWorkbookFile({
+      filename: '2026-林远航-4月.xlsx',
       periodHeader: '2026年4月工作考评表',
       employeeName: '林远航',
       entries: {
@@ -1691,67 +1721,55 @@ describe('Interactive Single-Page Workbench Flows', () => {
         },
       },
     });
-    const fileBob = await makeCustomWorkbookFile({
-      filename: '周明轩-4月.xlsx',
-      periodHeader: '2026年4月工作考评表',
-      employeeName: '周明轩',
+    const file2025 = await makeCustomWorkbookFile({
+      filename: '2025-林远航-4月.xlsx',
+      periodHeader: '2025年4月工作考评表',
+      employeeName: '林远航',
       entries: {
         6: {
           content: '(1) 平台日常巡检维护 - 6\n(2) 接口数据核验 - 4',
-          days: 6, // same arb-hours-m04-cat6!
+          days: 6, // same arb-hours-m04-cat6 in 2025!
         },
       },
     });
 
     render(<App />);
 
-    // Upload Person A + Person B on landing before freezing
-    fireEvent.change(screen.getByLabelText('批量选择月度考评表 .xlsx 文件'), {
-      target: { files: [fileAlice, fileBob] },
-    });
-
-    const switcher = (await screen.findByLabelText('切换人员与年度工作区')) as HTMLSelectElement;
-    // Switch to Person A on landing, freeze Person A & confirm Person A's conflict
-    fireEvent.change(switcher, { target: { value: '林远航::2026' } });
-    await waitFor(() => {
-      const landing = screen.getByRole('main', { name: '上传月度工作总结' });
-      expect(within(landing).getByText('林远航 · 2026 年度')).toBeTruthy();
-    });
-    await completeThreeStageFreeze();
-
-    const checkPanelA = await screen.findByLabelText('数据核对栏');
-    const cardA = within(checkPanelA).getByTestId('arb-item-arb-hours-m04-cat6');
-    fireEvent.click(within(cardA).getByRole('button', { name: /确认采用/ }));
+    // Upload & freeze 2026 年度, then confirm 2026's conflict
+    await uploadOnLandingAndEnter([file2026]);
+    const checkPanel2026 = await screen.findByLabelText('数据核对栏');
+    const card2026 = within(checkPanel2026).getByTestId('arb-item-arb-hours-m04-cat6');
+    fireEvent.click(within(card2026).getByRole('button', { name: /确认采用/ }));
 
     await waitFor(() => {
       expect(screen.queryByLabelText('数据核对栏')).toBeNull();
       expect(screen.getByRole('button', { name: /数据核对/ }).textContent).toContain('已对齐');
     });
 
-    // Switch to Person B (still on landing) -> freeze Person B -> Person B's conflict MUST be unconfirmed!
-    fireEvent.change(switcher, { target: { value: '周明轩::2026' } });
+    // Switch to 2025 年度 -> upload & freeze 2025 -> 2025's conflict MUST be unconfirmed!
+    switchSummaryYear(2025);
     await waitFor(() => {
       const landing = screen.getByRole('main', { name: '上传月度工作总结' });
-      expect(within(landing).getByText('周明轩 · 2026 年度')).toBeTruthy();
+      expect(within(landing).getByText('2025 年度')).toBeTruthy();
     });
-    await completeThreeStageFreeze();
+    await uploadOnLandingAndEnter([file2025]);
 
+    const yearSwitcher = screen.getByLabelText('切换汇总年度') as HTMLSelectElement;
     await waitFor(() => {
-      expect(switcher.value).toBe('周明轩::2026');
-      const checkPanelB = screen.getByLabelText('数据核对栏');
-      const cardB = within(checkPanelB).getByTestId('arb-item-arb-hours-m04-cat6');
-      expect(within(cardB).getByRole('button', { name: /确认采用/ })).toBeTruthy();
+      expect(yearSwitcher.value).toBe('2025');
+      const checkPanel2025 = screen.getByLabelText('数据核对栏');
+      const card2025 = within(checkPanel2025).getByTestId('arb-item-arb-hours-m04-cat6');
+      expect(within(card2025).getByRole('button', { name: /确认采用/ })).toBeTruthy();
       const toolbar = screen.getByRole('toolbar', { name: '工作台操作栏' });
       expect(within(toolbar).getByRole('button', { name: /收起数据核对/ }).textContent).toContain(
         '1',
       );
     });
 
-    // Switch back to Person A -> Person A's confirmation MUST still be preserved (NOT wiped!)
-    fireEvent.change(switcher, { target: { value: '林远航::2026' } });
-
+    // Switch back to 2026 -> 2026's confirmation MUST still be preserved (NOT wiped!)
+    switchSummaryYear(2026);
     await waitFor(() => {
-      expect(switcher.value).toBe('林远航::2026');
+      expect(yearSwitcher.value).toBe('2026');
       expect(screen.queryByLabelText('数据核对栏')).toBeNull();
       const toolbar = screen.getByRole('toolbar', { name: '工作台操作栏' });
       expect(within(toolbar).getByRole('button', { name: /数据核对/ }).textContent).toContain(
@@ -1759,10 +1777,10 @@ describe('Interactive Single-Page Workbench Flows', () => {
       );
     });
 
-    // Switch back to Person B -> Person B is still unconfirmed
-    fireEvent.change(switcher, { target: { value: '周明轩::2026' } });
+    // Switch back to 2025 -> 2025 is still unconfirmed
+    switchSummaryYear(2025);
     await waitFor(() => {
-      expect(switcher.value).toBe('周明轩::2026');
+      expect(yearSwitcher.value).toBe('2025');
       expect(screen.getByLabelText('数据核对栏')).toBeTruthy();
       const toolbar = screen.getByRole('toolbar', { name: '工作台操作栏' });
       expect(within(toolbar).getByRole('button', { name: /收起数据核对/ }).textContent).toContain(
@@ -1908,59 +1926,66 @@ describe('Interactive Single-Page Workbench Flows', () => {
     );
   });
 
-  it('[P1 #3 E2E] remounts AssessmentWordView and clears uncommitted inline draft when switching partition dropdown from Person A to Person B', async () => {
-    const fileAlice = await makeCustomWorkbookFile({
-      filename: '林远航-1月.xlsx',
+  it('[P1 #3 E2E] remounts AssessmentWordView and clears uncommitted inline draft when switching summary year dropdown from 2026 to 2025', async () => {
+    const file2026 = await makeCustomWorkbookFile({
+      filename: '2026-林远航-1月.xlsx',
       periodHeader: '2026年1月工作考评表',
       employeeName: '林远航',
       entries: {
         1: { content: '【24工业MEMS】高温寿命试验 - 14', days: 14 },
       },
     });
-    const fileBob = await makeCustomWorkbookFile({
-      filename: '周明轩-1月.xlsx',
-      periodHeader: '2026年1月工作考评表',
-      employeeName: '周明轩',
+    const file2025 = await makeCustomWorkbookFile({
+      filename: '2025-林远航-1月.xlsx',
+      periodHeader: '2025年1月工作考评表',
+      employeeName: '林远航',
       entries: {
         7: { content: '《工业总线一致性规范》草案起草 - 16', days: 16 },
       },
     });
 
     render(<App />);
-    await uploadOnLandingAndEnter([fileAlice, fileBob]);
-
-    // Person B is now frozen; switch to Person A (still on landing) and freeze Person A too
-    const switcher = (await screen.findByLabelText('切换人员与年度工作区')) as HTMLSelectElement;
-    fireEvent.change(switcher, { target: { value: '林远航::2026' } });
+    await uploadOnLandingAndEnter([file2026]);
     await waitFor(() => {
-      expect(switcher.value).toBe('林远航::2026');
-      const landing = screen.getByRole('main', { name: '上传月度工作总结' });
-      expect(within(landing).getByText('林远航 · 2026 年度')).toBeTruthy();
+      expect(screen.getByText(/林远航 · 2026 年度（已传 1 个月，共 14 天）/)).toBeTruthy();
     });
-    await completeThreeStageFreeze();
 
+    // Switch to 2025, upload & freeze 2025 too
+    switchSummaryYear(2025);
+    await waitFor(() => {
+      const landing = screen.getByRole('main', { name: '上传月度工作总结' });
+      expect(within(landing).getByText('2025 年度')).toBeTruthy();
+    });
+    await uploadOnLandingAndEnter([file2025]);
+    await waitFor(() => {
+      expect(screen.getByText(/林远航 · 2025 年度（已传 1 个月，共 16 天）/)).toBeTruthy();
+    });
+
+    // Switch back to 2026
+    switchSummaryYear(2026);
     await waitFor(() => {
       expect(screen.getByText(/林远航 · 2026 年度（已传 1 个月，共 14 天）/)).toBeTruthy();
     });
 
     const paperBeforeSwitch = screen.getByLabelText('仪综所年度考核表正文');
 
-    // Start editing selfEvaluation on Person A WITHOUT clicking 完成修改
-    const uncommittedDraft = '林远航未提交的自我评价草稿，绝对不可写入周明轩。';
+    // Start editing selfEvaluation on 2026 WITHOUT clicking 完成修改
+    const uncommittedDraft = '2026年度未提交的自我评价草稿，绝对不可写入2025年度。';
     fireEvent.click(screen.getByTitle('点击编辑「自我评价」'));
     const editor = screen.getByLabelText(/编辑：自我评价/) as HTMLTextAreaElement;
     fireEvent.change(editor, { target: { value: uncommittedDraft } });
     expect(editor.value).toBe(uncommittedDraft);
 
-    // Switch top-bar partition dropdown to Person B without saving the draft
-    fireEvent.change(switcher, { target: { value: '周明轩::2026' } });
+    // Switch top-bar year dropdown to 2025 without saving the draft
+    switchSummaryYear(2025);
 
+    const yearSwitcher = screen.getByLabelText('切换汇总年度') as HTMLSelectElement;
     await waitFor(() => {
-      expect(switcher.value).toBe('周明轩::2026');
-      expect(screen.getByText(/周明轩 · 2026 年度（已传 1 个月，共 16 天）/)).toBeTruthy();
+      expect(yearSwitcher.value).toBe('2025');
+      expect(screen.getByText(/林远航 · 2025 年度（已传 1 个月，共 16 天）/)).toBeTruthy();
     });
 
-    // Uncommitted draft editor MUST be closed, NOT leaked into Person B, and AssessmentWordView MUST have remounted via key
+    // Uncommitted draft editor MUST be closed, NOT leaked into 2025, and AssessmentWordView MUST have remounted via key
     expect(screen.queryByLabelText(/编辑：自我评价/)).toBeNull();
     const paperAfterSwitch = screen.getByLabelText('仪综所年度考核表正文');
     expect(paperAfterSwitch).not.toBe(paperBeforeSwitch);
@@ -1968,53 +1993,47 @@ describe('Interactive Single-Page Workbench Flows', () => {
     expect(document.body.textContent).not.toContain(uncommittedDraft);
   });
 
-  it('[Audit P1-1] prompts confirmation instead of silently overwriting yearless active Month 1 when uploading different-hash explicit 2025 Month 1, and cleanly promotes partition to 2025 on confirm', async () => {
-    const m1Yearless = await makeCustomWorkbookFile({
-      filename: '草稿1月.xlsx',
-      periodHeader: '传感与仪器中心员工月工作考评表',
-      employeeName: '陈实',
+  it('[PR #3 #2 E2E] extracts employeeName from 2026年陈实-7月.xlsx (blank A2, Sheet1) to lock owner and rejects 2026年王明-8月.xlsx via modal without merging into 王明', async () => {
+    const fileChenBlankA2 = await makeCustomWorkbookFile({
+      filename: '2026年陈实-7月.xlsx',
+      periodHeader: '2026年7月工作考评表',
+      employeeName: '',
+      sheetName: 'Sheet1',
+      omitA2Name: true,
       entries: {
-        1: { content: '【旧版本课题】未标明年度的一月记录 - 10', days: 10 },
+        1: { content: '【24工业MEMS】七月可靠性联调测试 - 11', days: 11 },
       },
     });
-    const m1Explicit2025 = await makeCustomWorkbookFile({
-      filename: '2025年1月.xlsx',
-      periodHeader: '2025年1月工作考评表',
-      employeeName: '陈实',
+    const fileWang = await makeCustomWorkbookFile({
+      filename: '2026年王明-8月.xlsx',
+      periodHeader: '2026年8月工作考评表',
+      employeeName: '王明',
       entries: {
-        1: { content: '【2025新课题】明确2025年度一月替换记录 - 15', days: 15 },
+        6: { content: '【他人平台】王明八月平台运维 - 15', days: 15 },
       },
     });
 
     render(<App />);
-
-    uploadViaSlot(1, m1Yearless);
-    await waitFor(() => {
-      expect(screen.getByText('陈实 · 2026 年度')).toBeTruthy();
-      expect(screen.getByLabelText(/1 月已上传.*10 天/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('批量选择月度考评表 .xlsx 文件'), {
+      target: { files: [fileChenBlankA2, fileWang] },
     });
 
-    // Uploading a different-hash explicit-2025 Month 1 MUST trigger replacement modal (NO silent overwrite!)
-    uploadViaSlot(1, m1Explicit2025);
+    const rejectModal = await screen.findByRole('dialog');
+    expect(rejectModal.textContent).toContain('以下月报因人员或年度不符已被拦截');
+    expect(rejectModal.textContent).toContain('2026年王明-8月');
+    expect(rejectModal.textContent).toContain('王明');
+    expect(rejectModal.textContent).toContain('陈实');
+    fireEvent.click(within(rejectModal).getByRole('button', { name: '我知道了' }));
 
-    const dialog = await screen.findByRole('dialog');
-    expect(dialog.textContent).toContain('确认替换已有月份文件');
-    expect(dialog.textContent).toContain('1 月已存在「陈实-1月」');
-    // Original Month 1 must still be intact before confirmation
-    expect(screen.getByLabelText(/1 月已上传.*10 天/)).toBeTruthy();
-
-    fireEvent.click(within(dialog).getByRole('button', { name: '确认替换' }));
-
-    await waitFor(() => {
-      expect(screen.queryByRole('dialog')).toBeNull();
-      expect(screen.getByText('陈实 · 2025 年度')).toBeTruthy();
-      expect(screen.getByLabelText(/1 月已上传.*15 天/)).toBeTruthy();
-    });
-    expect(screen.queryByRole('alert')).toBeNull();
+    // Only 陈实-7月 is ingested; 王明 is NEVER merged in!
+    expect(screen.getByText('陈实 · 2026 年度')).toBeTruthy();
+    expect(screen.getByText('陈实-7月')).toBeTruthy();
+    expect(screen.getByText('已上传 1 / 12 个月（尚缺 11 个月）')).toBeTruthy();
+    expect(screen.queryByText(/王明/)).toBeNull();
     expect(screen.queryByLabelText('切换人员与年度工作区')).toBeNull();
   });
 
-  it('[Audit P1-2] aligns in-batch same-month conflict fallbackYear so confirming an explicit 2025 replacement over a yearless first file succeeds under 2025 without year-mismatch error', async () => {
+  it('[PR #3 #1 E2E] rejects cross-year and cross-person files in mixed 2026 batch without silent overwrite, and prompts clean replacement in selected 2025 batch', async () => {
     const m1Yearless = await makeCustomWorkbookFile({
       filename: '陈实-1月.xlsx',
       periodHeader: '传感与仪器中心员工月工作考评表',
@@ -2031,19 +2050,57 @@ describe('Interactive Single-Page Workbench Flows', () => {
         1: { content: '【2025一月】显式2025替换版本 - 14', days: 14 },
       },
     });
+    const m2Wang2026 = await makeCustomWorkbookFile({
+      filename: '2026-王明-2月.xlsx',
+      periodHeader: '2026年2月工作考评表',
+      employeeName: '王明',
+      entries: {
+        6: { content: '【王明二月】非本人记录 - 12', days: 12 },
+      },
+    });
 
     render(<App />);
+
+    // Part A: In default selected 2026 年度, upload [陈实-1月(no year), 2025-陈实-1月, 2026-王明-2月]
+    fireEvent.change(screen.getByLabelText('批量选择月度考评表 .xlsx 文件'), {
+      target: { files: [m1Yearless, m1Explicit2025, m2Wang2026] },
+    });
+
+    const rejectModal = await screen.findByRole('dialog');
+    expect(rejectModal.textContent).toContain('以下月报因人员或年度不符已被拦截');
+    // 2025-陈实-1月 rejected for year mismatch (2025 != 2026)
+    expect(rejectModal.textContent).toContain('2025-陈实-1月');
+    expect(rejectModal.textContent).toContain('2025 年度月报');
+    expect(rejectModal.textContent).toContain('2026 年度不符');
+    // 2026-王明-2月 rejected for person mismatch (王明 != 陈实)
+    expect(rejectModal.textContent).toContain('2026-王明-2月');
+    expect(rejectModal.textContent).toContain('王明');
+    expect(rejectModal.textContent).toContain('陈实');
+    fireEvent.click(within(rejectModal).getByRole('button', { name: '我知道了' }));
+
+    // 陈实-1月 loaded cleanly into 2026 年度 with 9 days (NOT silently overwritten by 2025-陈实-1月!)
+    expect(screen.getByText('陈实 · 2026 年度')).toBeTruthy();
+    expect(screen.getByLabelText(/1 月已上传.*9 天/)).toBeTruthy();
+    expect(screen.getByText('已上传 1 / 12 个月（尚缺 11 个月）')).toBeTruthy();
+    expect(screen.queryByLabelText('切换人员与年度工作区')).toBeNull();
+
+    // Part B: Switch explicitly to 2025 年度 and batch-upload [陈实-1月(no year), 2025-陈实-1月] -> clean replacement confirmation!
+    switchSummaryYear(2025);
+    await waitFor(() => {
+      const landing = screen.getByRole('main', { name: '上传月度工作总结' });
+      expect(within(landing).getByText('2025 年度')).toBeTruthy();
+    });
 
     fireEvent.change(screen.getByLabelText('批量选择月度考评表 .xlsx 文件'), {
       target: { files: [m1Yearless, m1Explicit2025] },
     });
 
-    const dialog = await screen.findByRole('dialog');
-    expect(dialog.textContent).toContain('确认替换已有月份文件');
+    const replaceDialog = await screen.findByRole('dialog');
+    expect(replaceDialog.textContent).toContain('确认替换已有月份文件');
     expect(screen.getByText('陈实 · 2025 年度')).toBeTruthy();
     expect(screen.getByLabelText(/1 月已上传.*9 天/)).toBeTruthy();
 
-    fireEvent.click(within(dialog).getByRole('button', { name: '确认替换' }));
+    fireEvent.click(within(replaceDialog).getByRole('button', { name: '确认替换' }));
 
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).toBeNull();
@@ -2051,10 +2108,205 @@ describe('Interactive Single-Page Workbench Flows', () => {
       expect(screen.getByLabelText(/1 月已上传.*14 天/)).toBeTruthy();
     });
     expect(screen.queryByRole('alert')).toBeNull();
-    expect(screen.queryByLabelText('切换人员与年度工作区')).toBeNull();
   });
 
-  it('[Audit P2-3] preserves unfrozen non-2026 partition year and never clobbers a separate frozen 2026 partition when removing the sole explicit-year file', async () => {
+  it('[PR #3 #3 E2E] cancels stale Month 1 replacement safely on cross-tab ACCOUNT_UPDATED when Month 1 changed or workspace vanished and NEVER overwrites remote file or another year', async () => {
+    installInMemoryIndexedDb();
+    const origBC = globalThis.BroadcastChannel;
+    const listeners = new Set<(ev: MessageEvent) => void>();
+    class MockBC {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      private handler = (ev: MessageEvent) => this.onmessage?.(ev);
+      constructor(_name: string) {
+        listeners.add(this.handler);
+      }
+      postMessage(data: unknown) {
+        for (const fn of listeners) {
+          fn(new MessageEvent('message', { data }));
+        }
+      }
+      close() {
+        listeners.delete(this.handler);
+      }
+    }
+    Object.defineProperty(globalThis, 'BroadcastChannel', {
+      configurable: true,
+      writable: true,
+      value: MockBC,
+    });
+
+    try {
+      const m1Initial = await makeCustomWorkbookFile({
+        filename: '陈实-1月.xlsx',
+        periodHeader: '2026年1月工作考评表',
+        employeeName: '陈实',
+        entries: { 1: { content: '【初版一月】本地原版 - 10', days: 10 } },
+      });
+      const m1LocalCandidate = await makeCustomWorkbookFile({
+        filename: '陈实-1月.xlsx',
+        periodHeader: '2026年1月工作考评表',
+        employeeName: '陈实',
+        entries: { 1: { content: '【本地待替换】新候选项 - 14', days: 14 } },
+      });
+      const m1RemoteTabInput = await buildMonthlyWorkbookFromOnlineDraft({
+        year: 2026,
+        month: 1,
+        employeeName: '陈实',
+        entries: { 1: { content: '【远端标签页已修改】不可被覆盖 - 20', days: 20 } },
+      });
+      const remote2026Pipeline = await runAnnualSynthesisPipeline({
+        monthlyFiles: [m1RemoteTabInput],
+      });
+
+      const m1Year2025Input = await buildMonthlyWorkbookFromOnlineDraft({
+        year: 2025,
+        month: 1,
+        employeeName: '陈实',
+        entries: { 1: { content: '【2025年度独立月报】绝对不可被2026替换弹窗串写 - 17', days: 17 } },
+      });
+      const remote2025Pipeline = await runAnnualSynthesisPipeline({
+        monthlyFiles: [m1Year2025Input],
+      });
+
+      render(<App />);
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Upload M1 (10 days) and wait for auto-save to settle
+      uploadViaSlot(1, m1Initial);
+      await waitFor(() => {
+        expect(screen.getByLabelText(/1 月已上传.*10 天/)).toBeTruthy();
+      });
+      await new Promise((r) => setTimeout(r, 240));
+
+      // Trigger replacement modal for Month 1 (expectedExistingHash = hash of 10-day file)
+      uploadViaSlot(1, m1LocalCandidate);
+      const modal1 = await screen.findByRole('dialog');
+      expect(modal1.textContent).toContain('确认替换已有月份文件');
+
+      // Subcase 1: Another tab modifies Month 1 to 20-day version and broadcasts ACCOUNT_UPDATED
+      const remoteChangedTs = Date.now() + 5000;
+      const remoteModifiedState: PersistedAccountState = {
+        schemaVersion: 1,
+        accountScope: 'local-offline',
+        selectedYear: 2026,
+        activePartitionKey: 'year:2026',
+        partitionsByKey: {
+          'year:2026': {
+            key: 'year:2026',
+            label: '陈实 · 2026 年度',
+            employeeName: '陈实',
+            year: 2026,
+            yearLocked: true,
+            isFrozen: false,
+            seedReports: [],
+            monthlyFiles: [m1RemoteTabInput],
+            filesByMonth: { 1: m1RemoteTabInput },
+            priorFileName: null,
+            priorBuffer: null,
+            priorBaseline: null,
+            meta: remote2026Pipeline.resolvedMeta,
+            bundle: remote2026Pipeline.bundle,
+            baseDisambiguation: remote2026Pipeline.disambiguation,
+            disambiguation: remote2026Pipeline.disambiguation,
+            selectedOptions: {},
+            confirmedArbitrations: {},
+            userDisambigPatches: [],
+            llmDisambigPatch: null,
+            llmSynthPatch: null,
+            docFieldOverrides: {},
+            segmentOverrides: {},
+            draftsByMonth: {},
+            ledger: remote2026Pipeline.ledger,
+            updatedAt: remoteChangedTs,
+          },
+        },
+        updatedAt: remoteChangedTs,
+      };
+      await saveAccountWorkspaceState(remoteModifiedState);
+
+      const remoteChannel = new MockBC('itei_annual_account_sync_v1');
+      remoteChannel.postMessage({
+        type: 'ACCOUNT_UPDATED',
+        accountScope: 'local-offline',
+        updatedAt: remoteChangedTs,
+        senderId: 'other-tab-pr3-3',
+      });
+
+      // Stale replacement modal MUST be invalidated automatically and remote 20-day file MUST stay intact!
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).toBeNull();
+        expect(screen.getByLabelText(/1 月已上传.*20 天/)).toBeTruthy();
+        expect(screen.getByText(/本次替换已取消/)).toBeTruthy();
+      });
+
+      // Subcase 2: Open replacement modal again on 2026 M1, then another tab deletes 2026 leaving ONLY 2025!
+      uploadViaSlot(1, m1LocalCandidate);
+      const modal2 = await screen.findByRole('dialog');
+      expect(modal2.textContent).toContain('确认替换已有月份文件');
+
+      const remoteDeleted2026Ts = remoteChangedTs + 5000;
+      const remoteOnly2025State: PersistedAccountState = {
+        schemaVersion: 1,
+        accountScope: 'local-offline',
+        selectedYear: 2025,
+        activePartitionKey: 'year:2025',
+        partitionsByKey: {
+          'year:2025': {
+            key: 'year:2025',
+            label: '陈实 · 2025 年度',
+            employeeName: '陈实',
+            year: 2025,
+            yearLocked: true,
+            isFrozen: false,
+            seedReports: [],
+            monthlyFiles: [m1Year2025Input],
+            filesByMonth: { 1: m1Year2025Input },
+            priorFileName: null,
+            priorBuffer: null,
+            priorBaseline: null,
+            meta: remote2025Pipeline.resolvedMeta,
+            bundle: remote2025Pipeline.bundle,
+            baseDisambiguation: remote2025Pipeline.disambiguation,
+            disambiguation: remote2025Pipeline.disambiguation,
+            selectedOptions: {},
+            confirmedArbitrations: {},
+            userDisambigPatches: [],
+            llmDisambigPatch: null,
+            llmSynthPatch: null,
+            docFieldOverrides: {},
+            segmentOverrides: {},
+            draftsByMonth: {},
+            ledger: remote2025Pipeline.ledger,
+            updatedAt: remoteDeleted2026Ts,
+          },
+        },
+        updatedAt: remoteDeleted2026Ts,
+      };
+      await saveAccountWorkspaceState(remoteOnly2025State);
+
+      remoteChannel.postMessage({
+        type: 'ACCOUNT_UPDATED',
+        accountScope: 'local-offline',
+        updatedAt: remoteDeleted2026Ts,
+        senderId: 'other-tab-pr3-3',
+      });
+
+      // Modal MUST cancel safely and NEVER fall back to overwriting 2025's 17-day Month 1!
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).toBeNull();
+        expect(screen.getByText('陈实 · 2025 年度')).toBeTruthy();
+        expect(screen.getByLabelText(/1 月已上传.*17 天/)).toBeTruthy();
+      });
+    } finally {
+      Object.defineProperty(globalThis, 'BroadcastChannel', {
+        configurable: true,
+        writable: true,
+        value: origBC,
+      });
+    }
+  });
+
+  it('[PR #3 #4 E2E] keeps 2025 workspace locked to 2025 after deleting sole explicit-2025 file and later uploading yearless M3, without touching frozen 2026', async () => {
     const m1_2025 = await makeCustomWorkbookFile({
       filename: '2025-林远航-1月.xlsx',
       periodHeader: '2025年1月工作考评表',
@@ -2067,6 +2319,12 @@ describe('Interactive Single-Page Workbench Flows', () => {
       employeeName: '林远航',
       entries: { 3: { content: '【2025二月无年份记录】横向标定联调 - 11', days: 11 } },
     });
+    const m3_yearless = await makeCustomWorkbookFile({
+      filename: '林远航-3月.xlsx',
+      periodHeader: '3月工作考评表',
+      employeeName: '林远航',
+      entries: { 3: { content: '【2025三月无年份补传】样机稳定性复测 - 9', days: 9 } },
+    });
     const m1_2026 = await makeCustomWorkbookFile({
       filename: '2026-林远航-1月.xlsx',
       periodHeader: '2026年1月工作考评表',
@@ -2076,19 +2334,11 @@ describe('Interactive Single-Page Workbench Flows', () => {
 
     render(<App />);
 
-    // 1. Create unfrozen 林远航::2025 with explicit 2025 M1 + yearless M2
+    // 1. Freeze 2026 年度 first
     const batchInput = screen.getByLabelText('批量选择月度考评表 .xlsx 文件');
-    fireEvent.change(batchInput, { target: { files: [m1_2025, m2_yearless] } });
-    await waitFor(() => {
-      expect(screen.getByText('林远航 · 2025 年度')).toBeTruthy();
-      expect(screen.getByText('已上传 2 / 12 个月（尚缺 10 个月）')).toBeTruthy();
-    });
-
-    // 2. Create separate 林远航::2026 and freeze it
     fireEvent.change(batchInput, { target: { files: [m1_2026] } });
     await waitFor(() => {
-      const landing = screen.getByRole('main', { name: '上传月度工作总结' });
-      expect(within(landing).getByText('林远航 · 2026 年度')).toBeTruthy();
+      expect(screen.getByText('林远航 · 2026 年度')).toBeTruthy();
     });
     await completeThreeStageFreeze();
     await waitFor(() => {
@@ -2096,21 +2346,28 @@ describe('Interactive Single-Page Workbench Flows', () => {
       expect(screen.getByText('已冻结')).toBeTruthy();
     });
 
-    // 3. Switch back to unfrozen 林远航::2025 and remove its sole explicit-year file (Month 1)
-    const switcher = screen.getByLabelText('切换人员与年度工作区') as HTMLSelectElement;
-    fireEvent.change(switcher, { target: { value: '林远航::2025' } });
+    // 2. Switch to 2025 年度 and upload explicit 2025 M1 + yearless M2
+    switchSummaryYear(2025);
+    await waitFor(() => {
+      const landing = screen.getByRole('main', { name: '上传月度工作总结' });
+      expect(within(landing).getByText('2025 年度')).toBeTruthy();
+    });
+
+    fireEvent.change(screen.getByLabelText('批量选择月度考评表 .xlsx 文件'), {
+      target: { files: [m1_2025, m2_yearless] },
+    });
     await waitFor(() => {
       const landing = screen.getByRole('main', { name: '上传月度工作总结' });
       expect(within(landing).getByText('林远航 · 2025 年度')).toBeTruthy();
-      expect(screen.getByLabelText(/1 月已上传.*10 天/)).toBeTruthy();
+      expect(within(landing).getByText('已上传 2 / 12 个月（尚缺 10 个月）')).toBeTruthy();
     });
 
+    // 3. Delete sole explicit-2025 file (M1) via hover popover
     const m1Cell = screen.getByLabelText(/1 月已上传.*10 天/);
     fireEvent.mouseEnter(m1Cell.parentElement!);
     const tooltip = screen.getByRole('tooltip', { name: '1 月文件信息' });
     fireEvent.click(within(tooltip).getByRole('button', { name: /移除/ }));
 
-    // 4. 林远航::2025 MUST stay at 2025 with 1 month remaining (Month 2, 11 days)
     await waitFor(() => {
       const landing = screen.getByRole('main', { name: '上传月度工作总结' });
       expect(within(landing).getByText('林远航 · 2025 年度')).toBeTruthy();
@@ -2119,12 +2376,18 @@ describe('Interactive Single-Page Workbench Flows', () => {
       expect(screen.getByRole('button', { name: /^1 月未上传/ })).toBeTruthy();
     });
 
-    // 5. Frozen 林远航::2026 MUST still exist untouched and remain frozen!
-    const switcherAfter = screen.getByLabelText('切换人员与年度工作区') as HTMLSelectElement;
-    expect(Array.from(switcherAfter.options).map((o) => o.value)).toContain('林远航::2026');
-    expect(Array.from(switcherAfter.options).map((o) => o.value)).toContain('林远航::2025');
+    // 4. Later upload yearless M3 -> MUST stay permanently 2025 年度 (M2 + M3 = 20 days), NEVER drift to 2026!
+    uploadViaSlot(3, m3_yearless);
+    await waitFor(() => {
+      const landing = screen.getByRole('main', { name: '上传月度工作总结' });
+      expect(within(landing).getByText('林远航 · 2025 年度')).toBeTruthy();
+      expect(within(landing).getByText('已上传 2 / 12 个月（尚缺 10 个月）')).toBeTruthy();
+      expect(screen.getByLabelText(/^2 月已上传.*11 天/)).toBeTruthy();
+      expect(screen.getByLabelText(/^3 月已上传.*9 天/)).toBeTruthy();
+    });
 
-    fireEvent.change(switcherAfter, { target: { value: '林远航::2026' } });
+    // 5. Frozen 2026 年度 MUST remain untouched!
+    switchSummaryYear(2026);
     await waitFor(() => {
       expect(screen.getByText(/林远航 · 2026 年度（已传 1 个月，共 16 天）/)).toBeTruthy();
       expect(screen.getByText('已冻结')).toBeTruthy();
@@ -2132,7 +2395,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
     });
   });
 
-  it('[Audit P2-4] serializes mixed invalid-filename + duplicate-hash + same-month-conflict batch modals to one dialog at a time and dismisses strictly one per Escape', async () => {
+  it('[Audit P2-4] serializes mixed invalid-filename + cross-year/person rejection + duplicate-hash + same-month-conflict batch modals to one dialog at a time and dismisses strictly one per Escape', async () => {
     const m1Initial = await makeCustomWorkbookFile({
       filename: '林远航-1月.xlsx',
       periodHeader: '2026年1月工作考评表',
@@ -2151,6 +2414,12 @@ describe('Interactive Single-Page Workbench Flows', () => {
       employeeName: '林远航',
       entries: { 1: { content: '【新版一月】不同内容冲突版本 - 14', days: 14 } },
     });
+    const m3WrongPerson = await makeCustomWorkbookFile({
+      filename: '周明轩-3月.xlsx',
+      periodHeader: '2026年3月工作考评表',
+      employeeName: '周明轩',
+      entries: { 6: { content: '【非本人三月】应被拦截 - 12', days: 12 } },
+    });
     const badFile = new File([new Uint8Array([80, 75, 3, 4])], '草稿.xlsx', {
       type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     });
@@ -2163,9 +2432,9 @@ describe('Interactive Single-Page Workbench Flows', () => {
       expect(screen.getByLabelText(/1 月已上传.*10 天/)).toBeTruthy();
     });
 
-    // Mixed batch: invalid filename + valid M2 (completion signal) + duplicate-hash M1 + different-hash conflicting M1
+    // Mixed batch: invalid filename + cross-person rejection + valid M2 + duplicate-hash M1 + different-hash conflicting M1
     fireEvent.change(batchInput, {
-      target: { files: [badFile, m2Valid, m1Initial, m1Conflict] },
+      target: { files: [badFile, m3WrongPerson, m2Valid, m1Initial, m1Conflict] },
     });
 
     // Wait until the valid M2 has finished ingesting & flushBatchModals() has populated all queues
@@ -2173,13 +2442,22 @@ describe('Interactive Single-Page Workbench Flows', () => {
       expect(screen.getByText('林远航-2月')).toBeTruthy();
     });
 
-    // Strictly ONE dialog & ONE backdrop mounted at a time: invalid-filename modal first
+    // 1. Strictly ONE dialog mounted at a time: invalid-filename modal first
     expect(screen.getAllByRole('dialog')).toHaveLength(1);
     expect(document.querySelectorAll('.itei-modal-backdrop')).toHaveLength(1);
     expect(screen.getByRole('dialog').textContent).toContain('批量上传文件名不符合规范');
     expect(screen.getByRole('dialog').textContent).toContain('草稿.xlsx');
 
-    // First Escape dismisses ONLY invalid-filename modal, revealing duplicate-hash modal
+    // First Escape dismisses ONLY invalid-filename modal, revealing uploadRejections modal
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.getAllByRole('dialog')).toHaveLength(1);
+      expect(document.querySelectorAll('.itei-modal-backdrop')).toHaveLength(1);
+      expect(screen.getByRole('dialog').textContent).toContain('以下月报因人员或年度不符已被拦截');
+      expect(screen.getByRole('dialog').textContent).toContain('周明轩');
+    });
+
+    // Second Escape dismisses ONLY uploadRejections modal, revealing duplicate-hash modal
     fireEvent.keyDown(window, { key: 'Escape' });
     await waitFor(() => {
       expect(screen.getAllByRole('dialog')).toHaveLength(1);
@@ -2187,7 +2465,7 @@ describe('Interactive Single-Page Workbench Flows', () => {
       expect(screen.getByRole('dialog').textContent).toContain('检测到重复文件，已自动拦截');
     });
 
-    // Second Escape dismisses ONLY duplicate-hash modal, revealing month-replacement modal
+    // Third Escape dismisses ONLY duplicate-hash modal, revealing month-replacement modal
     fireEvent.keyDown(window, { key: 'Escape' });
     await waitFor(() => {
       expect(screen.getAllByRole('dialog')).toHaveLength(1);
@@ -2195,11 +2473,85 @@ describe('Interactive Single-Page Workbench Flows', () => {
       expect(screen.getByRole('dialog').textContent).toContain('确认替换已有月份文件');
     });
 
-    // Third Escape dismisses the replacement modal cleanly
+    // Fourth Escape dismisses the replacement modal cleanly
     fireEvent.keyDown(window, { key: 'Escape' });
     await waitFor(() => {
       expect(screen.queryAllByRole('dialog')).toHaveLength(0);
       expect(document.querySelectorAll('.itei-modal-backdrop')).toHaveLength(0);
     });
+  });
+
+  it('[Plan B] locks owner from authenticated real display name at 0 uploaded files, while deferring ASCII-only username to first valid report', async () => {
+    let viewerPayload: Record<string, unknown> = {
+      authenticated: true,
+      subject: 'user-chen',
+      username: 'chenshi',
+      name: '陈实',
+      role: 'member',
+    };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/annual/health')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            llmConfigured: false,
+            activeProvider: 'offline-deterministic',
+            viewer: viewerPayload,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+
+    const wangM1 = await makeCustomWorkbookFile({
+      filename: '王明-1月.xlsx',
+      periodHeader: '2026年1月工作考评表',
+      employeeName: '王明',
+      entries: { 1: { content: '【他人月报】王明一月记录 - 10', days: 10 } },
+    });
+    const chenM1 = await makeCustomWorkbookFile({
+      filename: '陈实-1月.xlsx',
+      periodHeader: '2026年1月工作考评表',
+      employeeName: '陈实',
+      entries: { 1: { content: '【本人月报】陈实一月记录 - 12', days: 12 } },
+    });
+
+    // Case 1: Real CJK viewer.name='陈实' immediately blocks 王明 even at 0 uploaded files
+    const first = render(<App />);
+    await waitFor(() => {
+      expect(screen.getByLabelText('当前已登录账号').textContent).toBe('陈实');
+    });
+
+    uploadViaSlot(1, wangM1);
+    const rejectDialog = await screen.findByRole('dialog');
+    expect(rejectDialog.textContent).toContain('以下月报因人员或年度不符已被拦截');
+    expect(rejectDialog.textContent).toContain('王明');
+    expect(rejectDialog.textContent).toContain('陈实');
+    fireEvent.click(within(rejectDialog).getByRole('button', { name: '我知道了' }));
+    expect(screen.getByText('已上传 0 / 12 个月')).toBeTruthy();
+    first.unmount();
+
+    // Case 2: ASCII username === name ('chenshi_dev') defers locking to first uploaded report
+    window.sessionStorage.clear();
+    viewerPayload = {
+      authenticated: true,
+      subject: 'user-ascii',
+      username: 'chenshi_dev',
+      name: 'chenshi_dev',
+      role: 'member',
+    };
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByLabelText('当前已登录账号').textContent).toBe('chenshi_dev');
+    });
+
+    uploadViaSlot(1, chenM1);
+    await waitFor(() => {
+      expect(screen.getByText('陈实 · 2026 年度')).toBeTruthy();
+      expect(screen.getByText('陈实-1月')).toBeTruthy();
+    });
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 });

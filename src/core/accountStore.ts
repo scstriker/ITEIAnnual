@@ -56,9 +56,16 @@ export interface PersistedPartitionRecord {
   updatedAt: number;
 }
 
+export const AVAILABLE_SUMMARY_YEARS = [2024, 2025, 2026, 2027] as const;
+
+export function yearKey(year: number): string {
+  return `year:${year}`;
+}
+
 export interface PersistedAccountState {
   schemaVersion: 1;
   accountScope: string;
+  selectedYear?: number;
   activePartitionKey: string | null;
   partitionsByKey: Record<string, PersistedPartitionRecord>;
   landingDraftsByMonth?: Record<number, PersistedMonthInlineDraft>;
@@ -337,6 +344,45 @@ function rehydratePartitionRecord(part: PersistedPartitionRecord): PersistedPart
   };
 }
 
+function isValidSummaryYear(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 2000 && value <= 2100;
+}
+
+function extractYearFromPartitionKey(partKey: string): number | null {
+  const canonicalMatch = partKey.match(/^year:(20\d{2})$/);
+  if (canonicalMatch) return Number(canonicalMatch[1]);
+  const suffixMatch = partKey.match(/::(20\d{2})$/);
+  if (suffixMatch) return Number(suffixMatch[1]);
+  const prefixMatch = partKey.match(/^(20\d{2})::/);
+  if (prefixMatch) return Number(prefixMatch[1]);
+  return null;
+}
+
+function shouldReplaceMigratedRecord(
+  existing: PersistedPartitionRecord,
+  existingIsCanonical: boolean,
+  candidate: PersistedPartitionRecord,
+  candidateIsCanonical: boolean,
+): boolean {
+  const existingFrozen = existing.isFrozen === true;
+  const candidateFrozen = candidate.isFrozen === true;
+  if (candidateFrozen !== existingFrozen) {
+    return candidateFrozen;
+  }
+  const existingUpdated =
+    typeof existing.updatedAt === 'number' && Number.isFinite(existing.updatedAt)
+      ? existing.updatedAt
+      : 0;
+  const candidateUpdated =
+    typeof candidate.updatedAt === 'number' && Number.isFinite(candidate.updatedAt)
+      ? candidate.updatedAt
+      : 0;
+  if (candidateUpdated !== existingUpdated) {
+    return candidateUpdated > existingUpdated;
+  }
+  return candidateIsCanonical && !existingIsCanonical;
+}
+
 function validateAndRehydrateAccountState(
   rawRecord: unknown,
   expectedAccountScope: string,
@@ -357,14 +403,60 @@ function validateAndRehydrateAccountState(
   }
 
   const partitionsByKey: Record<string, PersistedPartitionRecord> = {};
+  const canonicalSourceFlags: Record<string, boolean> = {};
+  const keyMigrationMap = new Map<string, string>();
+
   for (const [partKey, partVal] of Object.entries(state.partitionsByKey)) {
     if (!isSafeRecordKey(partKey) || !partVal || typeof partVal !== 'object') continue;
-    partitionsByKey[partKey] = rehydratePartitionRecord(partVal);
+    const rehydrated = rehydratePartitionRecord(partVal);
+    const resolvedYear = isValidSummaryYear(rehydrated.year)
+      ? rehydrated.year
+      : (extractYearFromPartitionKey(partKey) ?? 2026);
+    const canonicalKey = yearKey(resolvedYear);
+    const normalizedRecord: PersistedPartitionRecord = {
+      ...rehydrated,
+      key: canonicalKey,
+      year: resolvedYear,
+    };
+    const candidateIsCanonical = partKey === canonicalKey;
+    keyMigrationMap.set(partKey, canonicalKey);
+
+    const existing = partitionsByKey[canonicalKey];
+    if (
+      !existing ||
+      shouldReplaceMigratedRecord(
+        existing,
+        Boolean(canonicalSourceFlags[canonicalKey]),
+        normalizedRecord,
+        candidateIsCanonical,
+      )
+    ) {
+      partitionsByKey[canonicalKey] = normalizedRecord;
+      canonicalSourceFlags[canonicalKey] = candidateIsCanonical;
+    }
   }
 
+  let migratedActiveKey: string | null = null;
+  if (typeof state.activePartitionKey === 'string' && state.activePartitionKey.length > 0) {
+    const mapped = keyMigrationMap.get(state.activePartitionKey);
+    if (mapped) {
+      migratedActiveKey = mapped;
+    } else if (/^year:20\d{2}$/.test(state.activePartitionKey)) {
+      migratedActiveKey = state.activePartitionKey;
+    } else {
+      const parsedYr = extractYearFromPartitionKey(state.activePartitionKey);
+      migratedActiveKey = parsedYr !== null ? yearKey(parsedYr) : null;
+    }
+  }
+
+  const { selectedYear: rawSelectedYear, ...restState } = state;
+  const validSelectedYear = isValidSummaryYear(rawSelectedYear) ? rawSelectedYear : undefined;
+
   return {
-    ...state,
+    ...restState,
+    activePartitionKey: migratedActiveKey,
     partitionsByKey,
+    ...(validSelectedYear !== undefined ? { selectedYear: validSelectedYear } : {}),
   };
 }
 

@@ -56,6 +56,7 @@ function getNormalizedDisplayName(
 
 export interface EmptyImportLandingProps {
   isProcessing: boolean;
+  selectedYear?: number;
   bundle?: IngestionBundle | null;
   ledger?: CanonicalAnnualLedger | null;
   onUploadMonthly: (files: MonthlyFileInput[], guardToken?: string) => void;
@@ -70,6 +71,7 @@ export interface EmptyImportLandingProps {
 export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element {
   const {
     isProcessing,
+    selectedYear,
     bundle,
     ledger,
     onUploadMonthly,
@@ -186,10 +188,19 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
   const displayEmployeeName = !isPlaceholderEmployeeName(rawEmployeeName)
     ? rawEmployeeName.trim()
     : '';
-  const displayYear = ledger?.meta.year || bundle?.year || 2026;
+  const displayYear = selectedYear ?? ledger?.meta.year ?? bundle?.year ?? 2026;
   const calendarWhoTitle = displayEmployeeName
     ? `${displayEmployeeName} · ${displayYear} 年度`
     : `${displayYear} 年度`;
+
+  const [prevDisplayYear, setPrevDisplayYear] = useState<number>(displayYear);
+  if (prevDisplayYear !== displayYear) {
+    setPrevDisplayYear(displayYear);
+    setConfirmStage(null);
+    setIsBatchGuideOpen(false);
+    setHoveredMonth(null);
+    setInvalidBatchFilenames([]);
+  }
 
   const missingSummaryShort =
     missingMonths.length <= 4

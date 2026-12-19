@@ -11,22 +11,22 @@ import {
 } from '@tabler/icons-react';
 import iteiLogoUrl from '../../design/itei/assets/Logo/itei-logo.png';
 import type { CanonicalAnnualLedger } from '../core/contract';
+import { AVAILABLE_SUMMARY_YEARS } from '../core/accountStore';
 import { formatDaysValue } from './labels';
+
+export { AVAILABLE_SUMMARY_YEARS };
 
 export type CanvasView = 'word' | 'excel' | 'pptx';
 
 export type WorkspaceSaveStatus = 'idle' | 'saving' | 'saved' | 'failed';
 
-export interface PartitionOptionItem {
-  key: string;
-  label: string;
-}
-
 export interface AppHeaderViewer {
   authenticated?: boolean;
   subject?: string;
+  username?: string;
   name?: string;
   email?: string;
+  role?: string;
 }
 
 export interface AppHeaderProps {
@@ -44,9 +44,9 @@ export interface AppHeaderProps {
   onExportPptx: () => Promise<void>;
   onExportAllZip: () => Promise<void>;
   busyExport: string | null;
-  partitions?: PartitionOptionItem[];
-  activePartitionKey?: string | null;
-  onSelectPartition?: (key: string) => void;
+  availableYears?: readonly number[];
+  selectedYear?: number;
+  onSelectYear?: (year: number) => void;
   viewer?: AppHeaderViewer | null;
   saveStatus?: WorkspaceSaveStatus;
   onRetrySave?: () => void;
@@ -68,9 +68,9 @@ export function AppHeader(props: AppHeaderProps): JSX.Element {
     onExportPptx,
     onExportAllZip,
     busyExport,
-    partitions,
-    activePartitionKey,
-    onSelectPartition,
+    availableYears = AVAILABLE_SUMMARY_YEARS,
+    selectedYear,
+    onSelectYear,
     viewer,
     saveStatus = 'idle',
     onRetrySave,
@@ -78,9 +78,14 @@ export function AppHeader(props: AppHeaderProps): JSX.Element {
 
   const isBusy = busyExport !== null;
   const viewerDisplayName =
-    viewer?.authenticated && (viewer.name || viewer.email || viewer.subject)
-      ? viewer.name || viewer.email || viewer.subject
+    viewer?.authenticated && (viewer.name || viewer.username || viewer.email || viewer.subject)
+      ? viewer.name || viewer.username || viewer.email || viewer.subject
       : null;
+
+  const yearOptions =
+    selectedYear !== undefined && !availableYears.includes(selectedYear)
+      ? [...availableYears, selectedYear].sort((a, b) => a - b)
+      : availableYears;
 
   const currentExportLabel =
     canvasView === 'word'
@@ -128,22 +133,27 @@ export function AppHeader(props: AppHeaderProps): JSX.Element {
             <span
               className="itei-header-viewer"
               aria-label="当前已登录账号"
-              title={viewer?.email || viewer?.subject || viewerDisplayName}
+              title={viewer?.email || viewer?.username || viewer?.subject || viewerDisplayName}
             >
               {viewerDisplayName}
             </span>
           ) : null}
 
-          {partitions && partitions.length > 1 && onSelectPartition ? (
+          {selectedYear !== undefined && onSelectYear ? (
             <select
-              aria-label="切换人员与年度工作区"
+              aria-label="切换汇总年度"
               className="itei-header-select"
-              value={activePartitionKey ?? partitions[0].key}
-              onChange={(e) => onSelectPartition(e.target.value)}
+              value={selectedYear}
+              onChange={(e) => {
+                const nextYear = Number(e.target.value);
+                if (Number.isInteger(nextYear)) {
+                  onSelectYear(nextYear);
+                }
+              }}
             >
-              {partitions.map((p) => (
-                <option key={p.key} value={p.key}>
-                  {p.label}
+              {yearOptions.map((yr) => (
+                <option key={yr} value={yr}>
+                  {`${yr} 年度`}
                 </option>
               ))}
             </select>

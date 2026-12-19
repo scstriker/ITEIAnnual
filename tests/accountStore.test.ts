@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { ArbitrationItem } from '../src/core/contract';
 import type { PersistedAccountState, PersistedPartitionRecord, AccountSyncEvent } from '../src/core/accountStore';
 import {
+  AVAILABLE_SUMMARY_YEARS,
   broadcastAccountSync,
   computeArbitrationEvidenceFingerprint,
   getAccountDbName,
@@ -12,6 +13,7 @@ import {
   resolveAnnualApiUrl,
   saveAccountWorkspaceState,
   subscribeAccountSync,
+  yearKey,
 } from '../src/core/accountStore';
 
 // ============================================================================
@@ -446,8 +448,8 @@ function buildSamplePartition(overrides?: Partial<PersistedPartitionRecord>): Pe
   const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
   return {
-    key: '2026::emp_a',
-    label: '2026 · 测试人员甲',
+    key: 'year:2026',
+    label: '测试人员甲 · 2026 年度',
     employeeName: '测试人员甲',
     year: 2026,
     yearLocked: true,
@@ -652,11 +654,11 @@ describe('accountStore — API URL resolution, per-account IndexedDB isolation &
       const scopeCarol = normalizeAccountScope('carol@itei.cn');
 
       const stateAlice = buildSampleAccountState(scopeAlice, {
-        key: '2026::alice',
+        key: 'year:2026',
         employeeName: '人员A',
       });
       const stateBob = buildSampleAccountState(scopeBob, {
-        key: '2026::bob',
+        key: 'year:2026',
         employeeName: '人员B',
       });
 
@@ -676,12 +678,12 @@ describe('accountStore — API URL resolution, per-account IndexedDB isolation &
       const loadedBob = await loadAccountWorkspaceState(scopeBob);
       expect(loadedBob).not.toBeNull();
       expect(loadedBob?.accountScope).toBe('acct:bob@itei.cn');
-      expect(Object.keys(loadedBob?.partitionsByKey ?? {})).toEqual(['2026::bob']);
-      expect(loadedBob?.partitionsByKey['2026::bob'].employeeName).toBe('人员B');
+      expect(Object.keys(loadedBob?.partitionsByKey ?? {})).toEqual(['year:2026']);
+      expect(loadedBob?.partitionsByKey['year:2026'].employeeName).toBe('人员B');
 
       const loadedAlice = await loadAccountWorkspaceState(scopeAlice);
       expect(loadedAlice?.accountScope).toBe('acct:alice@itei.cn');
-      expect(Object.keys(loadedAlice?.partitionsByKey ?? {})).toEqual(['2026::alice']);
+      expect(Object.keys(loadedAlice?.partitionsByKey ?? {})).toEqual(['year:2026']);
 
       // Untouched account returns null
       expect(await loadAccountWorkspaceState(scopeCarol)).toBeNull();
@@ -736,7 +738,7 @@ describe('accountStore — API URL resolution, per-account IndexedDB isolation &
       const attachmentBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4, 5]);
 
       const state = buildSampleAccountState(scope, {
-        key: '2026::bin',
+        key: 'year:2026',
         monthlyFiles: [
           { filename: '2026-01.xlsx', buffer: subarraySlice },
           { filename: '2026-02.xlsx', buffer: rawArrayBuffer },
@@ -769,7 +771,7 @@ describe('accountStore — API URL resolution, per-account IndexedDB isolation &
         id: string;
         payload: PersistedAccountState;
       };
-      const rawPart = rawRoot.payload.partitionsByKey['2026::bin'];
+      const rawPart = rawRoot.payload.partitionsByKey['year:2026'];
       (rawPart as unknown as { priorBuffer: unknown }).priorBuffer = priorDocxBytes.buffer.slice(0);
       (rawPart.meta.attachments![0] as unknown as { data: unknown }).data = new DataView(
         attachmentBytes.buffer.slice(0),
@@ -778,7 +780,7 @@ describe('accountStore — API URL resolution, per-account IndexedDB isolation &
 
       const loaded = await loadAccountWorkspaceState(scope);
       expect(loaded).not.toBeNull();
-      const hydratedPart = loaded!.partitionsByKey['2026::bin'];
+      const hydratedPart = loaded!.partitionsByKey['year:2026'];
 
       expect(hydratedPart.monthlyFiles[0].buffer).toBeInstanceOf(Uint8Array);
       expect(Array.from(hydratedPart.monthlyFiles[0].buffer as Uint8Array)).toEqual([10, 20, 30, 40, 50]);
@@ -806,8 +808,8 @@ describe('accountStore — API URL resolution, per-account IndexedDB isolation &
       const scopeAlice = normalizeAccountScope('alice@itei.cn');
       const scopeBob = normalizeAccountScope('bob@itei.cn');
 
-      await saveAccountWorkspaceState(buildSampleAccountState(scopeAlice, { key: '2026::alice' }));
-      await saveAccountWorkspaceState(buildSampleAccountState(scopeBob, { key: '2026::bob' }));
+      await saveAccountWorkspaceState(buildSampleAccountState(scopeAlice, { key: 'year:2026' }));
+      await saveAccountWorkspaceState(buildSampleAccountState(scopeBob, { key: 'year:2026' }));
       await loadAccountWorkspaceState(scopeAlice);
 
       const dbAlice = getAccountDbName(scopeAlice);
@@ -827,7 +829,7 @@ describe('accountStore — API URL resolution, per-account IndexedDB isolation &
       expect(await loadAccountWorkspaceState(scopeAlice)).toBeNull();
       const loadedBob = await loadAccountWorkspaceState(scopeBob);
       expect(loadedBob?.accountScope).toBe(scopeBob);
-      expect(loadedBob?.partitionsByKey['2026::bob']).toBeDefined();
+      expect(loadedBob?.partitionsByKey['year:2026']).toBeDefined();
     });
 
     it('never hangs if an external rogue connection permanently blocks deleteDatabase', async () => {
@@ -1101,7 +1103,7 @@ describe('accountStore — API URL resolution, per-account IndexedDB isolation &
       const fp = computeArbitrationEvidenceFingerprint(arb);
 
       const state = buildSampleAccountState(scope, {
-        key: '2026::alice',
+        key: 'year:2026',
         confirmedArbitrations: {
           [arb.id]: fp,
           'arb-merge-proj1': 'fp_valid_second',
@@ -1124,7 +1126,7 @@ describe('accountStore — API URL resolution, per-account IndexedDB isolation &
       taintedConfirmed['arb-bad-num'] = 12345;
       taintedConfirmed['arb-empty'] = '';
       (
-        rawRoot.payload.partitionsByKey['2026::alice'] as unknown as {
+        rawRoot.payload.partitionsByKey['year:2026'] as unknown as {
           confirmedArbitrations: Record<string, unknown>;
         }
       ).confirmedArbitrations = taintedConfirmed;
@@ -1132,7 +1134,7 @@ describe('accountStore — API URL resolution, per-account IndexedDB isolation &
 
       const loaded = await loadAccountWorkspaceState(scope);
       expect(loaded).not.toBeNull();
-      const restoredConfirmed = loaded!.partitionsByKey['2026::alice'].confirmedArbitrations;
+      const restoredConfirmed = loaded!.partitionsByKey['year:2026'].confirmedArbitrations;
       expect(restoredConfirmed).toEqual({
         [arb.id]: fp,
         'arb-merge-proj1': 'fp_valid_second',
@@ -1147,20 +1149,23 @@ describe('accountStore — API URL resolution, per-account IndexedDB isolation &
     it('round-trips explicit isFrozen true/false values and preserves undefined on legacy records', async () => {
       const scope = normalizeAccountScope('alice@itei.cn');
       const state = buildSampleAccountState(scope, {
-        key: '2026::frozen',
+        key: 'year:2026',
+        year: 2026,
         isFrozen: true,
       });
-      state.partitionsByKey['2026::unfrozen'] = buildSamplePartition({
-        key: '2026::unfrozen',
-        employeeName: '测试人员乙',
+      state.partitionsByKey['year:2025'] = buildSamplePartition({
+        key: 'year:2025',
+        year: 2025,
+        employeeName: '测试人员甲',
         isFrozen: false,
       });
       const legacyPart = buildSamplePartition({
-        key: '2026::legacy',
-        employeeName: '测试人员丙',
+        key: 'year:2024',
+        year: 2024,
+        employeeName: '测试人员甲',
       });
       delete legacyPart.isFrozen;
-      state.partitionsByKey['2026::legacy'] = legacyPart;
+      state.partitionsByKey['year:2024'] = legacyPart;
 
       expect(await saveAccountWorkspaceState(state)).toBe(true);
 
@@ -1170,15 +1175,109 @@ describe('accountStore — API URL resolution, per-account IndexedDB isolation &
         id: string;
         payload: PersistedAccountState;
       };
-      (rawRoot.payload.partitionsByKey['2026::frozen'] as unknown as { isFrozen: unknown }).isFrozen = 1;
-      (rawRoot.payload.partitionsByKey['2026::unfrozen'] as unknown as { isFrozen: unknown }).isFrozen = 0;
+      (rawRoot.payload.partitionsByKey['year:2026'] as unknown as { isFrozen: unknown }).isFrozen = 1;
+      (rawRoot.payload.partitionsByKey['year:2025'] as unknown as { isFrozen: unknown }).isFrozen = 0;
       idbHarness.setRawStoredRoot(dbName, rawRoot);
 
       const loaded = await loadAccountWorkspaceState(scope);
       expect(loaded).not.toBeNull();
-      expect(loaded!.partitionsByKey['2026::frozen'].isFrozen).toBe(true);
-      expect(loaded!.partitionsByKey['2026::unfrozen'].isFrozen).toBe(false);
-      expect(loaded!.partitionsByKey['2026::legacy'].isFrozen).toBeUndefined();
+      expect(loaded!.partitionsByKey['year:2026'].isFrozen).toBe(true);
+      expect(loaded!.partitionsByKey['year:2025'].isFrozen).toBe(false);
+      expect(loaded!.partitionsByKey['year:2024'].isFrozen).toBeUndefined();
+    });
+  });
+
+  describe('[Plan B] selectedYear round-trip & legacy ${emp}::${year} -> year:${year} migration', () => {
+    it('exports canonical AVAILABLE_SUMMARY_YEARS & yearKey and round-trips valid selectedYear while discarding invalid values', async () => {
+      expect(Array.from(AVAILABLE_SUMMARY_YEARS)).toEqual([2024, 2025, 2026, 2027]);
+      expect(yearKey(2025)).toBe('year:2025');
+      expect(yearKey(2026)).toBe('year:2026');
+
+      const scope = normalizeAccountScope('chenshi@itei.cn');
+      const state: PersistedAccountState = {
+        ...buildSampleAccountState(scope, { key: yearKey(2025), year: 2025, employeeName: '陈实' }),
+        selectedYear: 2025,
+      };
+      expect(await saveAccountWorkspaceState(state)).toBe(true);
+
+      const loaded = await loadAccountWorkspaceState(scope);
+      expect(loaded).not.toBeNull();
+      expect(loaded!.selectedYear).toBe(2025);
+      expect(loaded!.activePartitionKey).toBe('year:2025');
+
+      // Inject invalid non-integer selectedYear -> must be omitted cleanly on load
+      const dbName = getAccountDbName(scope);
+      const rawRoot = idbHarness.getRawStoredRoot(dbName) as {
+        id: string;
+        payload: Record<string, unknown>;
+      };
+      rawRoot.payload.selectedYear = 2025.5;
+      idbHarness.setRawStoredRoot(dbName, rawRoot);
+
+      const loadedInvalid = await loadAccountWorkspaceState(scope);
+      expect(loadedInvalid).not.toBeNull();
+      expect(loadedInvalid!.selectedYear).toBeUndefined();
+    });
+
+    it('migrates legacy ${emp}::${year} partition keys onto year:${year}, preferring frozen record or latest updatedAt on collision', async () => {
+      const scope = normalizeAccountScope('lin@itei.cn');
+      const frozenLegacy2026 = buildSamplePartition({
+        key: '林远航::2026',
+        employeeName: '林远航',
+        year: 2026,
+        isFrozen: true,
+        updatedAt: 1700000100000,
+      });
+      const newerUnfrozenLegacy2026 = buildSamplePartition({
+        key: '周明轩::2026',
+        employeeName: '周明轩',
+        year: 2026,
+        isFrozen: false,
+        updatedAt: 1700000999999,
+      });
+      const olderUnfrozen2025 = buildSamplePartition({
+        key: '周明轩::2025',
+        employeeName: '周明轩',
+        year: 2025,
+        isFrozen: false,
+        updatedAt: 1700000200000,
+      });
+      const newerUnfrozen2025 = buildSamplePartition({
+        key: '林远航::2025',
+        employeeName: '林远航',
+        year: 2025,
+        isFrozen: false,
+        updatedAt: 1700000500000,
+      });
+
+      const legacyState: PersistedAccountState = {
+        schemaVersion: 1,
+        accountScope: scope,
+        activePartitionKey: '林远航::2025',
+        partitionsByKey: {
+          '林远航::2026': frozenLegacy2026,
+          '周明轩::2026': newerUnfrozenLegacy2026,
+          '周明轩::2025': olderUnfrozen2025,
+          '林远航::2025': newerUnfrozen2025,
+        },
+        updatedAt: 1700000999999,
+      };
+      expect(await saveAccountWorkspaceState(legacyState)).toBe(true);
+
+      const migrated = await loadAccountWorkspaceState(scope);
+      expect(migrated).not.toBeNull();
+      expect(Object.keys(migrated!.partitionsByKey).sort()).toEqual(['year:2025', 'year:2026']);
+      expect(migrated!.activePartitionKey).toBe('year:2025');
+
+      // For 2026: frozen legacy entry wins over unfrozen entry even with older updatedAt
+      expect(migrated!.partitionsByKey['year:2026'].key).toBe('year:2026');
+      expect(migrated!.partitionsByKey['year:2026'].employeeName).toBe('林远航');
+      expect(migrated!.partitionsByKey['year:2026'].isFrozen).toBe(true);
+
+      // For 2025: both unfrozen -> latest updatedAt wins
+      expect(migrated!.partitionsByKey['year:2025'].key).toBe('year:2025');
+      expect(migrated!.partitionsByKey['year:2025'].employeeName).toBe('林远航');
+      expect(migrated!.partitionsByKey['year:2025'].updatedAt).toBe(1700000500000);
     });
   });
 });

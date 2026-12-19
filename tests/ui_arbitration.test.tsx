@@ -307,34 +307,71 @@ describe('AppHeader (ITEI Double-Row Workbar, Per-View Direct Export & Clean Bra
     expect(fnPptx).toHaveBeenCalledTimes(1);
   });
 
-  it('renders authenticated ITEINav viewer badge and multi-tenant partition switcher when multiple workspaces exist', () => {
-    const onSelectPartition = vi.fn();
+  it('renders authenticated ITEINav viewer badge (with username fallback), explicit 切换汇总年度 selector across landing & workbench, and removes multi-person switcher', () => {
+    const onSelectYear = vi.fn();
+    const noopAsync = vi.fn(async () => {});
 
-    render(
+    const { rerender } = render(
+      <AppHeader
+        ledger={null}
+        canvasView="word"
+        llmStatus="offline"
+        onExportXlsx={noopAsync}
+        onExportCleanDocx={noopAsync}
+        onExportPptx={noopAsync}
+        onExportAllZip={noopAsync}
+        busyExport={null}
+        viewer={{ authenticated: true, subject: 'user-42', username: 'chenshi_dev', role: 'member' }}
+        selectedYear={2026}
+        onSelectYear={onSelectYear}
+      />,
+    );
+
+    // Username fallback when viewer.name is absent
+    expect(screen.getByLabelText('当前已登录账号').textContent).toBe('chenshi_dev');
+
+    // Multi-person partition switcher is completely removed
+    expect(screen.queryByLabelText('切换人员与年度工作区')).toBeNull();
+
+    // Explicit year switcher works on landing (ledger=null) with 2024~2027 年度
+    const yearSelect = screen.getByLabelText('切换汇总年度') as HTMLSelectElement;
+    expect(Array.from(yearSelect.options).map((o) => o.textContent)).toEqual([
+      '2024 年度',
+      '2025 年度',
+      '2026 年度',
+      '2027 年度',
+    ]);
+    expect(yearSelect.value).toBe('2026');
+    fireEvent.change(yearSelect, { target: { value: '2025' } });
+    expect(onSelectYear).toHaveBeenCalledWith(2025);
+
+    // Rerender on workbench (ledger!=null) with real viewer.name -> prefers name over username & keeps year switcher
+    rerender(
       <AppHeader
         ledger={makeTestLedger()}
         canvasView="word"
         llmStatus="offline"
-        onExportXlsx={vi.fn(async () => {})}
-        onExportCleanDocx={vi.fn(async () => {})}
-        onExportPptx={vi.fn(async () => {})}
-        onExportAllZip={vi.fn(async () => {})}
+        onExportXlsx={noopAsync}
+        onExportCleanDocx={noopAsync}
+        onExportPptx={noopAsync}
+        onExportAllZip={noopAsync}
         busyExport={null}
-        viewer={{ authenticated: true, subject: 'lin@itei.cn', name: '林远航', email: 'lin@itei.cn' }}
-        partitions={[
-          { key: '林远航::2026', label: '林远航 · 2026 年度' },
-          { key: '周明轩::2026', label: '周明轩 · 2026 年度' },
-        ]}
-        activePartitionKey="林远航::2026"
-        onSelectPartition={onSelectPartition}
+        viewer={{
+          authenticated: true,
+          subject: 'lin@itei.cn',
+          username: 'linyuanhang',
+          name: '林远航',
+          email: 'lin@itei.cn',
+          role: 'member',
+        }}
+        selectedYear={2025}
+        onSelectYear={onSelectYear}
       />,
     );
-
     expect(screen.getByLabelText('当前已登录账号').textContent).toBe('林远航');
-    const switcher = screen.getByLabelText('切换人员与年度工作区') as HTMLSelectElement;
-    expect(switcher.value).toBe('林远航::2026');
-    fireEvent.change(switcher, { target: { value: '周明轩::2026' } });
-    expect(onSelectPartition).toHaveBeenCalledWith('周明轩::2026');
+    expect(screen.queryByLabelText('切换人员与年度工作区')).toBeNull();
+    const workbenchYearSelect = screen.getByLabelText('切换汇总年度') as HTMLSelectElement;
+    expect(workbenchYearSelect.value).toBe('2025');
   });
 
   it('[P2 #3] renders accurate workspace save status pill for idle, saving, saved, and retryable failed states', () => {
@@ -444,17 +481,28 @@ describe('EmptyImportLanding (Always-Visible 12-Slot Calendar, Strict Batch Gate
   it('renders all 12 month slots immediately at 0 uploaded files and binds single-slot uploads directly to targetMonth without .xlsx jargon', async () => {
     const onUploadMonthly = vi.fn();
 
-    const { container } = render(
+    const { container, rerender } = render(
       <EmptyImportLanding
         isProcessing={false}
+        selectedYear={2025}
         onUploadMonthly={onUploadMonthly}
       />,
     );
 
     expect(screen.getByText('一、上传月度工作总结')).toBeTruthy();
+    expect(screen.getByText('2025 年度')).toBeTruthy();
     expect(screen.queryByText('上传个人月工作考评表')).toBeNull();
     expect(screen.queryByRole('table')).toBeNull();
     expect(container.textContent).not.toContain('.xlsx');
+
+    rerender(
+      <EmptyImportLanding
+        isProcessing={false}
+        selectedYear={2026}
+        onUploadMonthly={onUploadMonthly}
+      />,
+    );
+    expect(screen.getByText('2026 年度')).toBeTruthy();
 
     // All 12 month slots are visible immediately from initial load
     for (let m = 1; m <= 12; m += 1) {
