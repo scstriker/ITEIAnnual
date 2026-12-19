@@ -1142,4 +1142,43 @@ describe('accountStore — API URL resolution, per-account IndexedDB isolation &
       expect(Object.prototype.hasOwnProperty.call(restoredConfirmed, 'prototype')).toBe(false);
     });
   });
+
+  describe('[Batch 4] PersistedPartitionRecord.isFrozen persistence & rehydration', () => {
+    it('round-trips explicit isFrozen true/false values and preserves undefined on legacy records', async () => {
+      const scope = normalizeAccountScope('alice@itei.cn');
+      const state = buildSampleAccountState(scope, {
+        key: '2026::frozen',
+        isFrozen: true,
+      });
+      state.partitionsByKey['2026::unfrozen'] = buildSamplePartition({
+        key: '2026::unfrozen',
+        employeeName: '测试人员乙',
+        isFrozen: false,
+      });
+      const legacyPart = buildSamplePartition({
+        key: '2026::legacy',
+        employeeName: '测试人员丙',
+      });
+      delete legacyPart.isFrozen;
+      state.partitionsByKey['2026::legacy'] = legacyPart;
+
+      expect(await saveAccountWorkspaceState(state)).toBe(true);
+
+      // Verify coercion when raw stored record has truthy/falsy non-boolean isFrozen values
+      const dbName = getAccountDbName(scope);
+      const rawRoot = idbHarness.getRawStoredRoot(dbName) as {
+        id: string;
+        payload: PersistedAccountState;
+      };
+      (rawRoot.payload.partitionsByKey['2026::frozen'] as unknown as { isFrozen: unknown }).isFrozen = 1;
+      (rawRoot.payload.partitionsByKey['2026::unfrozen'] as unknown as { isFrozen: unknown }).isFrozen = 0;
+      idbHarness.setRawStoredRoot(dbName, rawRoot);
+
+      const loaded = await loadAccountWorkspaceState(scope);
+      expect(loaded).not.toBeNull();
+      expect(loaded!.partitionsByKey['2026::frozen'].isFrozen).toBe(true);
+      expect(loaded!.partitionsByKey['2026::unfrozen'].isFrozen).toBe(false);
+      expect(loaded!.partitionsByKey['2026::legacy'].isFrozen).toBeUndefined();
+    });
+  });
 });

@@ -8,6 +8,7 @@ import {
   type MonthlyFileInput,
   type MonthlyReportParsed,
 } from '../core/contract';
+import { formatNormalizedReportDisplayName } from '../core/ingest';
 import type { CanvasView } from './AppHeader';
 import {
   formatDaysValue,
@@ -39,11 +40,12 @@ export interface WorkbenchSidebarProps {
   ledger: CanonicalAnnualLedger;
   bundle: IngestionBundle | null;
   monthlyFiles: MonthlyFileInput[];
+  isFrozen?: boolean;
   isProcessing?: boolean;
   activeAnchorId?: string;
   onJumpToSection?: (anchorId: string) => void;
-  onUploadMonthly: (files: MonthlyFileInput[], guardToken?: string) => void;
-  onRemoveMonthlyFile: (index: number) => void;
+  onUploadMonthly?: (files: MonthlyFileInput[], guardToken?: string) => void;
+  onRemoveMonthlyFile?: (index: number) => void;
   onUploadError?: (message: string) => void;
   onCaptureGuardToken?: () => string;
   onIsGuardTokenValid?: (token?: string) => boolean;
@@ -51,10 +53,25 @@ export interface WorkbenchSidebarProps {
 
 interface SidebarFileRow {
   idx: number;
-  filename: string;
+  displayName: string;
   month: number | null;
   days: number | null;
   report: MonthlyReportParsed | null;
+}
+
+function resolveSidebarDisplayName(
+  report: MonthlyReportParsed | null,
+  fallbackEmployeeName: string,
+  month: number | null,
+  rawFilename: string,
+): string {
+  if (report?.displayName && !/\.xlsx?$/i.test(report.displayName)) {
+    return report.displayName;
+  }
+  if (month !== null && Number.isInteger(month) && month >= 1 && month <= 12) {
+    return formatNormalizedReportDisplayName(report?.employeeName || fallbackEmployeeName, month);
+  }
+  return rawFilename.replace(/\.xlsx?$/i, '');
 }
 
 export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
@@ -63,6 +80,7 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
     ledger,
     bundle,
     monthlyFiles,
+    isFrozen = true,
     isProcessing = false,
     activeAnchorId = 'itei-sec-duty',
     onJumpToSection,
@@ -89,28 +107,41 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [previewRow, confirmRemoveRow]);
 
+  const fallbackEmployeeName = ledger.meta.employeeName || bundle?.employeeName || '未填姓名';
+
   const fileRows = useMemo<SidebarFileRow[]>(() => {
     if (bundle && bundle.reports.length > 0) {
       return bundle.reports.map((report, idx) => ({
         idx,
-        filename: report.filename,
+        displayName: resolveSidebarDisplayName(
+          report,
+          fallbackEmployeeName,
+          report.month,
+          report.filename,
+        ),
         month: report.month,
         days: report.computedCategorySumDays,
         report,
       }));
     }
     return monthlyFiles.map((file, idx) => {
-      const m = inferMonthFromFilename(file.filename);
+      const m = file.targetMonth ?? inferMonthFromFilename(file.filename);
       const report = bundle?.reports.find((r) => r.filename === file.filename) ?? null;
+      const resolvedMonth = report?.month ?? m;
       return {
         idx,
-        filename: file.filename,
-        month: report?.month ?? m,
+        displayName: resolveSidebarDisplayName(
+          report,
+          fallbackEmployeeName,
+          resolvedMonth,
+          file.filename,
+        ),
+        month: resolvedMonth,
         days: report ? report.computedCategorySumDays : null,
         report,
       };
     });
-  }, [bundle, monthlyFiles]);
+  }, [bundle, monthlyFiles, fallbackEmployeeName]);
 
   const missingSummary = useMemo(() => {
     const missing = ledger.missingMonths ?? [];
@@ -122,6 +153,7 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
   }, [ledger.missingMonths, fileRows.length]);
 
   const handleUploadXlsxFiles = async (fileList: FileList | null): Promise<void> => {
+    if (isFrozen || !onUploadMonthly) return;
     if (!fileList || fileList.length === 0) return;
     const selected = Array.from(fileList).filter((f) => /\.xlsx$/i.test(f.name));
     if (selected.length === 0) {
@@ -179,56 +211,73 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
         <section className="itei-side-section" aria-label="已传月报清单">
           <div className="itei-side-head">
             <h2 className="itei-side-title">已传月报（{fileRows.length} 份）</h2>
-            <button
-              type="button"
-              className="itei-rail-add-btn"
-              disabled={isProcessing}
-              onClick={() => addXlsxRef.current?.click()}
-            >
-              <IconPlus size={14} stroke={2} aria-hidden="true" />
-              <span>补传月报</span>
-            </button>
-            <input
-              ref={addXlsxRef}
-              type="file"
-              className="itei-sr-only"
-              accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-              multiple
-              aria-label="追加导入月度考评表 .xlsx 文件"
-              onChange={(e) => {
-                void handleUploadXlsxFiles(e.target.files);
-                e.target.value = '';
-              }}
-            />
+            {isFrozen ? (
+              <span className="itei-frozen-badge" aria-label="月报源文件已冻结">
+                已冻结
+              </span>
+            ) : onUploadMonthly ? (
+              <>
+                <button
+                  type="button"
+                  className="itei-rail-add-btn"
+                  disabled={isProcessing}
+                  onClick={() => addXlsxRef.current?.click()}
+                >
+                  <IconPlus size={14} stroke={2} aria-hidden="true" />
+                  <span>补传月报</span>
+                </button>
+                <input
+                  ref={addXlsxRef}
+                  type="file"
+                  className="itei-sr-only"
+                  accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                  multiple
+                  aria-label="追加导入月度考评表 .xlsx 文件"
+                  onChange={(e) => {
+                    void handleUploadXlsxFiles(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+              </>
+            ) : null}
           </div>
 
           <div className="itei-source-summary">{missingSummary}</div>
 
           {fileRows.length === 0 ? (
-            <p className="itei-muted">暂未导入月报文件，点击右上角「补传月报」添加。</p>
+            <p className="itei-muted">
+              {isFrozen
+                ? '当前无已冻结的月报源文件。'
+                : '暂未导入月报文件，点击右上角「补传月报」添加。'}
+            </p>
           ) : (
             <ul className="itei-file-list">
               {fileRows.map((row) => (
-                <li key={`${row.month ?? 'x'}-${row.filename}-${row.idx}`} className="itei-file-row">
+                <li
+                  key={`${row.month ?? 'x'}-${row.displayName}-${row.idx}`}
+                  className="itei-file-row"
+                >
                   <button
                     type="button"
                     className="itei-file-open-btn"
-                    title={`点击查看 ${row.filename} 内容摘录`}
+                    title={`点击查看 ${row.displayName} 内容摘录`}
                     onClick={() => setPreviewRow(row)}
                   >
-                    {row.month ? `${row.month}月 · ${row.filename}` : row.filename}
+                    {row.displayName}
                   </button>
                   <span className="itei-file-meta">
                     {row.days !== null ? `${formatDaysValue(row.days)}天` : '已传'}
                   </span>
-                  <button
-                    type="button"
-                    className="itei-file-remove-btn"
-                    aria-label={`移除文件 ${row.filename}`}
-                    onClick={() => setConfirmRemoveRow(row)}
-                  >
-                    移除
-                  </button>
+                  {!isFrozen && onRemoveMonthlyFile ? (
+                    <button
+                      type="button"
+                      className="itei-file-remove-btn"
+                      aria-label={`移除文件 ${row.displayName}`}
+                      onClick={() => setConfirmRemoveRow(row)}
+                    >
+                      移除
+                    </button>
+                  ) : null}
                 </li>
               ))}
             </ul>
@@ -236,7 +285,7 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
         </section>
       </div>
 
-      {/* 月报原始摘录预览弹窗 */}
+      {/* 月报原始摘录只读预览弹窗 */}
       {previewRow ? (
         <div
           className="itei-modal-backdrop"
@@ -252,7 +301,7 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
             <div className="itei-modal-head itei-modal-head-row">
               <h3 id="itei-file-preview-title" className="itei-modal-title">
                 {previewRow.month ? `${previewRow.month} 月原始月报摘录` : '月报摘录'} —{' '}
-                {previewRow.filename}
+                {previewRow.displayName}
               </h3>
               <button
                 type="button"
@@ -313,8 +362,8 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
         </div>
       ) : null}
 
-      {/* 移除月报二次确认弹窗（防误删） */}
-      {confirmRemoveRow ? (
+      {/* 移除月报二次确认弹窗（仅未冻结态可用） */}
+      {!isFrozen && confirmRemoveRow && onRemoveMonthlyFile ? (
         <div
           className="itei-modal-backdrop"
           onClick={() => setConfirmRemoveRow(null)}
@@ -333,9 +382,7 @@ export function WorkbenchSidebar(props: WorkbenchSidebarProps): JSX.Element {
             </div>
             <div className="itei-modal-body">
               <p className="itei-modal-text">
-                确定要移除「{confirmRemoveRow.filename}」
-                {confirmRemoveRow.month ? `（${confirmRemoveRow.month} 月）` : ''}
-                吗？移除后年度汇总将重新计算，之后可随时补传。
+                确定要移除「{confirmRemoveRow.displayName}」吗？移除后年度汇总将重新计算，之后可随时补传。
               </p>
             </div>
             <div className="itei-modal-actions">

@@ -798,6 +798,21 @@ button.itei-save-pill.is-failed:hover {
   border-bottom: var(--border-rule) solid var(--brand-sky);
 }
 
+.itei-calendar-head-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.itei-calendar-head-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
 .itei-calendar-who {
   font-size: 16px;
   line-height: 24px;
@@ -810,6 +825,10 @@ button.itei-save-pill.is-failed:hover {
   line-height: 22px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
+}
+
+.itei-calendar-status.is-empty {
+  color: var(--ink-muted);
 }
 
 .itei-calendar-status.is-incomplete {
@@ -876,6 +895,12 @@ button.itei-save-pill.is-failed:hover {
   transform: translateY(-1px);
 }
 
+.itei-cal-cell.is-dragover {
+  background-color: var(--info-bg);
+  border-color: var(--brand-sky);
+  border-style: solid;
+}
+
 .itei-cal-cell.is-empty:disabled {
   cursor: not-allowed;
   opacity: 0.6;
@@ -886,6 +911,17 @@ button.itei-save-pill.is-failed:hover {
   line-height: 22px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
+}
+
+.itei-cal-name {
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+  color: var(--brand-navy);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .itei-cal-cell.is-filled .itei-cal-month {
@@ -996,6 +1032,50 @@ button.itei-save-pill.is-failed:hover {
   font-weight: 600;
 }
 
+.itei-cal-pop-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border);
+}
+
+.itei-cal-pop-btn {
+  appearance: none;
+  flex: 1;
+  height: 26px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background-color: var(--surface);
+  color: var(--brand-navy);
+  font-size: 12.5px;
+  line-height: 16px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+
+.itei-cal-pop-btn:hover:not(:disabled) {
+  background-color: var(--info-bg);
+  border-color: var(--brand-navy);
+}
+
+.itei-cal-pop-btn-danger {
+  color: var(--danger);
+}
+
+.itei-cal-pop-btn-danger:hover:not(:disabled) {
+  background-color: var(--danger-bg);
+  border-color: var(--danger);
+}
+
+.itei-cal-pop-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .itei-landing-actions {
   display: flex;
   align-items: center;
@@ -1059,6 +1139,138 @@ button.itei-save-pill.is-failed:hover {
   padding: var(--space-3) var(--space-5) var(--space-4);
   background-color: var(--surface-sunken);
   border-top: 1px solid var(--border);
+}
+
+.itei-modal-subnote {
+  margin: var(--space-2) 0 0 0;
+}
+
+.itei-modal-alert-list {
+  margin: var(--space-3) 0 0 0;
+  padding: var(--space-3) var(--space-4) var(--space-3) var(--space-6);
+  background-color: var(--surface-sunken);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--warning);
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.itei-modal-alert-list li + li {
+  margin-top: 4px;
+}
+
+.itei-stage-steps {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+}
+
+.itei-stage-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background-color: var(--surface-sunken);
+  color: var(--ink-muted);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+}
+
+.itei-stage-pill.is-active {
+  border-color: var(--brand-navy);
+  background-color: var(--info-bg);
+  color: var(--brand-navy);
+}
+
+.itei-stage-pill.is-done {
+  border-color: var(--success);
+  background-color: var(--success-bg);
+  color: var(--success);
+}
+
+.itei-stage-checklist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.itei-stage-check-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 13.5px;
+  line-height: 18px;
+}
+
+.itei-stage-check-row.is-filled {
+  background-color: var(--info-bg);
+  border-color: #c3d9ea;
+}
+
+.itei-stage-check-row.is-missing {
+  background-color: var(--surface-sunken);
+  color: var(--ink-muted);
+}
+
+.itei-stage-check-month {
+  font-weight: 700;
+  color: var(--brand-navy);
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.itei-stage-check-row.is-missing .itei-stage-check-month {
+  color: var(--ink-muted);
+}
+
+.itei-stage-check-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.itei-stage-check-days {
+  color: var(--brand-navy);
+  font-weight: 600;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.itei-stage-check-missing {
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+
+.itei-modal-warn-box {
+  padding: var(--space-3) var(--space-4);
+  background-color: var(--warning-bg);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--warning);
+}
+
+.itei-modal-danger-box {
+  padding: var(--space-3) var(--space-4);
+  background-color: var(--danger-bg);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--brand-red);
 }
 
 @media (max-width: 640px) {
@@ -1164,6 +1376,22 @@ button.itei-save-pill.is-failed:hover {
 .itei-rail-add-btn:disabled {
   opacity: 0.55;
   cursor: not-allowed;
+}
+
+.itei-frozen-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--brand-navy);
+  border-radius: var(--radius-sm);
+  background-color: var(--info-bg);
+  color: var(--brand-navy);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* 考核表章节快速定位 */

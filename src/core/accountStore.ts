@@ -52,6 +52,7 @@ export interface PersistedPartitionRecord {
   segmentOverrides: Record<string, PersistedSegmentOverride>;
   draftsByMonth: Record<number, PersistedMonthInlineDraft>;
   ledger: CanonicalAnnualLedger | null;
+  isFrozen?: boolean;
   updatedAt: number;
 }
 
@@ -332,6 +333,7 @@ function rehydratePartitionRecord(part: PersistedPartitionRecord): PersistedPart
     meta,
     confirmedArbitrations,
     ledger,
+    ...(part.isFrozen !== undefined ? { isFrozen: Boolean(part.isFrozen) } : {}),
   };
 }
 
