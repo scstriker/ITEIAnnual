@@ -22,8 +22,16 @@
     "directory": "./dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*"]
+    "run_worker_first": true
   },
+
+  "services": [
+    {
+      "binding": "IDENTITY",
+      "service": "iteinav-identity",
+      "entrypoint": "IdentityDirectory"
+    }
+  ],
 
   "durable_objects": {
     "bindings": [
@@ -43,6 +51,9 @@
 
   "vars": {
     "ENVIRONMENT": "production",
+    "AUTH_MODE": "session",
+    "ITEINAV_LOGIN_URL": "https://nav.sensor-cloud.org/sign-in?return_to=https%3A%2F%2Fannual.sensor-cloud.org%2F",
+    "ITEINAV_LOGOUT_URL": "https://nav.sensor-cloud.org/logout",
     "CF_ACCESS_TEAM_DOMAIN": "",
     "CF_ACCESS_AUD": "",
     "GEMINI_MODEL": "gemini-2.5-flash",

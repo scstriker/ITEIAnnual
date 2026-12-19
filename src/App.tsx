@@ -24,7 +24,6 @@ import {
   computeFileBufferHash,
   formatNormalizedReportDisplayName,
   hasExplicitReportYear,
-  isDistinctRealDisplayName,
   isPlaceholderEmployeeName,
   parseMonthlyWorkbook,
 } from './core/ingest';
@@ -893,7 +892,6 @@ export function App(props?: AppProps): JSX.Element {
   const workspaceEpochRef = useRef<number>(0);
   const userMutationSeqRef = useRef<number>(0);
   const viewerSubjectRef = useRef<string | null>(null);
-  const viewerRef = useRef<AppHeaderViewer | null>(null);
   const isExplicitlyUnauthenticatedRef = useRef<boolean>(false);
   const suppressAutoHealthProbeRef = useRef<boolean>(false);
   const isLoggingOutRef = useRef<boolean>(false);
@@ -1181,7 +1179,6 @@ export function App(props?: AppProps): JSX.Element {
       setHydratedScope(null);
       clearWorkspaceStateInternal();
       setToastMessage(null);
-      viewerRef.current = { authenticated: false };
       setViewer({ authenticated: false });
       setAuthGateState({
         loginUrl: authUrlsRef.current.loginUrl,
@@ -1318,7 +1315,6 @@ export function App(props?: AppProps): JSX.Element {
               email: data.viewer.email,
               role: data.viewer.role,
             };
-            viewerRef.current = nextViewer;
             setViewer(nextViewer);
           } else if (data.viewer && data.viewer.authenticated === false) {
             const viewerCode = data.viewer.code;
@@ -2331,16 +2327,12 @@ export function App(props?: AppProps): JSX.Element {
           if (workspaceEpochRef.current !== reqEpoch || !isGuardTokenValid(guardToken)) return;
 
           // Step 3: Strict Cross-Year & Cross-Person Rejection Gates (Single-User x Explicit Year)
-          const activeViewer = viewerRef.current;
-          const viewerBoundRealName =
-            activeViewer?.authenticated &&
-            isDistinctRealDisplayName(activeViewer.name, activeViewer.username)
-              ? activeViewer.name!.trim()
-              : null;
+          // Lock exclusively to the workspace owner established by the first uploaded report,
+          // decoupled from top-bar viewer.name so admins/assistants are never falsely blocked.
           const existingOwnerName = !isPlaceholderEmployeeName(activeSnapshot?.employeeName)
             ? activeSnapshot!.employeeName.trim()
             : null;
-          let lockedOwner: string | null = viewerBoundRealName ?? existingOwnerName;
+          let lockedOwner: string | null = existingOwnerName;
 
           const batchRejections: UploadRejectionNotice[] = [];
           const acceptedEntries: Array<{
@@ -4156,7 +4148,6 @@ export function App(props?: AppProps): JSX.Element {
       setToastMessage(null);
       setAccountScope(null);
       setHydratedScope(null);
-      viewerRef.current = { authenticated: false };
       setViewer({ authenticated: false });
       setAuthGateState({
         loginUrl: authUrlsRef.current.loginUrl,
@@ -4424,7 +4415,7 @@ export function App(props?: AppProps): JSX.Element {
             </div>
             <div className="itei-modal-body">
               <p className="itei-modal-text">
-                以下文件不符合「姓名-月份」命名格式（例如：陈实-1月、陈实-04），已被自动拦截。请修改文件名后重新批量上传，或直接点击下方对应月份槽位逐个上传：
+                以下文件不符合「姓名-月份」命名格式（例如：张明-1月、张明-04），已被自动拦截。请修改文件名后重新批量上传，或直接点击下方对应月份槽位逐个上传：
               </p>
               <ul className="itei-modal-alert-list">
                 {invalidBatchFilenames.map((name, idx) => (

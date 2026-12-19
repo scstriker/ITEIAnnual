@@ -602,6 +602,13 @@ export function createAnnualApiRouter(options: AnnualRouterOptions = {}): Hono<a
   return router;
 }
 
+const STATIC_ASSET_EXTENSION_RE =
+  /\.(?:js|mjs|css|map|svg|png|jpe?g|webp|ico|woff2?|json|txt)$/i;
+
+function isStaticAssetPath(pathname: string): boolean {
+  return pathname.startsWith('/assets/') || STATIC_ASSET_EXTENSION_RE.test(pathname);
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function createStandaloneWorkerApp(options: AnnualRouterOptions = {}): Hono<any> {
   const standalone = new Hono<{ Bindings: AnnualWorkerEnv }>();
@@ -629,9 +636,61 @@ export function createStandaloneWorkerApp(options: AnnualRouterOptions = {}): Ho
 
   standalone.all('*', async (c) => {
     const env = (c.env ?? {}) as AnnualWorkerEnv;
+    const pathname = c.req.path;
+    const isStaticAsset = isStaticAssetPath(pathname);
+    const enforceSessionEdgeGate =
+      env.AUTH_MODE === 'session' &&
+      Boolean(env.IDENTITY && typeof env.IDENTITY.getAccountBySession === 'function') &&
+      !isDevBypassAllowed(c.req.raw, env);
+
+    if (enforceSessionEdgeGate) {
+      const authResult = await verifyZeroTrustRequest(c.req.raw, env, {
+        fetchImpl: options.fetchImpl,
+        now: options.now,
+      });
+
+      if (!authResult.ok && authResult.status === 401) {
+        const method = c.req.method.toUpperCase();
+        if (!isStaticAsset && (method === 'GET' || method === 'HEAD')) {
+          const loginUrl = env.ITEINAV_LOGIN_URL?.trim() || '/sign-in';
+          const headers = new Headers({
+            Location: loginUrl,
+            'Cache-Control': 'no-store',
+          });
+          applySecurityHeaders(headers, false);
+          return new Response(null, { status: 302, headers });
+        }
+
+        const headers = new Headers({
+          'Content-Type': 'application/json; charset=utf-8',
+        });
+        applySecurityHeaders(headers, true);
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error: {
+              code: authResult.code,
+              message: authResult.message,
+            },
+          }),
+          { status: 401, headers },
+        );
+      }
+      // On authResult.ok or 403/503 (account_disabled / forbidden_role / identity_unavailable),
+      // fall through to ASSETS so the SPA renders the Chinese error gate without any redirect loop.
+    }
+
     if (env.ASSETS && typeof env.ASSETS.fetch === 'function') {
       const assetRes = await env.ASSETS.fetch(c.req.raw);
-      return cloneResponseWithSecurityHeaders(assetRes, false);
+      const secured = cloneResponseWithSecurityHeaders(assetRes, false);
+      if (
+        enforceSessionEdgeGate &&
+        (!isStaticAsset ||
+          (secured.headers.get('content-type')?.toLowerCase().includes('text/html') ?? false))
+      ) {
+        secured.headers.set('Cache-Control', 'no-store');
+      }
+      return secured;
     }
     return c.json(
       {

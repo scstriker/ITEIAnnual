@@ -643,7 +643,8 @@ describe('EmptyImportLanding (Always-Visible 12-Slot Calendar, Strict Batch Gate
     const guideDialog = screen.getByRole('dialog');
     expect(guideDialog.textContent).toContain('批量上传命名要求');
     expect(guideDialog.textContent).toContain('姓名-月份');
-    expect(guideDialog.textContent).toContain('陈实-1月');
+    expect(guideDialog.textContent).toContain('张明-1月');
+    expect(guideDialog.textContent).not.toContain('陈实');
     expect(within(guideDialog).getByRole('button', { name: '取消' })).toBeTruthy();
 
     fireEvent.click(within(guideDialog).getByRole('button', { name: '已按规范命名，选择文件' }));
@@ -662,6 +663,8 @@ describe('EmptyImportLanding (Always-Visible 12-Slot Calendar, Strict Batch Gate
 
     const rejectDialog = await screen.findByRole('dialog');
     expect(rejectDialog.textContent).toContain('批量上传文件名不符合规范');
+    expect(rejectDialog.textContent).toContain('张明-1月');
+    expect(rejectDialog.textContent).not.toContain('陈实');
     expect(rejectDialog.textContent).toContain('月度考评表.xlsx');
     expect(rejectDialog.textContent).toContain('2026年工作总结.xlsx');
     expect(onUploadMonthly).not.toHaveBeenCalled();
@@ -1012,6 +1015,16 @@ describe('CSP & ITEI Design System Source Audit (NFR-002 & NFR-003)', () => {
       expect(source).not.toMatch(/\bstyle\s*=/);
       expect(emojiRegex.test(source)).toBe(false);
       expect(source).not.toContain('！');
+    }
+  });
+
+  it('enforces ZERO sensitive fixture names in UI source files (CI leak guard)', () => {
+    const rootDir = path.resolve(__dirname, '..');
+    for (const relPath of uiFiles) {
+      const fullPath = path.join(rootDir, relPath);
+      const source = fs.readFileSync(fullPath, 'utf8');
+      expect(source).not.toContain('陈实');
+      expect(source).not.toContain('23球管可靠性');
     }
   });
 });

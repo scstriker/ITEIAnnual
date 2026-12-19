@@ -183,10 +183,10 @@ const JWKS_CACHE_TTL_MS = 10 * 60 * 1000;
 const JWT_CLOCK_SKEW_SEC = 60;
 
 const BETTER_AUTH_COOKIE_NAMES = [
-  '__Secure-better-auth.session_token',
-  'better-auth.session_token',
   '__Secure-iteinav.session_token',
   'iteinav.session_token',
+  '__Secure-better-auth.session_token',
+  'better-auth.session_token',
 ] as const;
 
 const TRUSTED_ITEI_ORIGINS = new Set([

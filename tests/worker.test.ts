@@ -24,6 +24,7 @@ import {
 } from '../iteinav-integration/iteinav-hono-mount';
 import app, {
   createAnnualApiRouter,
+  createStandaloneWorkerApp,
   QuotaGuardDO,
   STRICT_CSP_HEADER,
   type AnnualWorkerEnv,
@@ -1537,7 +1538,7 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
       expect(res.headers.get('content-security-policy')).toContain("default-src 'self'");
     });
 
-    it('configures wrangler.jsonc with workers_dev:false, preview_urls:false, ASSETS run_worker_first, and QuotaGuardDO SQLite migration', () => {
+    it('configures wrangler.jsonc with workers_dev:false, preview_urls:false, ASSETS run_worker_first:true, IDENTITY RPC binding, session auth vars, and QuotaGuardDO SQLite migration', () => {
       const wranglerPath = resolve(__dirname, '../wrangler.jsonc');
       const rawJsonc = readFileSync(wranglerPath, 'utf-8');
       const stripped = rawJsonc
@@ -1546,7 +1547,8 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
       const config = JSON.parse(stripped) as {
         workers_dev: boolean;
         preview_urls: boolean;
-        assets: { directory: string; binding: string; run_worker_first: string[] };
+        assets: { directory: string; binding: string; run_worker_first: boolean | string[] };
+        services?: Array<{ binding: string; service: string; entrypoint?: string }>;
         durable_objects: { bindings: Array<{ name: string; class_name: string }> };
         migrations: Array<{ tag: string; new_sqlite_classes?: string[] }>;
         vars: Record<string, string>;
@@ -1555,9 +1557,19 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
       expect(config.workers_dev).toBe(false);
       expect(config.preview_urls).toBe(false);
       expect(config.vars.ENVIRONMENT).toBe('production');
+      expect(config.vars.AUTH_MODE).toBe('session');
+      expect(config.vars.ITEINAV_LOGIN_URL).toBe(
+        'https://nav.sensor-cloud.org/sign-in?return_to=https%3A%2F%2Fannual.sensor-cloud.org%2F',
+      );
+      expect(config.vars.ITEINAV_LOGOUT_URL).toBe('https://nav.sensor-cloud.org/logout');
       expect(config.assets.directory).toBe('./dist');
       expect(config.assets.binding).toBe('ASSETS');
-      expect(config.assets.run_worker_first).toContain('/api/*');
+      expect(config.assets.run_worker_first).toBe(true);
+      expect(config.services).toContainEqual({
+        binding: 'IDENTITY',
+        service: 'iteinav-identity',
+        entrypoint: 'IdentityDirectory',
+      });
       expect(
         config.durable_objects.bindings.some((b) => b.class_name === 'QuotaGuardDO'),
       ).toBe(true);
@@ -2457,6 +2469,218 @@ describe('AC-010: ITEIAnnual Cloudflare Worker Backend, Dual-LLM Proxy, Zero-Tru
         teamAccount,
       );
       expect(unrelatedRes).toBeNull();
+    });
+
+    it('redirects unauthenticated GET/HEAD document visits with 302, blocks unauthenticated static assets with 401, serves authenticated SPA with no-store, and avoids redirect loops on 403/503 in standalone AUTH_MODE=session', async () => {
+      const loginUrl =
+        'https://nav.sensor-cloud.org/sign-in?return_to=https%3A%2F%2Fannual.sensor-cloud.org%2F';
+      let mode: 'unauth' | 'active' | 'disabled' | 'forbidden_role' | 'throw' = 'unauth';
+
+      const getAccountBySession = vi.fn(async (_cookie: string) => {
+        if (mode === 'active') {
+          return {
+            id: 'acc-test-01',
+            username: 'teststaff',
+            email: 'teststaff@itei.cn',
+            role: 'user',
+            active: true,
+            name: '测试员工',
+          } satisfies IdentityDirectoryAccount;
+        }
+        if (mode === 'disabled') {
+          return {
+            id: 'acc-disabled-01',
+            username: 'disabledstaff',
+            email: 'disabled@itei.cn',
+            role: 'user',
+            active: false,
+            name: '停用员工',
+          } satisfies IdentityDirectoryAccount;
+        }
+        if (mode === 'forbidden_role') {
+          return {
+            id: 'acc-guest-01',
+            username: 'gueststaff',
+            email: 'guest@itei.cn',
+            role: 'guest',
+            active: true,
+            name: '访客员工',
+          } satisfies IdentityDirectoryAccount;
+        }
+        if (mode === 'throw') {
+          throw new Error('IdentityDirectory RPC temporarily unavailable');
+        }
+        return null;
+      });
+
+      const assetsFetch = vi.fn(async (req: Request) => {
+        const pathname = new URL(req.url).pathname;
+        if (pathname.startsWith('/assets/')) {
+          return new Response('console.log("app");', {
+            status: 200,
+            headers: {
+              'content-type': 'application/javascript; charset=utf-8',
+              'cache-control': 'public, max-age=31536000, immutable',
+            },
+          });
+        }
+        return new Response(`<html><body>SPA:${pathname}</body></html>`, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      });
+
+      const standalone = createStandaloneWorkerApp({ now: () => FIXED_NOW_MS });
+      const baseEnv: AnnualWorkerEnv = {
+        ENVIRONMENT: 'production',
+        AUTH_MODE: 'session',
+        ITEINAV_LOGIN_URL: loginUrl,
+        IDENTITY: {
+          getAccountByEmail: vi.fn(async () => null),
+          getAccountBySession,
+        },
+        ASSETS: { fetch: assetsFetch },
+      };
+
+      // 1. Unauthenticated GET / -> 302 redirect to ITEINAV_LOGIN_URL, no-store, security headers, ASSETS not called
+      mode = 'unauth';
+      const unauthDocRes = await standalone.fetch(
+        new Request('https://annual.sensor-cloud.org/'),
+        baseEnv,
+      );
+      expect(unauthDocRes.status).toBe(302);
+      expect(unauthDocRes.headers.get('location')).toBe(loginUrl);
+      expect(unauthDocRes.headers.get('cache-control')).toBe('no-store');
+      expect(unauthDocRes.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(unauthDocRes.headers.get('x-frame-options')).toBe('DENY');
+      expect(unauthDocRes.headers.get('content-security-policy')).toBe(STRICT_CSP_HEADER);
+      expect(await unauthDocRes.text()).toBe('');
+      expect(assetsFetch).not.toHaveBeenCalled();
+
+      // Unauthenticated HEAD / and SPA subpath also redirect 302
+      const unauthHeadRes = await standalone.fetch(
+        new Request('https://annual.sensor-cloud.org/workspace/2026', { method: 'HEAD' }),
+        baseEnv,
+      );
+      expect(unauthHeadRes.status).toBe(302);
+      expect(unauthHeadRes.headers.get('location')).toBe(loginUrl);
+      expect(assetsFetch).not.toHaveBeenCalled();
+
+      // 2. Unauthenticated static asset (/assets/app.js) and non-GET/HEAD -> 401 JSON, no-store, ASSETS not called
+      const unauthAssetRes = await standalone.fetch(
+        new Request('https://annual.sensor-cloud.org/assets/app.js'),
+        baseEnv,
+      );
+      expect(unauthAssetRes.status).toBe(401);
+      expect(unauthAssetRes.headers.get('cache-control')).toBe('no-store');
+      expect(unauthAssetRes.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(unauthAssetRes.headers.get('content-security-policy')).toBe(STRICT_CSP_HEADER);
+      const unauthAssetJson = (await unauthAssetRes.json()) as {
+        ok: boolean;
+        error: { code: string; message: string };
+      };
+      expect(unauthAssetJson.ok).toBe(false);
+      expect(unauthAssetJson.error.code).toBe('unauthorized');
+      expect(assetsFetch).not.toHaveBeenCalled();
+
+      const unauthPostRes = await standalone.fetch(
+        new Request('https://annual.sensor-cloud.org/', { method: 'POST' }),
+        baseEnv,
+      );
+      expect(unauthPostRes.status).toBe(401);
+      expect(unauthPostRes.headers.get('cache-control')).toBe('no-store');
+      expect(assetsFetch).not.toHaveBeenCalled();
+
+      // 3. Authenticated GET / -> calls env.ASSETS.fetch, returns 200 with security headers & Cache-Control: no-store
+      mode = 'active';
+      const authDocRes = await standalone.fetch(
+        new Request('https://annual.sensor-cloud.org/', {
+          headers: { cookie: '__Secure-better-auth.session_token=sess_active_001' },
+        }),
+        baseEnv,
+      );
+      expect(authDocRes.status).toBe(200);
+      expect(assetsFetch).toHaveBeenCalledTimes(1);
+      expect(authDocRes.headers.get('cache-control')).toBe('no-store');
+      expect(authDocRes.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(authDocRes.headers.get('x-frame-options')).toBe('DENY');
+      expect(authDocRes.headers.get('content-security-policy')).toBe(STRICT_CSP_HEADER);
+      expect(await authDocRes.text()).toContain('SPA:/');
+
+      // Authenticated GET /assets/app.js -> serves asset preserving immutable cache-control + security headers
+      const authAssetRes = await standalone.fetch(
+        new Request('https://annual.sensor-cloud.org/assets/app.js', {
+          headers: { cookie: '__Secure-better-auth.session_token=sess_active_001' },
+        }),
+        baseEnv,
+      );
+      expect(authAssetRes.status).toBe(200);
+      expect(assetsFetch).toHaveBeenCalledTimes(2);
+      expect(authAssetRes.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
+      expect(authAssetRes.headers.get('content-security-policy')).toBe(STRICT_CSP_HEADER);
+
+      // 4. Disabled account (403), forbidden_role (403), and transient IDENTITY throw (503) -> NO 302 redirect loop; serve SPA document AND /assets/*
+      mode = 'disabled';
+      const disabledDocRes = await standalone.fetch(
+        new Request('https://annual.sensor-cloud.org/', {
+          headers: { cookie: '__Secure-iteinav.session_token=sess_disabled_001' },
+        }),
+        baseEnv,
+      );
+      expect(disabledDocRes.status).toBe(200);
+      expect(disabledDocRes.headers.get('location')).toBeNull();
+      expect(disabledDocRes.headers.get('cache-control')).toBe('no-store');
+      expect(assetsFetch).toHaveBeenCalledTimes(3);
+
+      const disabledAssetRes = await standalone.fetch(
+        new Request('https://annual.sensor-cloud.org/assets/app.js', {
+          headers: { cookie: '__Secure-iteinav.session_token=sess_disabled_001' },
+        }),
+        baseEnv,
+      );
+      expect(disabledAssetRes.status).toBe(200);
+      expect(assetsFetch).toHaveBeenCalledTimes(4);
+
+      mode = 'forbidden_role';
+      const forbiddenDocRes = await standalone.fetch(
+        new Request('https://annual.sensor-cloud.org/', {
+          headers: { cookie: '__Secure-iteinav.session_token=sess_guest_001' },
+        }),
+        baseEnv,
+      );
+      expect(forbiddenDocRes.status).toBe(200);
+      expect(forbiddenDocRes.headers.get('location')).toBeNull();
+      expect(assetsFetch).toHaveBeenCalledTimes(5);
+
+      const forbiddenAssetRes = await standalone.fetch(
+        new Request('https://annual.sensor-cloud.org/assets/app.js', {
+          headers: { cookie: '__Secure-iteinav.session_token=sess_guest_001' },
+        }),
+        baseEnv,
+      );
+      expect(forbiddenAssetRes.status).toBe(200);
+      expect(assetsFetch).toHaveBeenCalledTimes(6);
+
+      mode = 'throw';
+      const outageDocRes = await standalone.fetch(
+        new Request('https://annual.sensor-cloud.org/', {
+          headers: { cookie: '__Secure-iteinav.session_token=sess_outage_001' },
+        }),
+        baseEnv,
+      );
+      expect(outageDocRes.status).toBe(200);
+      expect(outageDocRes.headers.get('location')).toBeNull();
+      expect(outageDocRes.headers.get('cache-control')).toBe('no-store');
+      expect(assetsFetch).toHaveBeenCalledTimes(7);
+
+      const outageAssetRes = await standalone.fetch(
+        new Request('https://annual.sensor-cloud.org/assets/app.js', {
+          headers: { cookie: '__Secure-iteinav.session_token=sess_outage_001' },
+        }),
+        baseEnv,
+      );
+      expect(outageAssetRes.status).toBe(200);
+      expect(assetsFetch).toHaveBeenCalledTimes(8);
     });
   });
 });

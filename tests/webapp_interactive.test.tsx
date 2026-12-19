@@ -2485,13 +2485,13 @@ describe('Interactive Single-Page Workbench Flows', () => {
     });
   });
 
-  it('[Plan B] locks owner from authenticated real display name at 0 uploaded files, while deferring ASCII-only username to first valid report', async () => {
-    let viewerPayload: Record<string, unknown> = {
+  it('[Plan B] displays viewer.name in top bar while locking workspace owner strictly to the first uploaded report (never force-locking to viewer.name)', async () => {
+    const viewerPayload: Record<string, unknown> = {
       authenticated: true,
-      subject: 'user-chen',
-      username: 'chenshi',
-      name: '陈实',
-      role: 'member',
+      subject: 'user-admin',
+      username: 'admin',
+      name: '管理员',
+      role: 'admin',
     };
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -2509,54 +2509,44 @@ describe('Interactive Single-Page Workbench Flows', () => {
       return new Response('Not Found', { status: 404 });
     });
 
-    const wangM1 = await makeCustomWorkbookFile({
-      filename: '王明-1月.xlsx',
+    const zhangM1 = await makeCustomWorkbookFile({
+      filename: '张明-1月.xlsx',
       periodHeader: '2026年1月工作考评表',
-      employeeName: '王明',
-      entries: { 1: { content: '【他人月报】王明一月记录 - 10', days: 10 } },
+      employeeName: '张明',
+      entries: { 1: { content: '【重点课题】张明一月研发进展 - 10', days: 10 } },
     });
-    const chenM1 = await makeCustomWorkbookFile({
-      filename: '陈实-1月.xlsx',
-      periodHeader: '2026年1月工作考评表',
-      employeeName: '陈实',
-      entries: { 1: { content: '【本人月报】陈实一月记录 - 12', days: 12 } },
-    });
-
-    // Case 1: Real CJK viewer.name='陈实' immediately blocks 王明 even at 0 uploaded files
-    const first = render(<App />);
-    await waitFor(() => {
-      expect(screen.getByLabelText('当前已登录账号').textContent).toBe('陈实');
+    const liM2 = await makeCustomWorkbookFile({
+      filename: '李华-2月.xlsx',
+      periodHeader: '2026年2月工作考评表',
+      employeeName: '李华',
+      entries: { 1: { content: '【跨人干扰】李华二月记录 - 12', days: 12 } },
     });
 
-    uploadViaSlot(1, wangM1);
-    const rejectDialog = await screen.findByRole('dialog');
-    expect(rejectDialog.textContent).toContain('以下月报因人员或年度不符已被拦截');
-    expect(rejectDialog.textContent).toContain('王明');
-    expect(rejectDialog.textContent).toContain('陈实');
-    fireEvent.click(within(rejectDialog).getByRole('button', { name: '我知道了' }));
-    expect(screen.getByText('已上传 0 / 12 个月')).toBeTruthy();
-    first.unmount();
-
-    // Case 2: ASCII username === name ('chenshi_dev') defers locking to first uploaded report
-    window.sessionStorage.clear();
-    viewerPayload = {
-      authenticated: true,
-      subject: 'user-ascii',
-      username: 'chenshi_dev',
-      name: 'chenshi_dev',
-      role: 'member',
-    };
+    // 1. Top bar displays viewer.name ('管理员'), AND uploading 张明 into empty workspace succeeds and locks workspace to 张明
     render(<App />);
     await waitFor(() => {
-      expect(screen.getByLabelText('当前已登录账号').textContent).toBe('chenshi_dev');
+      expect(screen.getByLabelText('当前已登录账号').textContent).toBe('管理员');
     });
 
-    uploadViaSlot(1, chenM1);
+    uploadViaSlot(1, zhangM1);
     await waitFor(() => {
-      expect(screen.getByText('陈实 · 2026 年度')).toBeTruthy();
-      expect(screen.getByText('陈实-1月')).toBeTruthy();
+      expect(screen.getByText('张明 · 2026 年度')).toBeTruthy();
+      expect(screen.getByText('张明-1月')).toBeTruthy();
     });
     expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByLabelText('当前已登录账号').textContent).toBe('管理员');
+    expect(screen.getByText('已上传 1 / 12 个月（尚缺 11 个月）')).toBeTruthy();
+
+    // 2. Subsequently uploading a second person's report (李华) into the same year workspace IS STILL REJECTED against owner 张明
+    uploadViaSlot(2, liM2);
+    const rejectDialog = await screen.findByRole('dialog');
+    expect(rejectDialog.textContent).toContain('以下月报因人员或年度不符已被拦截');
+    expect(rejectDialog.textContent).toContain('李华');
+    expect(rejectDialog.textContent).toContain('张明');
+    fireEvent.click(within(rejectDialog).getByRole('button', { name: '我知道了' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByText('已上传 1 / 12 个月（尚缺 11 个月）')).toBeTruthy();
+    expect(screen.getByLabelText('当前已登录账号').textContent).toBe('管理员');
   });
 
   it('[Batch C2] enforces full-page ITEINav login gate on 401/403/unauthenticated health, sanitizes unsafe loginUrl, hides calendar & year switcher, and recovers on re-probe', async () => {

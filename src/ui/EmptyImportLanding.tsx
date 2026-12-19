@@ -579,7 +579,7 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
             </div>
             <div className="itei-modal-body">
               <p className="itei-modal-text">
-                以下文件不符合「姓名-月份」命名格式（例如：陈实-1月、陈实-04），已被自动拦截。请修改文件名后重新批量上传，或直接点击下方对应月份槽位逐个上传：
+                以下文件不符合「姓名-月份」命名格式（例如：张明-1月、张明-04），已被自动拦截。请修改文件名后重新批量上传，或直接点击下方对应月份槽位逐个上传：
               </p>
               <ul className="itei-modal-alert-list">
                 {invalidBatchFilenames.map((name, idx) => (
@@ -617,7 +617,7 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
             </div>
             <div className="itei-modal-body">
               <p className="itei-modal-text">
-                一次性批量上传时，请先将文件名修改为「姓名-月份」格式（例如：陈实-1月、陈实-04），否则将被拦截；如果不方便改名，可直接点击下方 1–12 月对应月份槽位逐个上传。
+                一次性批量上传时，请先将文件名修改为「姓名-月份」格式（例如：张明-1月、张明-04），否则将被拦截；如果不方便改名，可直接点击下方 1–12 月对应月份槽位逐个上传。
               </p>
             </div>
             <div className="itei-modal-actions">
