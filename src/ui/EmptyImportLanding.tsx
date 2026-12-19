@@ -366,6 +366,7 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
           e.preventDefault();
           setIsDragActive(false);
           setDragOverMonth(null);
+          if (isProcessing) return;
           void handleBatchFileList(e.dataTransfer.files);
         }}
       >
@@ -426,6 +427,7 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
                     e.stopPropagation();
                     setDragOverMonth(null);
                     setIsDragActive(false);
+                    if (isProcessing) return;
                     void handleSingleSlotFileList(e.dataTransfer.files, m);
                   }}
                 >
@@ -526,6 +528,7 @@ export function EmptyImportLanding(props: EmptyImportLandingProps): JSX.Element 
                   e.stopPropagation();
                   setDragOverMonth(null);
                   setIsDragActive(false);
+                  if (isProcessing) return;
                   void handleSingleSlotFileList(e.dataTransfer.files, m);
                 }}
               >

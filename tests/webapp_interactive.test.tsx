@@ -16,7 +16,8 @@ import {
   saveAccountWorkspaceState,
   type PersistedAccountState,
 } from '../src/core/accountStore';
-import { App } from '../src/App';
+import { App, sanitizeSameOriginAuthPath } from '../src/App';
+import { EmptyImportLanding } from '../src/ui/EmptyImportLanding';
 
 const ORIGINAL_INDEXED_DB = globalThis.indexedDB;
 
@@ -2884,5 +2885,701 @@ describe('Interactive Single-Page Workbench Flows', () => {
         value: origBC,
       });
     }
+  });
+
+  it('[Audit2 P1-1] chains 3 different-hash Month 1 files cleanly, disables replacement modal buttons and ignores double-click/Escape while processing', async () => {
+    const m1V1 = await makeCustomWorkbookFile({
+      filename: '陈实-1月.xlsx',
+      periodHeader: '2026年1月工作考评表',
+      employeeName: '陈实',
+      entries: { 1: { content: '【24工业MEMS】第一版一月任务 - 10', days: 10 } },
+    });
+    const m1V2 = await makeCustomWorkbookFile({
+      filename: '陈实-01.xlsx',
+      periodHeader: '2026年1月工作考评表',
+      employeeName: '陈实',
+      entries: { 1: { content: '【24工业MEMS】第二版一月修订 - 14', days: 14 } },
+    });
+    const m1V3 = await makeCustomWorkbookFile({
+      filename: '2026-陈实-1月.xlsx',
+      periodHeader: '2026年1月工作考评表',
+      employeeName: '陈实',
+      entries: { 1: { content: '【24工业MEMS】第三版一月终稿 - 19', days: 19 } },
+    });
+
+    render(<App />);
+
+    fireEvent.change(screen.getByLabelText('批量选择月度考评表 .xlsx 文件'), {
+      target: { files: [m1V1, m1V2, m1V3] },
+    });
+
+    // V1 lands immediately (10 days); V2 & V3 are queued in replacement modal
+    const firstDialog = await screen.findByRole('dialog');
+    expect(firstDialog.textContent).toContain('确认替换已有月份文件');
+    expect(firstDialog.textContent).toContain('还有 1 份同月份文件待逐一确认');
+    expect(screen.getByLabelText(/1 月已上传.*10 天/)).toBeTruthy();
+
+    const confirmBtn1 = within(firstDialog).getByRole('button', { name: '确认替换' }) as HTMLButtonElement;
+    const cancelBtn1 = within(firstDialog).getByRole('button', { name: '取消保留原文件' }) as HTMLButtonElement;
+
+    // Double-click 确认替换 + Escape + cancel while V2 replacement is in-flight -> MUST NOT drop or cancel V3!
+    fireEvent.click(confirmBtn1);
+    expect(confirmBtn1.disabled).toBe(true);
+    expect(cancelBtn1.disabled).toBe(true);
+    fireEvent.click(confirmBtn1);
+    fireEvent.click(cancelBtn1);
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // V2 completes cleanly -> 14 days applied, V3 now promoted to index 0 with re-enabled buttons & no remaining subnote
+    await waitFor(() => {
+      expect(screen.getByLabelText(/1 月已上传.*14 天/)).toBeTruthy();
+      const secondDialog = screen.getByRole('dialog');
+      expect(secondDialog.textContent).not.toContain('还有 1 份同月份文件待逐一确认');
+      const btn = within(secondDialog).getByRole('button', { name: '确认替换' }) as HTMLButtonElement;
+      expect(btn.disabled).toBe(false);
+    });
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // Confirm V3 -> cleanly applies 19 days without hash-mismatch cancellation!
+    const secondDialog = screen.getByRole('dialog');
+    fireEvent.click(within(secondDialog).getByRole('button', { name: '确认替换' }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(screen.getByLabelText(/1 月已上传.*19 天/)).toBeTruthy();
+    });
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('[Audit2 P1-4 & P2-7] preserves authenticated session and unsaved edit on transient 503/identity_unavailable/access_unavailable, and keeps unauthenticated auth gate locked on network error/5xx/missing viewer', async () => {
+    const idbHarness = installInMemoryIndexedDb();
+    const subject = 'chenshi@itei.cn';
+    const scope = normalizeAccountScope(subject);
+
+    let healthResponder: () => Promise<Response> = async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          llmConfigured: false,
+          activeProvider: 'offline-deterministic',
+          auth: { loginUrl: '/sign-in', logoutUrl: '/logout' },
+          viewer: {
+            authenticated: true,
+            subject,
+            username: 'chenshi',
+            name: '陈实',
+            email: subject,
+            role: 'user',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/annual/health')) {
+        return healthResponder();
+      }
+      return Promise.resolve(new Response('Not Found', { status: 404 }));
+    });
+
+    // Part A: Authenticated user receiving transient identity_unavailable / access_unavailable / 503
+    const authMount = render(<App />);
+    await waitFor(() => {
+      expect(screen.getByLabelText('当前已登录账号').textContent).toBe('陈实');
+    });
+
+    const m1 = await makeCustomWorkbookFile({
+      filename: '陈实-1月.xlsx',
+      periodHeader: '2026年1月工作考评表',
+      employeeName: '陈实',
+      entries: { 1: { content: '【24工业MEMS】一月测试数据 - 12', days: 12 } },
+    });
+    await uploadOnLandingAndEnter([m1]);
+    await waitFor(() => {
+      expect(screen.getByLabelText('仪综所年度考核表正文')).toBeTruthy();
+    });
+
+    // Make an inline edit so a debounced auto-save is pending
+    const unsavedText = '瞬时后端波动期间绝对不能丢失的自评定稿。';
+    fireEvent.click(screen.getByTitle('点击编辑「自我评价」'));
+    fireEvent.change(screen.getByLabelText(/编辑：自我评价/), {
+      target: { value: unsavedText },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '完成修改' }));
+
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'visible',
+    });
+
+    // Transient 200 with code: 'identity_unavailable'
+    healthResponder = async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          viewer: { authenticated: false, code: 'identity_unavailable' },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    fireEvent(document, new Event('visibilitychange'));
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(screen.queryByRole('main', { name: 'ITEINav 身份认证门禁' })).toBeNull();
+    expect(screen.getByLabelText('当前已登录账号').textContent).toBe('陈实');
+    expect(screen.getByLabelText('仪综所年度考核表正文').textContent).toContain(unsavedText);
+
+    // Transient 200 with code: 'access_unavailable'
+    healthResponder = async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          viewer: { authenticated: false, code: 'access_unavailable' },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    fireEvent(document, new Event('visibilitychange'));
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(screen.queryByRole('main', { name: 'ITEINav 身份认证门禁' })).toBeNull();
+    expect(screen.getByLabelText('当前已登录账号').textContent).toBe('陈实');
+
+    // Transient HTTP 503
+    healthResponder = async () =>
+      new Response(JSON.stringify({ ok: false }), {
+        status: 503,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    fireEvent(document, new Event('visibilitychange'));
+
+    // Pending auto-save MUST still complete and persist the edit under authenticated scope!
+    await waitFor(() => {
+      expect(screen.getByText('已自动保存')).toBeTruthy();
+    });
+    expect(screen.queryByRole('main', { name: 'ITEINav 身份认证门禁' })).toBeNull();
+    const persistedAfterOutage = await loadAccountWorkspaceState(scope);
+    expect(persistedAfterOutage?.partitionsByKey['year:2026']?.docFieldOverrides.selfEvaluation).toBe(
+      unsavedText,
+    );
+    authMount.unmount();
+
+    // Part B: Unauthenticated user behind authGateState clicking 重新检测登录状态 during network error / 503 / 200 missing viewer
+    window.sessionStorage.clear();
+    idbHarness.openCalls.length = 0;
+    healthResponder = async () => new Response('Unauthorized', { status: 401 });
+
+    const gateMount = render(<App />);
+    const gate = await screen.findByRole('main', { name: 'ITEINav 身份认证门禁' });
+    expect(within(gate).getByText('请通过 ITEINav 登录后使用')).toBeTruthy();
+    expect(idbHarness.openCalls).toHaveLength(0);
+
+    // 1. Network failure on re-probe -> stays locked, does NOT flip to local-offline (zero IDB opens)
+    healthResponder = async () => {
+      throw new Error('offline network');
+    };
+    fireEvent.click(within(gate).getByRole('button', { name: '重新检测登录状态' }));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.getByRole('main', { name: 'ITEINav 身份认证门禁' })).toBeTruthy();
+    expect(idbHarness.openCalls).toHaveLength(0);
+
+    // 2. HTTP 503 on re-probe -> stays locked, zero IDB opens
+    healthResponder = async () => new Response('Service Unavailable', { status: 503 });
+    fireEvent.click(screen.getByRole('button', { name: '重新检测登录状态' }));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.getByRole('main', { name: 'ITEINav 身份认证门禁' })).toBeTruthy();
+    expect(idbHarness.openCalls).toHaveLength(0);
+
+    // 3. HTTP 200 missing viewer -> stays locked, MUST NOT clear authGateState or flip to local-offline
+    healthResponder = async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    fireEvent.click(screen.getByRole('button', { name: '重新检测登录状态' }));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.getByRole('main', { name: 'ITEINav 身份认证门禁' })).toBeTruthy();
+    expect(screen.queryByRole('main', { name: '上传月度工作总结' })).toBeNull();
+    expect(idbHarness.openCalls).toHaveLength(0);
+    gateMount.unmount();
+  });
+
+  it('[Audit2 P1-5] cross-tab ACCOUNT_UPDATED switching selectedYear 2026 -> 2025 invalidates open 2026 replacement modal and aborts in-flight 2026 file read', async () => {
+    installInMemoryIndexedDb();
+    const origBC = globalThis.BroadcastChannel;
+    const listeners = new Set<(ev: MessageEvent) => void>();
+    class MockBC {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      private handler = (ev: MessageEvent) => this.onmessage?.(ev);
+      constructor(_name: string) {
+        listeners.add(this.handler);
+      }
+      postMessage(data: unknown) {
+        for (const fn of listeners) {
+          fn(new MessageEvent('message', { data }));
+        }
+      }
+      close() {
+        listeners.delete(this.handler);
+      }
+    }
+    Object.defineProperty(globalThis, 'BroadcastChannel', {
+      configurable: true,
+      writable: true,
+      value: MockBC,
+    });
+
+    try {
+      const m1_2026 = await makeCustomWorkbookFile({
+        filename: '陈实-1月.xlsx',
+        periodHeader: '2026年1月工作考评表',
+        employeeName: '陈实',
+        entries: { 1: { content: '【2026一月】原版内容 - 10', days: 10 } },
+      });
+      const m1_2026Candidate = await makeCustomWorkbookFile({
+        filename: '陈实-1月.xlsx',
+        periodHeader: '2026年1月工作考评表',
+        employeeName: '陈实',
+        entries: { 1: { content: '【2026一月】候选项内容 - 15', days: 15 } },
+      });
+      const m2_2026Yearless = await makeCustomWorkbookFile({
+        filename: '陈实-2月.xlsx',
+        periodHeader: '2月工作考评表',
+        employeeName: '陈实',
+        entries: { 6: { content: '【2026在途读取】绝对不可落入2025 - 13', days: 13 } },
+      });
+
+      const m1_2025Input = await buildMonthlyWorkbookFromOnlineDraft({
+        year: 2025,
+        month: 1,
+        employeeName: '陈实',
+        entries: { 1: { content: '【2025一月】独立年度记录 - 17', days: 17 } },
+      });
+      const pipe2025 = await runAnnualSynthesisPipeline({ monthlyFiles: [m1_2025Input] });
+
+      render(<App />);
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Seed 2026 Month 1 and let auto-save persist to IndexedDB
+      uploadViaSlot(1, m1_2026);
+      await waitFor(() => {
+        expect(screen.getByLabelText(/1 月已上传.*10 天/)).toBeTruthy();
+      });
+      await new Promise((r) => setTimeout(r, 240));
+
+      const persisted2026 = await loadAccountWorkspaceState('local-offline');
+      expect(persisted2026?.partitionsByKey['year:2026']).toBeDefined();
+
+      // Part 1: Open 2026 Month 1 replacement modal, then remote tab switches selectedYear to 2025
+      // WHILE KEEPING year:2026 intact with the SAME Month 1 hash!
+      uploadViaSlot(1, m1_2026Candidate);
+      const replaceModal = await screen.findByRole('dialog');
+      expect(replaceModal.textContent).toContain('确认替换已有月份文件');
+
+      const switchTs1 = Date.now() + 5000;
+      const synced2025Selected: PersistedAccountState = {
+        schemaVersion: 1,
+        accountScope: 'local-offline',
+        selectedYear: 2025,
+        activePartitionKey: 'year:2025',
+        partitionsByKey: {
+          'year:2026': persisted2026!.partitionsByKey['year:2026'],
+          'year:2025': {
+            key: 'year:2025',
+            label: '陈实 · 2025 年度',
+            employeeName: '陈实',
+            year: 2025,
+            yearLocked: true,
+            isFrozen: false,
+            seedReports: [],
+            monthlyFiles: [m1_2025Input],
+            filesByMonth: { 1: m1_2025Input },
+            priorFileName: null,
+            priorBuffer: null,
+            priorBaseline: null,
+            meta: pipe2025.resolvedMeta,
+            bundle: pipe2025.bundle,
+            baseDisambiguation: pipe2025.disambiguation,
+            disambiguation: pipe2025.disambiguation,
+            selectedOptions: {},
+            confirmedArbitrations: {},
+            userDisambigPatches: [],
+            llmDisambigPatch: null,
+            llmSynthPatch: null,
+            docFieldOverrides: {},
+            segmentOverrides: {},
+            draftsByMonth: {},
+            ledger: pipe2025.ledger,
+            updatedAt: switchTs1,
+          },
+        },
+        updatedAt: switchTs1,
+      };
+      await saveAccountWorkspaceState(synced2025Selected);
+
+      const remoteChannel = new MockBC('itei_annual_account_sync_v1');
+      remoteChannel.postMessage({
+        type: 'ACCOUNT_UPDATED',
+        accountScope: 'local-offline',
+        updatedAt: switchTs1,
+        senderId: 'other-tab-p1-5',
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText('陈实 · 2025 年度')).toBeTruthy();
+        expect(screen.getByLabelText(/1 月已上传.*17 天/)).toBeTruthy();
+        expect(screen.queryByRole('dialog')).toBeNull();
+      });
+
+      // Part 2: Switch back to 2026, wait for auto-save, start a slow in-flight File.arrayBuffer() read on 2026 slot 2,
+      // then remote tab broadcasts ACCOUNT_UPDATED switching selectedYear back to 2025 before arrayBuffer resolves!
+      switchSummaryYear(2026);
+      await waitFor(() => {
+        expect(screen.getByText('陈实 · 2026 年度')).toBeTruthy();
+      });
+      await new Promise((r) => setTimeout(r, 240));
+
+      const realBuf = await m2_2026Yearless.arrayBuffer();
+      let resolveSlowRead!: (buf: ArrayBuffer) => void;
+      const slowFile = new File([realBuf], '陈实-2月.xlsx', {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+      Object.defineProperty(slowFile, 'arrayBuffer', {
+        value: () =>
+          new Promise<ArrayBuffer>((res) => {
+            resolveSlowRead = res;
+          }),
+      });
+
+      uploadViaSlot(2, slowFile);
+
+      const switchTs2 = switchTs1 + 5000;
+      await saveAccountWorkspaceState({
+        ...synced2025Selected,
+        updatedAt: switchTs2,
+      });
+      remoteChannel.postMessage({
+        type: 'ACCOUNT_UPDATED',
+        accountScope: 'local-offline',
+        updatedAt: switchTs2,
+        senderId: 'other-tab-p1-5',
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText('陈实 · 2025 年度')).toBeTruthy();
+        expect(screen.getByText('已上传 1 / 12 个月（尚缺 11 个月）')).toBeTruthy();
+      });
+
+      // Now resolve the slow 2026 read -> MUST abort cleanly and NEVER land in 2025!
+      resolveSlowRead(realBuf);
+      await new Promise((r) => setTimeout(r, 80));
+
+      expect(screen.getByText('陈实 · 2025 年度')).toBeTruthy();
+      expect(screen.getByText('已上传 1 / 12 个月（尚缺 11 个月）')).toBeTruthy();
+      expect(screen.queryByLabelText(/^2 月已上传/)).toBeNull();
+    } finally {
+      Object.defineProperty(globalThis, 'BroadcastChannel', {
+        configurable: true,
+        writable: true,
+        value: origBC,
+      });
+    }
+  });
+
+  it('[Audit2 P1-6] locks sibling tab immediately on ACCOUNT_LOGGED_OUT (canceling auto-save and clearing sessionStorage) and broadcasts ACCOUNT_LOGGED_OUT before deleteDatabase on handleLogout', async () => {
+    const idbHarness = installInMemoryIndexedDb();
+    const origBC = globalThis.BroadcastChannel;
+    const listeners = new Set<(ev: MessageEvent) => void>();
+    const eventOrder: string[] = [];
+
+    // Wrap indexedDB.deleteDatabase to trace exact ordering relative to BroadcastChannel
+    const wrappedFactory = globalThis.indexedDB;
+    const origDeleteDatabase = wrappedFactory.deleteDatabase.bind(wrappedFactory);
+    wrappedFactory.deleteDatabase = ((name: string) => {
+      eventOrder.push(`idb:deleteDatabase:${name}`);
+      return origDeleteDatabase(name);
+    }) as typeof wrappedFactory.deleteDatabase;
+
+    class TraceMockBC {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      private handler = (ev: MessageEvent) => this.onmessage?.(ev);
+      constructor(_name: string) {
+        listeners.add(this.handler);
+      }
+      postMessage(data: unknown) {
+        const rec = data as { type?: string };
+        if (rec?.type) {
+          eventOrder.push(`bc:${rec.type}`);
+        }
+        for (const fn of listeners) {
+          fn(new MessageEvent('message', { data }));
+        }
+      }
+      close() {
+        listeners.delete(this.handler);
+      }
+    }
+    Object.defineProperty(globalThis, 'BroadcastChannel', {
+      configurable: true,
+      writable: true,
+      value: TraceMockBC,
+    });
+
+    try {
+      const subject = 'chenshi@itei.cn';
+      const scope = normalizeAccountScope(subject);
+      const dbName = getAccountDbName(scope);
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.includes('/api/annual/health')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              llmConfigured: false,
+              activeProvider: 'offline-deterministic',
+              auth: { loginUrl: '/sign-in', logoutUrl: '/logout' },
+              viewer: {
+                authenticated: true,
+                subject,
+                username: 'chenshi',
+                name: '陈实',
+                email: subject,
+                role: 'user',
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/annual/logout')) {
+          return new Response(JSON.stringify({ ok: true, logoutUrl: '/logout' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      });
+
+      // Part A: Sibling tab receives ACCOUNT_LOGGED_OUT during pending auto-save debounce
+      const siblingMount = render(<App />);
+      await waitFor(() => {
+        expect(screen.getByLabelText('当前已登录账号').textContent).toBe('陈实');
+      });
+
+      const m1 = await makeCustomWorkbookFile({
+        filename: '陈实-1月.xlsx',
+        periodHeader: '2026年1月工作考评表',
+        employeeName: '陈实',
+        entries: { 1: { content: '【涉密任务】兄弟标签页工作数据 - 11', days: 11 } },
+      });
+      await uploadOnLandingAndEnter([m1]);
+      await waitFor(() => {
+        expect(screen.getByText('已自动保存')).toBeTruthy();
+      });
+
+      // Trigger an unsaved local edit (pending debounced auto-save)
+      const unsavedBeforeLogout = '登出瞬间必须被取消的待保存自评文本。';
+      fireEvent.click(screen.getByTitle('点击编辑「自我评价」'));
+      fireEvent.change(screen.getByLabelText(/编辑：自我评价/), {
+        target: { value: unsavedBeforeLogout },
+      });
+      fireEvent.click(screen.getByRole('button', { name: '完成修改' }));
+      expect(window.sessionStorage.getItem('itei-annual-active-subject')).toBe(subject);
+
+      // Simulate sibling tab receiving ACCOUNT_LOGGED_OUT from another tab
+      const remoteChannel = new TraceMockBC('itei_annual_account_sync_v1');
+      remoteChannel.postMessage({
+        type: 'ACCOUNT_LOGGED_OUT',
+        accountScope: scope,
+        senderId: 'remote-logout-tab',
+      });
+
+      await waitFor(() => {
+        const gate = screen.getByRole('main', { name: 'ITEINav 身份认证门禁' });
+        expect(within(gate).getByText('请通过 ITEINav 登录后使用')).toBeTruthy();
+      });
+      expect(screen.queryByLabelText('当前已登录账号')).toBeNull();
+      expect(window.sessionStorage.getItem('itei-annual-active-subject')).toBeNull();
+      expect(document.body.textContent).not.toContain('涉密任务');
+
+      // Wait past auto-save debounce -> cancelled auto-save MUST NOT write unsaved text to IDB!
+      await new Promise((r) => setTimeout(r, 240));
+      const storedAfterLogoutSignal = await loadAccountWorkspaceState(scope);
+      expect(
+        storedAfterLogoutSignal?.partitionsByKey['year:2026']?.docFieldOverrides.selfEvaluation,
+      ).not.toBe(unsavedBeforeLogout);
+      siblingMount.unmount();
+
+      // Part B: handleLogout broadcasts ACCOUNT_LOGGED_OUT BEFORE calling deleteDatabase, then ACCOUNT_CLEARED after
+      eventOrder.length = 0;
+      const onNavigateToUrl = vi.fn();
+      const logoutMount = render(<App onNavigateToUrl={onNavigateToUrl} />);
+      await waitFor(() => {
+        expect(screen.getByLabelText('当前已登录账号').textContent).toBe('陈实');
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: '退出登录' }));
+      await waitFor(() => {
+        expect(onNavigateToUrl).toHaveBeenCalledWith('/logout');
+      });
+
+      const loggedOutIdx = eventOrder.indexOf('bc:ACCOUNT_LOGGED_OUT');
+      const deleteIdx = eventOrder.indexOf(`idb:deleteDatabase:${dbName}`);
+      const clearedIdx = eventOrder.indexOf('bc:ACCOUNT_CLEARED');
+
+      expect(loggedOutIdx).toBeGreaterThanOrEqual(0);
+      expect(deleteIdx).toBeGreaterThan(loggedOutIdx);
+      expect(clearedIdx).toBeGreaterThan(deleteIdx);
+      expect(idbHarness.deleteCalls).toContain(dbName);
+      logoutMount.unmount();
+    } finally {
+      Object.defineProperty(globalThis, 'BroadcastChannel', {
+        configurable: true,
+        writable: true,
+        value: origBC,
+      });
+    }
+  });
+
+  it('[Audit2 P2-9] allows trusted https://nav.sensor-cloud.org origin in sanitizeSameOriginAuthPath while rejecting untrusted external origins', () => {
+    expect(
+      sanitizeSameOriginAuthPath('https://nav.sensor-cloud.org/sign-in', '/sign-in'),
+    ).toBe('https://nav.sensor-cloud.org/sign-in');
+    expect(
+      sanitizeSameOriginAuthPath(
+        'https://nav.sensor-cloud.org/sign-in?next=%2Fannual',
+        '/sign-in',
+      ),
+    ).toBe('https://nav.sensor-cloud.org/sign-in?next=%2Fannual');
+    expect(
+      sanitizeSameOriginAuthPath('https://nav.sensor-cloud.org/logout', '/logout'),
+    ).toBe('https://nav.sensor-cloud.org/logout');
+    expect(sanitizeSameOriginAuthPath('/auth/sign-in?next=%2Fannual', '/sign-in')).toBe(
+      '/auth/sign-in?next=%2Fannual',
+    );
+
+    // Reject untrusted origins, downgraded http, lookalike hostnames, userinfo, protocol-relative, javascript, and backslashes
+    expect(sanitizeSameOriginAuthPath('https://evil.example/phish', '/sign-in')).toBe('/sign-in');
+    expect(sanitizeSameOriginAuthPath('http://nav.sensor-cloud.org/sign-in', '/sign-in')).toBe(
+      '/sign-in',
+    );
+    expect(
+      sanitizeSameOriginAuthPath('https://nav.sensor-cloud.org.evil.example/sign-in', '/sign-in'),
+    ).toBe('/sign-in');
+    expect(
+      sanitizeSameOriginAuthPath('https://nav.sensor-cloud.org@evil.example/sign-in', '/sign-in'),
+    ).toBe('/sign-in');
+    expect(sanitizeSameOriginAuthPath('//nav.sensor-cloud.org/sign-in', '/sign-in')).toBe(
+      '/sign-in',
+    );
+    expect(sanitizeSameOriginAuthPath('//evil.example/out', '/logout')).toBe('/logout');
+    expect(sanitizeSameOriginAuthPath('javascript:alert(1)', '/sign-in')).toBe('/sign-in');
+    expect(
+      sanitizeSameOriginAuthPath('https://nav.sensor-cloud.org//evil.example', '/sign-in'),
+    ).toBe('/sign-in');
+    expect(
+      sanitizeSameOriginAuthPath('https://nav.sensor-cloud.org/sign-in\\evil', '/sign-in'),
+    ).toBe('/sign-in');
+  });
+
+  it('[Audit2 P2-10] suppresses misleading in-batch duplicate modal when identical copies were rejected for wrong year or wrong person', async () => {
+    const f2025Copy1 = await makeCustomWorkbookFile({
+      filename: '2025年陈实-1月.xlsx',
+      periodHeader: '2025年1月工作考评表',
+      employeeName: '陈实',
+      entries: { 1: { content: '【2025跨年文件】一月记录 - 10', days: 10 } },
+    });
+    const identicalBytes = new Uint8Array(await f2025Copy1.arrayBuffer());
+    const f2025Copy2 = new File([identicalBytes], '2025-陈实-1月.xlsx', {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+
+    render(<App />);
+
+    // Default year is 2026 年度 -> upload 2 identical copies of 2025 report
+    fireEvent.change(screen.getByLabelText('批量选择月度考评表 .xlsx 文件'), {
+      target: { files: [f2025Copy1, f2025Copy2] },
+    });
+
+    const rejectModal = await screen.findByRole('dialog');
+    expect(rejectModal.textContent).toContain('以下月报因人员或年度不符已被拦截');
+    expect(rejectModal.textContent).toContain('2025 年度月报');
+    fireEvent.click(within(rejectModal).getByRole('button', { name: '我知道了' }));
+
+    // MUST NOT display a misleading "已上传 陈实-1月" duplicate-hash modal!
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByText('已上传 0 / 12 个月')).toBeTruthy();
+  });
+
+  it('[Audit2 P2-11] guards EmptyImportLanding onDrop while isProcessing and serializes rapid remove + upload without losing either operation', async () => {
+    // Part 1: EmptyImportLanding ignores panel and slot drops while isProcessing is true
+    const onUploadMonthly = vi.fn();
+    const dropFile = await makeCustomWorkbookFile({
+      filename: '陈实-2月.xlsx',
+      periodHeader: '2026年2月工作考评表',
+      employeeName: '陈实',
+      entries: { 1: { content: '【处理中拖拽】应被忽略 - 8', days: 8 } },
+    });
+
+    const landingMount = render(
+      <EmptyImportLanding
+        isProcessing={true}
+        selectedYear={2026}
+        onUploadMonthly={onUploadMonthly}
+      />,
+    );
+
+    const panel = screen.getByLabelText('月度工作总结上传进度');
+    fireEvent.drop(panel, { dataTransfer: { files: [dropFile] } });
+    const emptySlot2 = screen.getByRole('button', { name: /^2 月未上传/ }).parentElement!;
+    fireEvent.drop(emptySlot2, { dataTransfer: { files: [dropFile] } });
+
+    await new Promise((r) => setTimeout(r, 40));
+    expect(onUploadMonthly).not.toHaveBeenCalled();
+    landingMount.unmount();
+
+    // Part 2: Rapid remove Month 1 + immediate upload Month 3 on App serializes via uploadQueueRef
+    const m1 = await makeCustomWorkbookFile({
+      filename: '陈实-1月.xlsx',
+      periodHeader: '2026年1月工作考评表',
+      employeeName: '陈实',
+      entries: { 1: { content: '【一月待移除】初始记录 - 10', days: 10 } },
+    });
+    const m2 = await makeCustomWorkbookFile({
+      filename: '陈实-2月.xlsx',
+      periodHeader: '2026年2月工作考评表',
+      employeeName: '陈实',
+      entries: { 6: { content: '【二月保留】核心记录 - 9', days: 9 } },
+    });
+    const m3 = await makeCustomWorkbookFile({
+      filename: '陈实-3月.xlsx',
+      periodHeader: '2026年3月工作考评表',
+      employeeName: '陈实',
+      entries: { 6: { content: '【三月并发上传】新增记录 - 12', days: 12 } },
+    });
+
+    render(<App />);
+    fireEvent.change(screen.getByLabelText('批量选择月度考评表 .xlsx 文件'), {
+      target: { files: [m1, m2] },
+    });
+    await waitFor(() => {
+      expect(screen.getByText('已上传 2 / 12 个月（尚缺 10 个月）')).toBeTruthy();
+    });
+
+    // Hover Month 1 -> click 移除 AND immediately upload Month 3 in the same tick!
+    const m1Cell = screen.getByLabelText(/1 月已上传.*10 天/);
+    fireEvent.mouseEnter(m1Cell.parentElement!);
+    const pop1 = screen.getByRole('tooltip', { name: '1 月文件信息' });
+    fireEvent.click(within(pop1).getByRole('button', { name: /移除/ }));
+    fireEvent.change(screen.getByLabelText('批量选择月度考评表 .xlsx 文件'), {
+      target: { files: [m3] },
+    });
+
+    // Final result MUST have Month 1 removed, Month 2 preserved, AND Month 3 added (2 months: 9 + 12 = 21 days)!
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /^1 月未上传/ })).toBeTruthy();
+      expect(screen.getByLabelText(/^2 月已上传.*9 天/)).toBeTruthy();
+      expect(screen.getByLabelText(/^3 月已上传.*12 天/)).toBeTruthy();
+      expect(screen.getByText('已上传 2 / 12 个月（尚缺 10 个月）')).toBeTruthy();
+    });
   });
 });

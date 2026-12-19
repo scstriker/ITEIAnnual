@@ -75,6 +75,7 @@ export interface PersistedAccountState {
 
 export type AccountSyncEvent =
   | { type: 'ACCOUNT_CLEARED'; accountScope: string; senderId: string }
+  | { type: 'ACCOUNT_LOGGED_OUT'; accountScope: string; senderId: string }
   | { type: 'ACCOUNT_UPDATED'; accountScope: string; updatedAt: number; senderId: string };
 
 interface StoredRootRecord {
@@ -766,7 +767,7 @@ function isValidAccountSyncEvent(raw: unknown): raw is AccountSyncEvent {
   if (typeof candidate.senderId !== 'string' || candidate.senderId.trim().length === 0) {
     return false;
   }
-  if (candidate.type === 'ACCOUNT_CLEARED') {
+  if (candidate.type === 'ACCOUNT_CLEARED' || candidate.type === 'ACCOUNT_LOGGED_OUT') {
     return true;
   }
   if (candidate.type === 'ACCOUNT_UPDATED') {

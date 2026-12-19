@@ -994,6 +994,64 @@ describe('accountStore — API URL resolution, per-account IndexedDB isolation &
       ).not.toThrow();
       expect(() => unsub()).not.toThrow();
     });
+
+    it('[Audit2 P1-6] validates and delivers ACCOUNT_LOGGED_OUT across tabs while filtering self-sender and malformed payloads', () => {
+      const localTabId = getTabSenderId();
+      const receivedBySubscriber: AccountSyncEvent[] = [];
+      const unsubscribe = subscribeAccountSync((ev) => {
+        receivedBySubscriber.push(ev);
+      });
+
+      const remoteTabChannel = new BroadcastChannel('itei_annual_account_sync_v1');
+      const receivedByRemotePeer: AccountSyncEvent[] = [];
+      remoteTabChannel.onmessage = (msgEv) => {
+        receivedByRemotePeer.push(msgEv.data as AccountSyncEvent);
+      };
+
+      // Local tab broadcasts ACCOUNT_LOGGED_OUT -> remote peer receives it, local subscriber filters self senderId
+      broadcastAccountSync({
+        type: 'ACCOUNT_LOGGED_OUT',
+        accountScope: 'acct:alice@itei.cn',
+        senderId: localTabId,
+      } as AccountSyncEvent);
+
+      expect(receivedByRemotePeer).toEqual([
+        {
+          type: 'ACCOUNT_LOGGED_OUT',
+          accountScope: 'acct:alice@itei.cn',
+          senderId: localTabId,
+        },
+      ]);
+      expect(receivedBySubscriber).toHaveLength(0);
+
+      // Remote tab sends valid ACCOUNT_LOGGED_OUT and malformed payloads missing required fields
+      remoteTabChannel.postMessage({
+        type: 'ACCOUNT_LOGGED_OUT',
+        accountScope: 'acct:alice@itei.cn',
+        senderId: 'tab_remote_logout_peer',
+      });
+      remoteTabChannel.postMessage({
+        type: 'ACCOUNT_LOGGED_OUT',
+        accountScope: '',
+        senderId: 'tab_remote_logout_peer',
+      });
+      remoteTabChannel.postMessage({
+        type: 'ACCOUNT_LOGGED_OUT',
+        accountScope: 'acct:alice@itei.cn',
+        senderId: '',
+      });
+
+      expect(receivedBySubscriber).toEqual([
+        {
+          type: 'ACCOUNT_LOGGED_OUT',
+          accountScope: 'acct:alice@itei.cn',
+          senderId: 'tab_remote_logout_peer',
+        },
+      ]);
+
+      unsubscribe();
+      remoteTabChannel.close();
+    });
   });
 
   describe('[P2 #1] computeArbitrationEvidenceFingerprint & confirmedArbitrations persistence', () => {

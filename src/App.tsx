@@ -733,6 +733,8 @@ interface AuthGateState {
   reason: AuthGateReason;
 }
 
+const TRUSTED_AUTH_ORIGINS = new Set<string>(['https://nav.sensor-cloud.org']);
+
 export function sanitizeSameOriginAuthPath(
   raw: unknown,
   fallback: '/sign-in' | '/logout',
@@ -743,24 +745,53 @@ export function sanitizeSameOriginAuthPath(
   if (/[\u0000-\u001f\u007f\s]/.test(raw)) {
     return fallback;
   }
-  if (!raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/\\')) {
-    return fallback;
-  }
-  const queryOrHashIdx = raw.search(/[?#]/);
-  const pathPart = queryOrHashIdx === -1 ? raw : raw.slice(0, queryOrHashIdx);
-  if (pathPart.includes('\\')) {
-    return fallback;
-  }
-  try {
-    const sentinelOrigin = 'https://itei-same-origin.invalid';
-    const parsed = new URL(raw, sentinelOrigin);
-    if (parsed.origin !== sentinelOrigin) {
+  if (raw.startsWith('/')) {
+    if (raw.startsWith('//') || raw.startsWith('/\\')) {
       return fallback;
     }
+    const queryOrHashIdx = raw.search(/[?#]/);
+    const pathPart = queryOrHashIdx === -1 ? raw : raw.slice(0, queryOrHashIdx);
+    if (pathPart.includes('\\')) {
+      return fallback;
+    }
+    try {
+      const sentinelOrigin = 'https://itei-same-origin.invalid';
+      const parsed = new URL(raw, sentinelOrigin);
+      if (parsed.origin !== sentinelOrigin) {
+        return fallback;
+      }
+    } catch {
+      return fallback;
+    }
+    return raw;
+  }
+
+  try {
+    const parsed = new URL(raw);
+    if (
+      parsed.protocol !== 'https:' ||
+      !TRUSTED_AUTH_ORIGINS.has(parsed.origin) ||
+      parsed.username !== '' ||
+      parsed.password !== ''
+    ) {
+      return fallback;
+    }
+    if (!raw.startsWith(`${parsed.origin}/`)) {
+      return fallback;
+    }
+    const afterOrigin = raw.slice(parsed.origin.length);
+    if (afterOrigin.startsWith('//') || afterOrigin.startsWith('/\\')) {
+      return fallback;
+    }
+    const queryOrHashIdx = afterOrigin.search(/[?#]/);
+    const pathPart = queryOrHashIdx === -1 ? afterOrigin : afterOrigin.slice(0, queryOrHashIdx);
+    if (pathPart.includes('\\')) {
+      return fallback;
+    }
+    return raw;
   } catch {
     return fallback;
   }
-  return raw;
 }
 
 function resolveAuthGateReason(rawCode: unknown, httpStatus?: number): AuthGateReason {
@@ -876,6 +907,8 @@ export function App(props?: AppProps): JSX.Element {
   hasEnteredWorkbenchRef.current = hasEnteredWorkbench;
   const suppressedAutoSaveSeqRef = useRef<number | null>(null);
   const isProcessingRef = useRef<boolean>(false);
+  const isReplacingRef = useRef<boolean>(false);
+  const replaceSeqRef = useRef<number>(0);
   const lastSavedAtRef = useRef<number>(0);
   const saveSeqRef = useRef<number>(0);
   const isMountedRef = useRef<boolean>(true);
@@ -978,6 +1011,13 @@ export function App(props?: AppProps): JSX.Element {
         return false;
       }
       if (
+        parsed.partitionKey !== null &&
+        activePartitionKeyRef.current !== null &&
+        parsed.partitionKey !== activePartitionKeyRef.current
+      ) {
+        return false;
+      }
+      if (
         parsed.accountScope === null &&
         accountScopeRef.current === null &&
         isExplicitlyUnauthenticatedRef.current
@@ -1052,6 +1092,8 @@ export function App(props?: AppProps): JSX.Element {
   const clearWorkspaceStateInternal = useCallback(() => {
     workspaceEpochRef.current += 1;
     pendingUploadCountRef.current = 0;
+    replaceSeqRef.current += 1;
+    isReplacingRef.current = false;
     clearActiveYearToEmpty(DEFAULT_YEAR, {});
     setLandingDraftsByMonth({});
     setCanvasView('word');
@@ -1097,7 +1139,9 @@ export function App(props?: AppProps): JSX.Element {
         } else if (duplicateFileNotices.length > 0) {
           setDuplicateFileNotices([]);
         } else if (pendingMonthReplacements.length > 0) {
-          setPendingMonthReplacements((prev) => prev.slice(1));
+          if (!isReplacingRef.current && !isProcessingRef.current && !isProcessing) {
+            setPendingMonthReplacements((prev) => prev.slice(1));
+          }
         }
       }
     };
@@ -1108,26 +1152,15 @@ export function App(props?: AppProps): JSX.Element {
     uploadRejections.length,
     duplicateFileNotices.length,
     pendingMonthReplacements.length,
+    isProcessing,
   ]);
 
-  useEffect(() => {
-    if (__ITEI_CANVAS_STANDALONE__ || !shouldProbeWorkerApi()) return;
-    let cancelled = false;
-
-    const updateAuthUrls = (authObj?: { loginUrl?: unknown; logoutUrl?: unknown }) => {
-      if (!authObj || typeof authObj !== 'object') return;
-      if (authObj.loginUrl !== undefined) {
-        authUrlsRef.current.loginUrl = sanitizeSameOriginAuthPath(authObj.loginUrl, '/sign-in');
-      }
-      if (authObj.logoutUrl !== undefined) {
-        authUrlsRef.current.logoutUrl = sanitizeSameOriginAuthPath(authObj.logoutUrl, '/logout');
-      }
-    };
-
-    const enterAuthGate = (reason: AuthGateReason) => {
+  const enterAuthGate = useCallback(
+    (reason: AuthGateReason) => {
       cancelPendingAutoSave();
       isExplicitlyUnauthenticatedRef.current = true;
       accountEpochRef.current += 1;
+      healthProbeSeqRef.current += 1;
       userMutationSeqRef.current = 0;
       viewerSubjectRef.current = null;
       accountScopeRef.current = null;
@@ -1147,6 +1180,22 @@ export function App(props?: AppProps): JSX.Element {
         loginUrl: authUrlsRef.current.loginUrl,
         reason,
       });
+    },
+    [cancelPendingAutoSave, clearWorkspaceStateInternal],
+  );
+
+  useEffect(() => {
+    if (__ITEI_CANVAS_STANDALONE__ || !shouldProbeWorkerApi()) return;
+    let cancelled = false;
+
+    const updateAuthUrls = (authObj?: { loginUrl?: unknown; logoutUrl?: unknown }) => {
+      if (!authObj || typeof authObj !== 'object') return;
+      if (authObj.loginUrl !== undefined) {
+        authUrlsRef.current.loginUrl = sanitizeSameOriginAuthPath(authObj.loginUrl, '/sign-in');
+      }
+      if (authObj.logoutUrl !== undefined) {
+        authUrlsRef.current.logoutUrl = sanitizeSameOriginAuthPath(authObj.logoutUrl, '/logout');
+      }
     };
 
     const probeHealth = () => {
@@ -1180,7 +1229,11 @@ export function App(props?: AppProps): JSX.Element {
                   ? errorBody.error.code
                   : undefined);
               enterAuthGate(resolveAuthGateReason(rawCode, res.status));
-            } else if (viewerSubjectRef.current === null && accountScopeRef.current === null) {
+            } else if (
+              viewerSubjectRef.current === null &&
+              accountScopeRef.current === null &&
+              !isExplicitlyUnauthenticatedRef.current
+            ) {
               accountScopeRef.current = 'local-offline';
               setAccountScope('local-offline');
             }
@@ -1244,8 +1297,19 @@ export function App(props?: AppProps): JSX.Element {
             viewerRef.current = nextViewer;
             setViewer(nextViewer);
           } else if (data.viewer && data.viewer.authenticated === false) {
-            enterAuthGate(resolveAuthGateReason(data.viewer.code));
-          } else if (viewerSubjectRef.current === null && accountScopeRef.current === null) {
+            const viewerCode = data.viewer.code;
+            if (
+              viewerCode === 'identity_unavailable' ||
+              viewerCode === 'access_unavailable'
+            ) {
+              return;
+            }
+            enterAuthGate(resolveAuthGateReason(viewerCode));
+          } else if (
+            viewerSubjectRef.current === null &&
+            accountScopeRef.current === null &&
+            !isExplicitlyUnauthenticatedRef.current
+          ) {
             setAuthGateState(null);
             accountScopeRef.current = 'local-offline';
             setAccountScope('local-offline');
@@ -1253,7 +1317,11 @@ export function App(props?: AppProps): JSX.Element {
         })
         .catch(() => {
           if (cancelled || healthProbeSeqRef.current !== probeSeq) return;
-          if (viewerSubjectRef.current === null && accountScopeRef.current === null) {
+          if (
+            viewerSubjectRef.current === null &&
+            accountScopeRef.current === null &&
+            !isExplicitlyUnauthenticatedRef.current
+          ) {
             accountScopeRef.current = 'local-offline';
             setAccountScope('local-offline');
           }
@@ -1281,7 +1349,7 @@ export function App(props?: AppProps): JSX.Element {
         document.removeEventListener('visibilitychange', onVisibilityChange);
       }
     };
-  }, [cancelPendingAutoSave, clearWorkspaceStateInternal]);
+  }, [cancelPendingAutoSave, clearWorkspaceStateInternal, enterAuthGate]);
 
   const applyAllPatches = useCallback(
     (
@@ -1545,7 +1613,9 @@ export function App(props?: AppProps): JSX.Element {
       if (!accountScopeRef.current || ev.accountScope !== accountScopeRef.current) {
         return;
       }
-      if (ev.type === 'ACCOUNT_CLEARED') {
+      if (ev.type === 'ACCOUNT_LOGGED_OUT') {
+        enterAuthGate('unauthorized');
+      } else if (ev.type === 'ACCOUNT_CLEARED') {
         cancelPendingAutoSave();
         accountEpochRef.current += 1;
         userMutationSeqRef.current = 0;
@@ -1587,12 +1657,34 @@ export function App(props?: AppProps): JSX.Element {
               };
             }
 
-            // Invalidate any stale pending month replacement prompts against synced remote state
+            const restoredLandingDrafts = persisted.landingDraftsByMonth ?? {};
+            const restoredKeys = Object.keys(restoredWorkspaces);
+
+            let nextYear = selectedYearRef.current;
+            if (typeof persisted.selectedYear === 'number' && Number.isInteger(persisted.selectedYear)) {
+              nextYear = persisted.selectedYear;
+            } else if (persisted.activePartitionKey && restoredWorkspaces[persisted.activePartitionKey]) {
+              nextYear = restoredWorkspaces[persisted.activePartitionKey].year;
+            } else if (!restoredWorkspaces[yearKey(nextYear)] && restoredKeys.length > 0) {
+              nextYear = restoredWorkspaces[restoredKeys[0]].year;
+            }
+
+            const nextYearKey = yearKey(nextYear);
+            if (nextYear !== selectedYearRef.current) {
+              workspaceEpochRef.current += 1;
+            }
+
+            // Invalidate any stale pending month replacement prompts against synced remote state and active year
             const currentPending = pendingMonthReplacementsRef.current;
             let invalidatedReason: string | null = null;
             if (currentPending.length > 0) {
               const surviving: PendingMonthReplacement[] = [];
               for (const item of currentPending) {
+                if (item.partitionKey !== nextYearKey) {
+                  invalidatedReason =
+                    invalidatedReason ?? '目标工作区已不存在或年度已变更，本次替换已取消。';
+                  continue;
+                }
                 const syncedWs = restoredWorkspaces[item.partitionKey];
                 if (!syncedWs || syncedWs.year !== item.year) {
                   invalidatedReason =
@@ -1623,19 +1715,7 @@ export function App(props?: AppProps): JSX.Element {
               }
             }
 
-            const restoredLandingDrafts = persisted.landingDraftsByMonth ?? {};
-            const restoredKeys = Object.keys(restoredWorkspaces);
-
-            let nextYear = selectedYearRef.current;
-            if (typeof persisted.selectedYear === 'number' && Number.isInteger(persisted.selectedYear)) {
-              nextYear = persisted.selectedYear;
-            } else if (persisted.activePartitionKey && restoredWorkspaces[persisted.activePartitionKey]) {
-              nextYear = restoredWorkspaces[persisted.activePartitionKey].year;
-            } else if (!restoredWorkspaces[yearKey(nextYear)] && restoredKeys.length > 0) {
-              nextYear = restoredWorkspaces[restoredKeys[0]].year;
-            }
-
-            const chosenWs = restoredWorkspaces[yearKey(nextYear)] ?? null;
+            const chosenWs = restoredWorkspaces[nextYearKey] ?? null;
             if (chosenWs) {
               liveUploadContextRef.current.workspacesByYear = restoredWorkspaces;
               setWorkspacesByYear(restoredWorkspaces);
@@ -1667,6 +1747,7 @@ export function App(props?: AppProps): JSX.Element {
     clearWorkspaceStateInternal,
     clearActiveYearToEmpty,
     applyPartitionToActiveState,
+    enterAuthGate,
   ]);
 
   const latestPersistInputsRef = useRef<{
@@ -2209,14 +2290,6 @@ export function App(props?: AppProps): JSX.Element {
 
           if (workspaceEpochRef.current !== reqEpoch || !isGuardTokenValid(guardToken)) return;
 
-          const allDuplicateNotices: DuplicateFileNotice[] = [
-            ...existingDuplicates,
-            ...inBatchDuplicates.map((d) => ({
-              incomingLabel: stripSpreadsheetExt(d.incomingFilename),
-              matchedDisplayName: parsedHashToLabel.get(d.matchedHash) ?? '本次已导入月报',
-            })),
-          ];
-
           // Step 3: Strict Cross-Year & Cross-Person Rejection Gates (Single-User x Explicit Year)
           const activeViewer = viewerRef.current;
           const viewerBoundRealName =
@@ -2260,6 +2333,17 @@ export function App(props?: AppProps): JSX.Element {
             }
             acceptedEntries.push(entry);
           }
+
+          const acceptedHashes = new Set(acceptedEntries.map((entry) => entry.hash));
+          const allDuplicateNotices: DuplicateFileNotice[] = [
+            ...existingDuplicates,
+            ...inBatchDuplicates
+              .filter((d) => acceptedHashes.has(d.matchedHash))
+              .map((d) => ({
+                incomingLabel: stripSpreadsheetExt(d.incomingFilename),
+                matchedDisplayName: parsedHashToLabel.get(d.matchedHash) ?? '本次已导入月报',
+              })),
+          ];
 
           // Step 4: Uniform Same-Month Conflict Detection inside (lockedOwner, currentYear)
           const existingActiveReports = activeSnapshot
@@ -2476,20 +2560,27 @@ export function App(props?: AppProps): JSX.Element {
   );
 
   const handleCancelMonthReplacement = useCallback(() => {
+    if (isReplacingRef.current || isProcessingRef.current || isProcessing) return;
     setPendingMonthReplacements((prev) => prev.slice(1));
-  }, []);
+  }, [isProcessing]);
 
   const handleConfirmMonthReplacement = useCallback(async () => {
-    const item = pendingMonthReplacements[0];
+    if (isReplacingRef.current || isProcessingRef.current || isProcessing) return;
+    const item = pendingMonthReplacementsRef.current[0] ?? pendingMonthReplacements[0];
     if (!item) return;
-    setPendingMonthReplacements((prev) => prev.slice(1));
-    if (!isGuardTokenValid(item.guardToken)) return;
+    if (!isGuardTokenValid(item.guardToken)) {
+      setPendingMonthReplacements((prev) => prev.filter((p) => p.id !== item.id));
+      return;
+    }
 
+    const thisReplaceSeq = ++replaceSeqRef.current;
+    isReplacingRef.current = true;
     userMutationSeqRef.current += 1;
     setErrorMessage(null);
     pendingUploadCountRef.current += 1;
     setIsProcessing(true);
     const reqEpoch = workspaceEpochRef.current;
+    let handledPromptRemoval = false;
 
     const runQueuedReplace = async (): Promise<void> => {
       try {
@@ -2589,23 +2680,26 @@ export function App(props?: AppProps): JSX.Element {
         };
 
         const nextWorkspacesMap: Record<string, SavedPartitionWorkspace> = {
-          ...savedMapSnapshot,
+          ...liveUploadContextRef.current.workspacesByYear,
           [targetWs.key]: finalizedWs,
         };
 
         const newIncomingHash = computeFileBufferHash(item.incomingFile.buffer);
+        handledPromptRemoval = true;
         setPendingMonthReplacements((prev) =>
-          prev.map((p) =>
-            p.partitionKey === item.partitionKey &&
-            p.month === item.month &&
-            p.expectedExistingHash === item.expectedExistingHash
-              ? {
-                  ...p,
-                  expectedExistingHash: newIncomingHash,
-                  existingDisplayName: item.incomingDisplayName,
-                }
-              : p,
-          ),
+          prev
+            .filter((p) => p.id !== item.id)
+            .map((p) =>
+              p.partitionKey === item.partitionKey &&
+              p.month === item.month &&
+              p.expectedExistingHash === item.expectedExistingHash
+                ? {
+                    ...p,
+                    expectedExistingHash: newIncomingHash,
+                    existingDisplayName: item.incomingDisplayName,
+                  }
+                : p,
+            ),
         );
 
         liveUploadContextRef.current = {
@@ -2613,7 +2707,7 @@ export function App(props?: AppProps): JSX.Element {
           workspacesByYear: nextWorkspacesMap,
         };
         setWorkspacesByYear(nextWorkspacesMap);
-        if (ctx.selectedYear === targetYear) {
+        if (selectedYearRef.current === targetYear) {
           applyPartitionToActiveState(finalizedWs);
         }
         setToastMessage(`已替换 ${item.month} 月工作总结（${item.incomingDisplayName}）。`);
@@ -2624,6 +2718,12 @@ export function App(props?: AppProps): JSX.Element {
           );
         }
       } finally {
+        if (replaceSeqRef.current === thisReplaceSeq) {
+          isReplacingRef.current = false;
+        }
+        if (!handledPromptRemoval) {
+          setPendingMonthReplacements((prev) => prev.filter((p) => p.id !== item.id));
+        }
         if (workspaceEpochRef.current === reqEpoch) {
           pendingUploadCountRef.current = Math.max(0, pendingUploadCountRef.current - 1);
           if (pendingUploadCountRef.current === 0) {
@@ -2637,6 +2737,7 @@ export function App(props?: AppProps): JSX.Element {
     uploadQueueRef.current = nextChain;
     await nextChain;
   }, [
+    isProcessing,
     pendingMonthReplacements,
     isGuardTokenValid,
     buildWorkspaceFromInputs,
@@ -2656,6 +2757,8 @@ export function App(props?: AppProps): JSX.Element {
 
       workspaceEpochRef.current += 1;
       pendingUploadCountRef.current = 0;
+      replaceSeqRef.current += 1;
+      isReplacingRef.current = false;
       setIsProcessing(false);
       setLlmStatus((prev) => (prev === 'running' ? 'ready' : prev));
       setErrorMessage(null);
@@ -2686,43 +2789,129 @@ export function App(props?: AppProps): JSX.Element {
   const handleRemoveMonthByNumber = useCallback(
     async (targetMonth: number) => {
       if (isActiveFrozen || liveUploadContextRef.current.activeSnapshot?.isFrozen) return;
-      const nextSeedReports = seedReports.filter((r) => r.month !== targetMonth);
-      const nextFilesByMonth = { ...filesByMonth };
-      delete nextFilesByMonth[targetMonth];
 
-      const sortedMonths = Object.keys(nextFilesByMonth)
-        .map((m) => Number(m))
-        .sort((a, b) => a - b);
-      const nextMonthlyFiles = sortedMonths.map((m) => nextFilesByMonth[m]);
-      const hasRemaining = nextMonthlyFiles.length > 0 || nextSeedReports.length > 0;
+      userMutationSeqRef.current += 1;
+      setErrorMessage(null);
+      pendingUploadCountRef.current += 1;
+      setIsProcessing(true);
+      const reqEpoch = workspaceEpochRef.current;
+      const reqAccountEpoch = accountEpochRef.current;
 
-      const ok = await ingestAndBuild({
-        nextSeedReports,
-        nextMonthlyFiles,
-        nextFilesByMonth,
-        nextPriorFileName: priorFileName,
-        nextPriorBuf: priorBuffer,
-        nextPriorBaseline: priorBaseline,
-        metaHint: meta,
-        nextYearLocked: yearLocked,
-        preservePartitionYear: true,
-      });
-      if (ok) {
-        setToastMessage(
-          hasRemaining ? `已移除 ${targetMonth} 月考评表并更新汇总。` : '已移除全部月报文件。',
-        );
-      }
+      const runQueuedRemove = async (): Promise<void> => {
+        try {
+          if (
+            workspaceEpochRef.current !== reqEpoch ||
+            accountEpochRef.current !== reqAccountEpoch
+          ) {
+            return;
+          }
+
+          const ctx = liveUploadContextRef.current;
+          const currentYear = selectedYearRef.current;
+          const currentKey = yearKey(currentYear);
+          const activeSnapshot = ctx.activeSnapshot ?? ctx.workspacesByYear[currentKey] ?? null;
+          if (activeSnapshot?.isFrozen) return;
+
+          const currentSeedReports = activeSnapshot?.seedReports ?? ctx.seedReports;
+          const currentFilesByMonth = activeSnapshot?.filesByMonth ?? ctx.filesByMonth;
+          const nextSeedReports = currentSeedReports.filter((r) => r.month !== targetMonth);
+          const nextFilesByMonth = { ...currentFilesByMonth };
+          delete nextFilesByMonth[targetMonth];
+
+          const sortedMonths = Object.keys(nextFilesByMonth)
+            .map((m) => Number(m))
+            .sort((a, b) => a - b);
+          const nextMonthlyFiles = sortedMonths.map((m) => nextFilesByMonth[m]);
+
+          if (nextMonthlyFiles.length === 0 && nextSeedReports.length === 0) {
+            const nextMap = { ...liveUploadContextRef.current.workspacesByYear };
+            delete nextMap[currentKey];
+            clearActiveYearToEmpty(currentYear, nextMap);
+            setToastMessage('已移除全部月报文件。');
+            return;
+          }
+
+          const currentMeta = activeSnapshot?.meta ?? ctx.meta;
+          const built = await buildWorkspaceFromInputs({
+            key: currentKey,
+            partitionEmployeeName: currentMeta.employeeName,
+            partitionYear: currentYear,
+            isFrozen: false,
+            nextSeedReports,
+            nextMonthlyFiles,
+            nextFilesByMonth,
+            nextPriorFileName: activeSnapshot?.priorFileName ?? ctx.priorFileName,
+            nextPriorBuf: activeSnapshot?.priorBuffer ?? ctx.priorBuffer,
+            nextPriorBaseline: activeSnapshot?.priorBaseline ?? ctx.priorBaseline,
+            metaHint: { ...currentMeta, year: currentYear },
+            nextYearLocked: true,
+            existingSelections: activeSnapshot?.selectedOptions ?? ctx.selectedOptions,
+            existingConfirmedArbitrations:
+              activeSnapshot?.confirmedArbitrations ?? ctx.confirmedArbitrations,
+            manualPatches: activeSnapshot?.userDisambigPatches ?? ctx.userDisambigPatches,
+            activeLlmDisPatch: activeSnapshot?.llmDisambigPatch ?? ctx.llmDisambigPatch,
+            activeLlmSynPatch: activeSnapshot?.llmSynthPatch ?? ctx.llmSynthPatch,
+            activeDocOverrides: activeSnapshot?.docFieldOverrides ?? ctx.docFieldOverrides,
+            activeSegOverrides: activeSnapshot?.segmentOverrides ?? ctx.segmentOverrides,
+            activeDrafts: activeSnapshot?.draftsByMonth ?? activeDraftsByMonthRef.current,
+          });
+
+          if (
+            workspaceEpochRef.current !== reqEpoch ||
+            accountEpochRef.current !== reqAccountEpoch
+          ) {
+            return;
+          }
+
+          const finalizedWs: SavedPartitionWorkspace = {
+            ...built,
+            key: currentKey,
+            year: currentYear,
+            yearLocked: true,
+            isFrozen: false,
+            label: formatPartitionLabel(built.meta.employeeName, currentYear),
+          };
+
+          const nextMap: Record<string, SavedPartitionWorkspace> = {
+            ...liveUploadContextRef.current.workspacesByYear,
+            [currentKey]: finalizedWs,
+          };
+
+          liveUploadContextRef.current = {
+            ...liveUploadContextRef.current,
+            workspacesByYear: nextMap,
+          };
+          setWorkspacesByYear(nextMap);
+          applyPartitionToActiveState(finalizedWs);
+          setToastMessage(`已移除 ${targetMonth} 月考评表并更新汇总。`);
+        } catch (err) {
+          if (
+            workspaceEpochRef.current === reqEpoch &&
+            accountEpochRef.current === reqAccountEpoch
+          ) {
+            setErrorMessage(
+              err instanceof Error ? err.message : '移除月度考评表失败，请稍后重试',
+            );
+          }
+        } finally {
+          if (workspaceEpochRef.current === reqEpoch) {
+            pendingUploadCountRef.current = Math.max(0, pendingUploadCountRef.current - 1);
+            if (pendingUploadCountRef.current === 0) {
+              setIsProcessing(false);
+            }
+          }
+        }
+      };
+
+      const nextChain = uploadQueueRef.current.then(runQueuedRemove, runQueuedRemove);
+      uploadQueueRef.current = nextChain;
+      await nextChain;
     },
     [
       isActiveFrozen,
-      seedReports,
-      filesByMonth,
-      ingestAndBuild,
-      priorFileName,
-      priorBuffer,
-      priorBaseline,
-      meta,
-      yearLocked,
+      clearActiveYearToEmpty,
+      buildWorkspaceFromInputs,
+      applyPartitionToActiveState,
     ],
   );
 
@@ -3893,6 +4082,11 @@ export function App(props?: AppProps): JSX.Element {
       });
 
       if (scopeToPurge) {
+        broadcastAccountSync({
+          type: 'ACCOUNT_LOGGED_OUT',
+          accountScope: scopeToPurge,
+          senderId: getTabSenderId(),
+        });
         await purgeAccountWorkspaceState(scopeToPurge);
         broadcastAccountSync({
           type: 'ACCOUNT_CLEARED',
@@ -4245,6 +4439,7 @@ export function App(props?: AppProps): JSX.Element {
               <button
                 type="button"
                 className="itei-btn itei-btn-sm"
+                disabled={isProcessing}
                 onClick={handleCancelMonthReplacement}
               >
                 <span>取消保留原文件</span>
@@ -4252,6 +4447,7 @@ export function App(props?: AppProps): JSX.Element {
               <button
                 type="button"
                 className="itei-btn-primary itei-btn-sm"
+                disabled={isProcessing}
                 onClick={() => void handleConfirmMonthReplacement()}
               >
                 <span>确认替换</span>
