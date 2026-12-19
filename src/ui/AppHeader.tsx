@@ -48,6 +48,8 @@ export interface AppHeaderProps {
   selectedYear?: number;
   onSelectYear?: (year: number) => void;
   viewer?: AppHeaderViewer | null;
+  onLogout?: () => void;
+  isLoggingOut?: boolean;
   saveStatus?: WorkspaceSaveStatus;
   onRetrySave?: () => void;
 }
@@ -72,6 +74,8 @@ export function AppHeader(props: AppHeaderProps): JSX.Element {
     selectedYear,
     onSelectYear,
     viewer,
+    onLogout,
+    isLoggingOut = false,
     saveStatus = 'idle',
     onRetrySave,
   } = props;
@@ -137,6 +141,17 @@ export function AppHeader(props: AppHeaderProps): JSX.Element {
             >
               {viewerDisplayName}
             </span>
+          ) : null}
+
+          {viewer?.authenticated && onLogout ? (
+            <button
+              type="button"
+              className="itei-header-logout-btn"
+              disabled={isLoggingOut}
+              onClick={onLogout}
+            >
+              {isLoggingOut ? '正在退出...' : '退出登录'}
+            </button>
           ) : null}
 
           {selectedYear !== undefined && onSelectYear ? (

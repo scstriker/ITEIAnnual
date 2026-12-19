@@ -722,7 +722,72 @@ async function readApiErrorMessage(res: Response): Promise<string> {
   return `HTTP ${res.status}`;
 }
 
-export function App(): JSX.Element {
+export interface AppProps {
+  onNavigateToUrl?: (url: string) => void;
+}
+
+type AuthGateReason = 'unauthorized' | 'account_disabled' | 'forbidden_role';
+
+interface AuthGateState {
+  loginUrl: string;
+  reason: AuthGateReason;
+}
+
+export function sanitizeSameOriginAuthPath(
+  raw: unknown,
+  fallback: '/sign-in' | '/logout',
+): string {
+  if (typeof raw !== 'string' || raw.length === 0) {
+    return fallback;
+  }
+  if (/[\u0000-\u001f\u007f\s]/.test(raw)) {
+    return fallback;
+  }
+  if (!raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/\\')) {
+    return fallback;
+  }
+  const queryOrHashIdx = raw.search(/[?#]/);
+  const pathPart = queryOrHashIdx === -1 ? raw : raw.slice(0, queryOrHashIdx);
+  if (pathPart.includes('\\')) {
+    return fallback;
+  }
+  try {
+    const sentinelOrigin = 'https://itei-same-origin.invalid';
+    const parsed = new URL(raw, sentinelOrigin);
+    if (parsed.origin !== sentinelOrigin) {
+      return fallback;
+    }
+  } catch {
+    return fallback;
+  }
+  return raw;
+}
+
+function resolveAuthGateReason(rawCode: unknown, httpStatus?: number): AuthGateReason {
+  if (rawCode === 'forbidden_role') return 'forbidden_role';
+  if (rawCode === 'account_disabled') return 'account_disabled';
+  if (httpStatus === 403) return 'account_disabled';
+  return 'unauthorized';
+}
+
+export function App(props?: AppProps): JSX.Element {
+  const onNavigateToUrlProp = props?.onNavigateToUrl;
+  const navigateTo = useCallback(
+    (url: string) => {
+      if (onNavigateToUrlProp) {
+        onNavigateToUrlProp(url);
+        return;
+      }
+      if (
+        typeof window !== 'undefined' &&
+        window.location &&
+        typeof window.location.assign === 'function'
+      ) {
+        window.location.assign(url);
+      }
+    },
+    [onNavigateToUrlProp],
+  );
   const [canvasView, setCanvasView] = useState<CanvasView>('word');
   const [dataCheckOpen, setDataCheckOpen] = useState<boolean>(false);
   const [confirmedArbitrations, setConfirmedArbitrations] = useState<Record<string, string>>({});
@@ -773,6 +838,8 @@ export function App(): JSX.Element {
   const [hasEnteredWorkbench, setHasEnteredWorkbench] = useState<boolean>(false);
 
   const [viewer, setViewer] = useState<AppHeaderViewer | null>(null);
+  const [authGateState, setAuthGateState] = useState<AuthGateState | null>(null);
+  const [isLoggingOut, setIsLoggingOut] = useState<boolean>(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [busyExport, setBusyExport] = useState<string | null>(null);
   const [llmStatus, setLlmStatus] = useState<'offline' | 'ready' | 'running'>('offline');
@@ -793,6 +860,13 @@ export function App(): JSX.Element {
   const viewerSubjectRef = useRef<string | null>(null);
   const viewerRef = useRef<AppHeaderViewer | null>(null);
   const isExplicitlyUnauthenticatedRef = useRef<boolean>(false);
+  const isLoggingOutRef = useRef<boolean>(false);
+  const authUrlsRef = useRef<{ loginUrl: string; logoutUrl: string }>({
+    loginUrl: '/sign-in',
+    logoutUrl: '/logout',
+  });
+  const healthProbeSeqRef = useRef<number>(0);
+  const probeHealthRef = useRef<(() => void) | null>(null);
   const selectedYearRef = useRef<number>(DEFAULT_YEAR);
   const activePartitionKeyRef = useRef<string>(yearKey(DEFAULT_YEAR));
   const activeDraftsByMonthRef = useRef<Record<number, PersistedMonthInlineDraft>>({});
@@ -1040,29 +1114,72 @@ export function App(): JSX.Element {
     if (__ITEI_CANVAS_STANDALONE__ || !shouldProbeWorkerApi()) return;
     let cancelled = false;
 
+    const updateAuthUrls = (authObj?: { loginUrl?: unknown; logoutUrl?: unknown }) => {
+      if (!authObj || typeof authObj !== 'object') return;
+      if (authObj.loginUrl !== undefined) {
+        authUrlsRef.current.loginUrl = sanitizeSameOriginAuthPath(authObj.loginUrl, '/sign-in');
+      }
+      if (authObj.logoutUrl !== undefined) {
+        authUrlsRef.current.logoutUrl = sanitizeSameOriginAuthPath(authObj.logoutUrl, '/logout');
+      }
+    };
+
+    const enterAuthGate = (reason: AuthGateReason) => {
+      cancelPendingAutoSave();
+      isExplicitlyUnauthenticatedRef.current = true;
+      accountEpochRef.current += 1;
+      userMutationSeqRef.current = 0;
+      viewerSubjectRef.current = null;
+      accountScopeRef.current = null;
+      hydratedScopeRef.current = null;
+      try {
+        window.sessionStorage?.removeItem(ACTIVE_SUBJECT_STORAGE_KEY);
+      } catch {
+        // ignore sessionStorage errors
+      }
+      setAccountScope(null);
+      setHydratedScope(null);
+      clearWorkspaceStateInternal();
+      setToastMessage(null);
+      viewerRef.current = { authenticated: false };
+      setViewer({ authenticated: false });
+      setAuthGateState({
+        loginUrl: authUrlsRef.current.loginUrl,
+        reason,
+      });
+    };
+
     const probeHealth = () => {
+      if (isLoggingOutRef.current) return;
+      const probeSeq = ++healthProbeSeqRef.current;
+
       fetch(resolveAnnualApiUrl('/health'))
         .then(async (res) => {
-          if (cancelled) return;
+          if (cancelled || healthProbeSeqRef.current !== probeSeq) return;
           if (!res.ok) {
             if (res.status === 401 || res.status === 403) {
-              cancelPendingAutoSave();
-              isExplicitlyUnauthenticatedRef.current = true;
-              accountEpochRef.current += 1;
-              userMutationSeqRef.current = 0;
-              viewerSubjectRef.current = null;
-              accountScopeRef.current = null;
-              hydratedScopeRef.current = null;
+              let errorBody: {
+                auth?: { loginUrl?: unknown; logoutUrl?: unknown };
+                viewer?: { code?: unknown };
+                error?: { code?: unknown } | string;
+              } | null = null;
               try {
-                window.sessionStorage?.removeItem(ACTIVE_SUBJECT_STORAGE_KEY);
+                errorBody = (await res.json()) as {
+                  auth?: { loginUrl?: unknown; logoutUrl?: unknown };
+                  viewer?: { code?: unknown };
+                  error?: { code?: unknown } | string;
+                };
               } catch {
-                // ignore sessionStorage errors
+                errorBody = null;
               }
-              setAccountScope(null);
-              setHydratedScope(null);
-              clearWorkspaceStateInternal();
-              viewerRef.current = { authenticated: false };
-              setViewer({ authenticated: false });
+              if (cancelled || healthProbeSeqRef.current !== probeSeq) return;
+              updateAuthUrls(errorBody?.auth);
+              const rawCode =
+                errorBody?.viewer?.code ??
+                (typeof errorBody?.error === 'object' && errorBody?.error !== null
+                  ? errorBody.error.code
+                  : undefined);
+              enterAuthGate(resolveAuthGateReason(rawCode, res.status));
             } else if (viewerSubjectRef.current === null && accountScopeRef.current === null) {
               accountScopeRef.current = 'local-offline';
               setAccountScope('local-offline');
@@ -1073,9 +1190,12 @@ export function App(): JSX.Element {
           const data = (await res.json()) as {
             llmConfigured?: boolean;
             activeProvider?: string;
-            viewer?: AppHeaderViewer;
+            auth?: { loginUrl?: unknown; logoutUrl?: unknown };
+            viewer?: AppHeaderViewer & { code?: unknown };
           };
-          if (cancelled) return;
+          if (cancelled || healthProbeSeqRef.current !== probeSeq) return;
+
+          updateAuthUrls(data.auth);
 
           if (
             data.llmConfigured ||
@@ -1085,6 +1205,7 @@ export function App(): JSX.Element {
           }
 
           if (data.viewer?.authenticated && data.viewer.subject) {
+            setAuthGateState(null);
             isExplicitlyUnauthenticatedRef.current = false;
             const incomingSubject = data.viewer.subject;
             const nextScope = normalizeAccountScope(incomingSubject);
@@ -1123,30 +1244,15 @@ export function App(): JSX.Element {
             viewerRef.current = nextViewer;
             setViewer(nextViewer);
           } else if (data.viewer && data.viewer.authenticated === false) {
-            cancelPendingAutoSave();
-            isExplicitlyUnauthenticatedRef.current = true;
-            accountEpochRef.current += 1;
-            userMutationSeqRef.current = 0;
-            viewerSubjectRef.current = null;
-            accountScopeRef.current = null;
-            hydratedScopeRef.current = null;
-            try {
-              window.sessionStorage?.removeItem(ACTIVE_SUBJECT_STORAGE_KEY);
-            } catch {
-              // ignore sessionStorage errors
-            }
-            setAccountScope(null);
-            setHydratedScope(null);
-            clearWorkspaceStateInternal();
-            viewerRef.current = { authenticated: false };
-            setViewer({ authenticated: false });
+            enterAuthGate(resolveAuthGateReason(data.viewer.code));
           } else if (viewerSubjectRef.current === null && accountScopeRef.current === null) {
+            setAuthGateState(null);
             accountScopeRef.current = 'local-offline';
             setAccountScope('local-offline');
           }
         })
         .catch(() => {
-          if (cancelled) return;
+          if (cancelled || healthProbeSeqRef.current !== probeSeq) return;
           if (viewerSubjectRef.current === null && accountScopeRef.current === null) {
             accountScopeRef.current = 'local-offline';
             setAccountScope('local-offline');
@@ -1154,6 +1260,7 @@ export function App(): JSX.Element {
         });
     };
 
+    probeHealthRef.current = probeHealth;
     probeHealth();
 
     const onVisibilityChange = () => {
@@ -1167,6 +1274,9 @@ export function App(): JSX.Element {
 
     return () => {
       cancelled = true;
+      if (probeHealthRef.current === probeHealth) {
+        probeHealthRef.current = null;
+      }
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibilityChange);
       }
@@ -3747,7 +3857,75 @@ export function App(): JSX.Element {
     }
   }, []);
 
-  const showWorkbench = Boolean(ledger && isActiveFrozen);
+  const handleLogout = useCallback(async () => {
+    if (isLoggingOutRef.current) return;
+    isLoggingOutRef.current = true;
+    setIsLoggingOut(true);
+
+    try {
+      cancelPendingAutoSave();
+      accountEpochRef.current += 1;
+      healthProbeSeqRef.current += 1;
+      userMutationSeqRef.current = 0;
+
+      const scopeToPurge = accountScopeRef.current;
+
+      isExplicitlyUnauthenticatedRef.current = true;
+      viewerSubjectRef.current = null;
+      accountScopeRef.current = null;
+      hydratedScopeRef.current = null;
+
+      try {
+        window.sessionStorage?.removeItem(ACTIVE_SUBJECT_STORAGE_KEY);
+      } catch {
+        // ignore sessionStorage errors
+      }
+
+      clearWorkspaceStateInternal();
+      setToastMessage(null);
+      setAccountScope(null);
+      setHydratedScope(null);
+      viewerRef.current = { authenticated: false };
+      setViewer({ authenticated: false });
+      setAuthGateState({
+        loginUrl: authUrlsRef.current.loginUrl,
+        reason: 'unauthorized',
+      });
+
+      if (scopeToPurge) {
+        await purgeAccountWorkspaceState(scopeToPurge);
+        broadcastAccountSync({
+          type: 'ACCOUNT_CLEARED',
+          accountScope: scopeToPurge,
+          senderId: getTabSenderId(),
+        });
+      }
+
+      let finalLogoutUrl = authUrlsRef.current.logoutUrl;
+      try {
+        const res = await fetch(resolveAnnualApiUrl('/logout'), { method: 'POST' });
+        if (res.ok) {
+          const payload = (await res.json()) as { logoutUrl?: unknown };
+          if (payload && payload.logoutUrl !== undefined) {
+            finalLogoutUrl = sanitizeSameOriginAuthPath(payload.logoutUrl, '/logout');
+            authUrlsRef.current.logoutUrl = finalLogoutUrl;
+          }
+        }
+      } catch {
+        // Network errors must never block OWASP client logout and redirect
+      }
+
+      navigateTo(finalLogoutUrl);
+    } finally {
+      if (isMountedRef.current) {
+        isLoggingOutRef.current = false;
+        setIsLoggingOut(false);
+      }
+    }
+  }, [cancelPendingAutoSave, clearWorkspaceStateInternal, navigateTo]);
+
+  const isAuthGated = authGateState !== null;
+  const showWorkbench = !isAuthGated && Boolean(ledger && isActiveFrozen);
   const showSidePanels = showWorkbench && canvasView !== 'pptx';
   const showRightCheckPanel = showSidePanels && dataCheckOpen;
   const activeReplacementPrompt = pendingMonthReplacements[0] ?? null;
@@ -3772,9 +3950,11 @@ export function App(): JSX.Element {
         onExportAllZip={handleExportAllZip}
         busyExport={busyExport}
         availableYears={AVAILABLE_SUMMARY_YEARS}
-        selectedYear={selectedYear}
-        onSelectYear={handleSelectYear}
+        selectedYear={isAuthGated ? undefined : selectedYear}
+        onSelectYear={isAuthGated ? undefined : handleSelectYear}
         viewer={viewer}
+        onLogout={!isAuthGated && viewer?.authenticated ? () => void handleLogout() : undefined}
+        isLoggingOut={isLoggingOut}
         saveStatus={saveStatus}
         onRetrySave={handleRetrySave}
       />
@@ -3810,7 +3990,42 @@ export function App(): JSX.Element {
         </div>
       ) : null}
 
-      {!showWorkbench || !ledger ? (
+      {authGateState ? (
+        <main className="itei-auth-gate" aria-label="ITEINav 身份认证门禁">
+          <section className="itei-auth-gate-card">
+            <h2 className="itei-auth-gate-title">
+              {authGateState.reason === 'account_disabled'
+                ? '当前账号已停用或未激活'
+                : authGateState.reason === 'forbidden_role'
+                  ? '当前账号暂无访问权限'
+                  : '请通过 ITEINav 登录后使用'}
+            </h2>
+            <p className="itei-auth-gate-desc">
+              {authGateState.reason === 'account_disabled'
+                ? '年度工作总结依托 ITEINav 统一身份认证运行，当前账号已被停用或尚未激活。请联系管理员核实状态，或切换有效 ITEINav 账号重新登录。'
+                : authGateState.reason === 'forbidden_role'
+                  ? '年度工作总结依托 ITEINav 统一身份认证运行，当前账号角色暂无本应用访问权限。请联系管理员确认授权配置，或使用已授权账号登录。'
+                  : '年度工作总结依托 ITEINav 统一身份认证运行，需在有效的 ITEINav 登录会话下使用。请先前往 ITEINav 完成登录后返回操作。'}
+            </p>
+            <div className="itei-auth-gate-actions">
+              <button
+                type="button"
+                className="itei-btn-primary"
+                onClick={() => navigateTo(authGateState.loginUrl)}
+              >
+                前往 ITEINav 登录
+              </button>
+              <button
+                type="button"
+                className="itei-btn-secondary"
+                onClick={() => probeHealthRef.current?.()}
+              >
+                重新检测登录状态
+              </button>
+            </div>
+          </section>
+        </main>
+      ) : !showWorkbench || !ledger ? (
         <EmptyImportLanding
           isProcessing={isProcessing}
           selectedYear={selectedYear}

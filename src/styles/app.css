@@ -156,6 +156,35 @@ textarea {
   white-space: nowrap;
 }
 
+.itei-header-logout-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-none);
+  border: 1px solid rgba(255, 255, 255, 0.7);
+  background-color: transparent;
+  color: var(--on-gradient);
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, opacity 140ms ease-out;
+}
+
+.itei-header-logout-btn:hover:not(:disabled) {
+  background-color: rgba(255, 255, 255, 0.14);
+  border-color: #ffffff;
+}
+
+.itei-header-logout-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .itei-header-select {
   height: 32px;
   padding: 0 var(--space-2);
@@ -724,6 +753,51 @@ button.itei-save-pill.is-failed:hover {
   padding: 5px var(--space-2);
   font-size: 13px;
   line-height: 20px;
+}
+
+/* ==========================================================================
+   ITEINav 全页身份认证门禁
+   ========================================================================== */
+
+.itei-auth-gate {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-7) var(--space-5);
+  background-color: var(--surface-sunken);
+}
+
+.itei-auth-gate-card {
+  width: 100%;
+  max-width: 520px;
+  padding: var(--space-6);
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  border-top: var(--border-accent) solid var(--brand-navy);
+  border-radius: var(--radius-none);
+}
+
+.itei-auth-gate-title {
+  margin: 0 0 var(--space-3) 0;
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: 700;
+  color: var(--brand-navy);
+}
+
+.itei-auth-gate-desc {
+  margin: 0 0 var(--space-5) 0;
+  font-size: 14px;
+  line-height: 24px;
+  color: var(--ink-muted);
+}
+
+.itei-auth-gate-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
 }
 
 /* ==========================================================================

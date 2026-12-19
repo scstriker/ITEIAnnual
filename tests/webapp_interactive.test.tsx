@@ -10,6 +10,9 @@ import { ingestMonthlyFiles } from '../src/core/ingest';
 import { loadBuiltinDemoMonthlyFiles } from '../src/core/demoDataset';
 import { runAnnualSynthesisPipeline } from '../src/core/pipeline';
 import {
+  getAccountDbName,
+  loadAccountWorkspaceState,
+  normalizeAccountScope,
   saveAccountWorkspaceState,
   type PersistedAccountState,
 } from '../src/core/accountStore';
@@ -2553,5 +2556,333 @@ describe('Interactive Single-Page Workbench Flows', () => {
       expect(screen.getByText('陈实-1月')).toBeTruthy();
     });
     expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('[Batch C2] enforces full-page ITEINav login gate on 401/403/unauthenticated health, sanitizes unsafe loginUrl, hides calendar & year switcher, and recovers on re-probe', async () => {
+    const onNavigateToUrl = vi.fn();
+    let healthResponder: () => Response = () => new Response('Unauthorized', { status: 401 });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/annual/health')) {
+        return healthResponder();
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+
+    // Case 1: HTTP 401 -> full-page login gate, hides 12-slot upload calendar & year switcher
+    const mount401 = render(<App onNavigateToUrl={onNavigateToUrl} />);
+    const gate401 = await screen.findByRole('main', { name: 'ITEINav 身份认证门禁' });
+    expect(within(gate401).getByText('请通过 ITEINav 登录后使用')).toBeTruthy();
+    expect(screen.queryByRole('main', { name: '上传月度工作总结' })).toBeNull();
+    expect(screen.queryByText('一、上传月度工作总结')).toBeNull();
+    expect(screen.queryByLabelText('批量选择月度考评表 .xlsx 文件')).toBeNull();
+    expect(screen.queryByLabelText('切换汇总年度')).toBeNull();
+    expect(screen.queryByRole('button', { name: /退出登录/ })).toBeNull();
+
+    fireEvent.click(within(gate401).getByRole('button', { name: '前往 ITEINav 登录' }));
+    expect(onNavigateToUrl).toHaveBeenCalledWith('/sign-in');
+    mount401.unmount();
+
+    // Case 2: 200 authenticated: false with unsafe phishing loginUrl -> sanitized back to '/sign-in'
+    onNavigateToUrl.mockClear();
+    healthResponder = () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          viewer: { authenticated: false, code: 'unauthorized' },
+          auth: { loginUrl: 'https://evil.example/phish', logoutUrl: '//evil.example/out' },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+
+    const mountAnon = render(<App onNavigateToUrl={onNavigateToUrl} />);
+    const gateAnon = await screen.findByRole('main', { name: 'ITEINav 身份认证门禁' });
+    expect(within(gateAnon).getByText('请通过 ITEINav 登录后使用')).toBeTruthy();
+    expect(screen.queryByRole('main', { name: '上传月度工作总结' })).toBeNull();
+    expect(screen.queryByLabelText('切换汇总年度')).toBeNull();
+
+    fireEvent.click(within(gateAnon).getByRole('button', { name: '前往 ITEINav 登录' }));
+    expect(onNavigateToUrl).toHaveBeenCalledWith('/sign-in');
+
+    // Re-probe returning forbidden_role with safe same-origin relative loginUrl
+    onNavigateToUrl.mockClear();
+    healthResponder = () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          viewer: { authenticated: false, code: 'forbidden_role' },
+          auth: { loginUrl: '/auth/sign-in?next=%2Fannual' },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    fireEvent.click(within(gateAnon).getByRole('button', { name: '重新检测登录状态' }));
+    await waitFor(() => {
+      expect(screen.getByText('当前账号暂无访问权限')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole('button', { name: '前往 ITEINav 登录' }));
+    expect(onNavigateToUrl).toHaveBeenCalledWith('/auth/sign-in?next=%2Fannual');
+
+    // Re-probe after user logs in -> gate clears and landing + year switcher appear
+    healthResponder = () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          viewer: {
+            authenticated: true,
+            subject: 'chenshi@itei.cn',
+            username: 'chenshi',
+            name: '陈实',
+            email: 'chenshi@itei.cn',
+            role: 'user',
+          },
+          auth: { loginUrl: '/sign-in', logoutUrl: '/logout' },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    fireEvent.click(screen.getByRole('button', { name: '重新检测登录状态' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('main', { name: 'ITEINav 身份认证门禁' })).toBeNull();
+      expect(screen.getByRole('main', { name: '上传月度工作总结' })).toBeTruthy();
+      expect(screen.getByLabelText('切换汇总年度')).toBeTruthy();
+      expect(screen.getByLabelText('当前已登录账号').textContent).toBe('陈实');
+    });
+    mountAnon.unmount();
+
+    // Case 3: HTTP 403 / code: 'account_disabled' with protocol-relative '//evil.example' loginUrl
+    onNavigateToUrl.mockClear();
+    healthResponder = () =>
+      new Response(
+        JSON.stringify({
+          ok: false,
+          error: { code: 'account_disabled' },
+          auth: { loginUrl: '//evil.example/bypass' },
+        }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } },
+      );
+
+    const mountDisabled403 = render(<App onNavigateToUrl={onNavigateToUrl} />);
+    const gateDisabled = await screen.findByRole('main', { name: 'ITEINav 身份认证门禁' });
+    expect(within(gateDisabled).getByText('当前账号已停用或未激活')).toBeTruthy();
+    expect(screen.queryByRole('main', { name: '上传月度工作总结' })).toBeNull();
+    expect(screen.queryByLabelText('切换汇总年度')).toBeNull();
+    fireEvent.click(within(gateDisabled).getByRole('button', { name: '前往 ITEINav 登录' }));
+    expect(onNavigateToUrl).toHaveBeenCalledWith('/sign-in');
+    mountDisabled403.unmount();
+
+    // Case 4: HTTP 200 viewer.code: 'account_disabled' with backslash '/\\evil.example'
+    onNavigateToUrl.mockClear();
+    healthResponder = () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          viewer: { authenticated: false, code: 'account_disabled' },
+          auth: { loginUrl: '/\\evil.example/phish' },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+
+    render(<App onNavigateToUrl={onNavigateToUrl} />);
+    const gateDisabled200 = await screen.findByRole('main', { name: 'ITEINav 身份认证门禁' });
+    expect(within(gateDisabled200).getByText('当前账号已停用或未激活')).toBeTruthy();
+    fireEvent.click(within(gateDisabled200).getByRole('button', { name: '前往 ITEINav 登录' }));
+    expect(onNavigateToUrl).toHaveBeenCalledWith('/sign-in');
+  });
+
+  it('[Batch C2] executes OWASP secure logout: purges IndexedDB, broadcasts ACCOUNT_CLEARED, clears sessionStorage, POSTs /api/annual/logout, and navigates to /logout', async () => {
+    const idbHarness = installInMemoryIndexedDb();
+    const origBC = globalThis.BroadcastChannel;
+    const postedMessages: unknown[] = [];
+    class SpyBroadcastChannel {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      constructor(_name: string) {}
+      postMessage(data: unknown) {
+        postedMessages.push(data);
+      }
+      close() {}
+    }
+    Object.defineProperty(globalThis, 'BroadcastChannel', {
+      configurable: true,
+      writable: true,
+      value: SpyBroadcastChannel,
+    });
+
+    try {
+      const subject = 'chenshi@itei.cn';
+      const expectedScope = normalizeAccountScope(subject);
+      const expectedDbName = getAccountDbName(expectedScope);
+
+      // Seed persisted IndexedDB workspace for 陈实
+      const m3Input = await buildMonthlyWorkbookFromOnlineDraft({
+        year: 2026,
+        month: 3,
+        employeeName: '陈实',
+        entries: { 1: { content: '【涉密传感课题】陈实账号本地持久化内容 - 15', days: 15 } },
+      });
+      const seededPipeline = await runAnnualSynthesisPipeline({ monthlyFiles: [m3Input] });
+      const seededState: PersistedAccountState = {
+        schemaVersion: 1,
+        accountScope: expectedScope,
+        selectedYear: 2026,
+        activePartitionKey: 'year:2026',
+        hasEnteredWorkbench: true,
+        partitionsByKey: {
+          'year:2026': {
+            key: 'year:2026',
+            label: '陈实 · 2026 年度',
+            employeeName: '陈实',
+            year: 2026,
+            yearLocked: true,
+            isFrozen: true,
+            seedReports: [],
+            monthlyFiles: [m3Input],
+            filesByMonth: { 3: m3Input },
+            priorFileName: null,
+            priorBuffer: null,
+            priorBaseline: null,
+            meta: seededPipeline.resolvedMeta,
+            bundle: seededPipeline.bundle,
+            baseDisambiguation: seededPipeline.disambiguation,
+            disambiguation: seededPipeline.disambiguation,
+            selectedOptions: {},
+            confirmedArbitrations: {},
+            userDisambigPatches: [],
+            llmDisambigPatch: null,
+            llmSynthPatch: null,
+            docFieldOverrides: {},
+            segmentOverrides: {},
+            draftsByMonth: {},
+            ledger: seededPipeline.ledger,
+            updatedAt: Date.now(),
+          },
+        },
+        updatedAt: Date.now(),
+      };
+      await saveAccountWorkspaceState(seededState);
+      expect(await loadAccountWorkspaceState(expectedScope)).not.toBeNull();
+
+      const logoutCalls: Array<{ url: string; method?: string }> = [];
+      let logoutResponseFactory: () => Promise<Response> = async () =>
+        new Response(JSON.stringify({ ok: true, logoutUrl: '/logout' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.includes('/api/annual/health')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              llmConfigured: false,
+              activeProvider: 'offline-deterministic',
+              auth: { loginUrl: '/sign-in', logoutUrl: '/logout' },
+              viewer: {
+                authenticated: true,
+                subject,
+                username: 'chenshi',
+                name: '陈实',
+                email: subject,
+                role: 'user',
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/annual/logout')) {
+          logoutCalls.push({ url, method: init?.method });
+          return logoutResponseFactory();
+        }
+        return new Response('Not Found', { status: 404 });
+      });
+
+      const onNavigateToUrl = vi.fn();
+      const firstMount = render(<App onNavigateToUrl={onNavigateToUrl} />);
+
+      await waitFor(() => {
+        expect(screen.getByLabelText('当前已登录账号').textContent).toBe('陈实');
+        expect(screen.getByLabelText('仪综所年度考核表正文').textContent).toContain('涉密传感课题');
+      });
+      expect(window.sessionStorage.getItem('itei-annual-active-subject')).toBe(subject);
+
+      const logoutBtn = screen.getByRole('button', { name: '退出登录' });
+      fireEvent.click(logoutBtn);
+
+      await waitFor(() => {
+        expect(onNavigateToUrl).toHaveBeenCalledWith('/logout');
+      });
+
+      // 1. Account IndexedDB purged
+      expect(idbHarness.deleteCalls).toContain(expectedDbName);
+      expect(await loadAccountWorkspaceState(expectedScope)).toBeNull();
+
+      // 2. BroadcastChannel notified other tabs with ACCOUNT_CLEARED
+      expect(postedMessages).toContainEqual(
+        expect.objectContaining({
+          type: 'ACCOUNT_CLEARED',
+          accountScope: expectedScope,
+          senderId: expect.any(String),
+        }),
+      );
+
+      // 3. sessionStorage active subject removed
+      expect(window.sessionStorage.getItem('itei-annual-active-subject')).toBeNull();
+
+      // 4. POST /api/annual/logout called
+      expect(logoutCalls).toEqual([{ url: '/api/annual/logout', method: 'POST' }]);
+
+      // 5. Auth gate active and previous user data wiped from DOM
+      expect(screen.getByRole('main', { name: 'ITEINav 身份认证门禁' })).toBeTruthy();
+      expect(screen.queryByLabelText('仪综所年度考核表正文')).toBeNull();
+      expect(document.body.textContent).not.toContain('涉密传感课题');
+      firstMount.unmount();
+
+      // Verify unsafe logoutUrl & network failure still fall back safely to '/logout'
+      await saveAccountWorkspaceState(seededState);
+      onNavigateToUrl.mockClear();
+      logoutCalls.length = 0;
+      logoutResponseFactory = async () =>
+        new Response(JSON.stringify({ ok: true, logoutUrl: 'https://evil.example/logout' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+
+      const secondMount = render(<App onNavigateToUrl={onNavigateToUrl} />);
+      await waitFor(() => {
+        expect(screen.getByLabelText('当前已登录账号').textContent).toBe('陈实');
+      });
+      fireEvent.click(screen.getByRole('button', { name: '退出登录' }));
+      await waitFor(() => {
+        expect(onNavigateToUrl).toHaveBeenCalledWith('/logout');
+      });
+      expect(await loadAccountWorkspaceState(expectedScope)).toBeNull();
+      secondMount.unmount();
+
+      // Network failure on POST /api/annual/logout must never block client purge or /logout redirect
+      await saveAccountWorkspaceState(seededState);
+      onNavigateToUrl.mockClear();
+      logoutCalls.length = 0;
+      logoutResponseFactory = async () => {
+        throw new Error('network down');
+      };
+
+      const thirdMount = render(<App onNavigateToUrl={onNavigateToUrl} />);
+      await waitFor(() => {
+        expect(screen.getByLabelText('当前已登录账号').textContent).toBe('陈实');
+      });
+      fireEvent.click(screen.getByRole('button', { name: '退出登录' }));
+      await waitFor(() => {
+        expect(onNavigateToUrl).toHaveBeenCalledWith('/logout');
+      });
+      expect(await loadAccountWorkspaceState(expectedScope)).toBeNull();
+      expect(window.sessionStorage.getItem('itei-annual-active-subject')).toBeNull();
+      thirdMount.unmount();
+    } finally {
+      Object.defineProperty(globalThis, 'BroadcastChannel', {
+        configurable: true,
+        writable: true,
+        value: origBC,
+      });
+    }
   });
 });

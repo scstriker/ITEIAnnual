@@ -475,6 +475,100 @@ describe('AppHeader (ITEI Double-Row Workbar, Per-View Direct Export & Clean Bra
     expect(failedSpan.textContent).toBe('本地保存失败');
     expect(failedSpan.className).toContain('is-failed');
   });
+
+  it('[Batch C2] renders 退出登录 button beside authenticated viewer badge, handles isLoggingOut state, and hides button when unauthenticated', () => {
+    const onLogout = vi.fn();
+    const noopAsync = vi.fn(async () => {});
+
+    const { rerender } = render(
+      <AppHeader
+        ledger={null}
+        canvasView="word"
+        llmStatus="offline"
+        onExportXlsx={noopAsync}
+        onExportCleanDocx={noopAsync}
+        onExportPptx={noopAsync}
+        onExportAllZip={noopAsync}
+        busyExport={null}
+        viewer={{
+          authenticated: true,
+          subject: 'chenshi@itei.cn',
+          username: 'chenshi',
+          name: '陈实',
+          email: 'chenshi@itei.cn',
+          role: 'user',
+        }}
+        onLogout={onLogout}
+      />,
+    );
+
+    expect(screen.getByLabelText('当前已登录账号').textContent).toBe('陈实');
+    const logoutBtn = screen.getByRole('button', { name: '退出登录' }) as HTMLButtonElement;
+    expect(logoutBtn.className).toContain('itei-header-logout-btn');
+    expect(logoutBtn.disabled).toBe(false);
+
+    fireEvent.click(logoutBtn);
+    expect(onLogout).toHaveBeenCalledTimes(1);
+
+    // Loading state disables button and updates label to 正在退出...
+    rerender(
+      <AppHeader
+        ledger={null}
+        canvasView="word"
+        llmStatus="offline"
+        onExportXlsx={noopAsync}
+        onExportCleanDocx={noopAsync}
+        onExportPptx={noopAsync}
+        onExportAllZip={noopAsync}
+        busyExport={null}
+        viewer={{
+          authenticated: true,
+          subject: 'chenshi@itei.cn',
+          username: 'chenshi',
+          name: '陈实',
+        }}
+        onLogout={onLogout}
+        isLoggingOut={true}
+      />,
+    );
+    const busyLogoutBtn = screen.getByRole('button', { name: '正在退出...' }) as HTMLButtonElement;
+    expect(busyLogoutBtn.disabled).toBe(true);
+    fireEvent.click(busyLogoutBtn);
+    expect(onLogout).toHaveBeenCalledTimes(1);
+
+    // Unauthenticated viewer hides logout button completely
+    rerender(
+      <AppHeader
+        ledger={null}
+        canvasView="word"
+        llmStatus="offline"
+        onExportXlsx={noopAsync}
+        onExportCleanDocx={noopAsync}
+        onExportPptx={noopAsync}
+        onExportAllZip={noopAsync}
+        busyExport={null}
+        viewer={{ authenticated: false }}
+        onLogout={onLogout}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: /退出登录|正在退出/ })).toBeNull();
+
+    // Missing onLogout callback hides logout button even when authenticated
+    rerender(
+      <AppHeader
+        ledger={null}
+        canvasView="word"
+        llmStatus="offline"
+        onExportXlsx={noopAsync}
+        onExportCleanDocx={noopAsync}
+        onExportPptx={noopAsync}
+        onExportAllZip={noopAsync}
+        busyExport={null}
+        viewer={{ authenticated: true, subject: 'chenshi@itei.cn', name: '陈实' }}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: /退出登录|正在退出/ })).toBeNull();
+  });
 });
 
 describe('EmptyImportLanding (Always-Visible 12-Slot Calendar, Strict Batch Gate, Normalized Names & 3-Stage Freeze Modal)', () => {
