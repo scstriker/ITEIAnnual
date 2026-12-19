@@ -1294,4 +1294,333 @@ describe('Interactive Single-Page Workbench Flows', () => {
     expect(mergedBundle.reports[0].categoryActualDays[6]).toBe(12);
     expect(mergedBundle.reports[0].anomalies.some((a) => a.type === 'HOURS_MISMATCH')).toBe(false);
   });
+
+  it('[P2 #1-A] invalidates arbitration confirmation when re-uploading a modified monthly report with different conflict evidence', async () => {
+    const m4Initial = await makeCustomWorkbookFile({
+      filename: '2026年4月_林远航.xlsx',
+      periodHeader: '2026年4月工作考评表',
+      employeeName: '林远航',
+      entries: {
+        6: {
+          content: '(1) 传感器平台运维巡检 - 6\n(2) 监控数据清洗校验 - 4',
+          days: 6, // itemized 10 vs C8 6 -> arb-hours-m04-cat6
+        },
+      },
+    });
+
+    render(<App />);
+    await uploadOnLandingAndEnter([m4Initial]);
+
+    // DataCheckPanel opens automatically with 1 unconfirmed hours conflict
+    const checkPanel = await screen.findByLabelText('数据核对栏');
+    const conflictCard = within(checkPanel).getByTestId('arb-item-arb-hours-m04-cat6');
+    expect(within(conflictCard).getByRole('button', { name: /确认采用/ })).toBeTruthy();
+
+    // Confirm the conflict -> pendingCheckCount becomes 0 (已对齐) and panel auto-closes
+    fireEvent.click(within(conflictCard).getByRole('button', { name: /确认采用/ }));
+    await waitFor(() => {
+      expect(screen.queryByLabelText('数据核对栏')).toBeNull();
+      expect(screen.getByRole('button', { name: /数据核对/ }).textContent).toContain('已对齐');
+    });
+
+    // Re-upload a modified Month 4 report for Person A with DIFFERENT conflict numbers (itemized 14 vs C8 5)
+    const m4Modified = await makeCustomWorkbookFile({
+      filename: '2026年4月_林远航_修订版.xlsx',
+      periodHeader: '2026年4月工作考评表',
+      employeeName: '林远航',
+      entries: {
+        6: {
+          content: '(1) 传感器平台运维巡检 - 9\n(2) 监控数据清洗校验 - 5',
+          days: 5, // itemized 14 vs C8 5 -> same ID arb-hours-m04-cat6, NEW evidence fingerprint!
+        },
+      },
+    });
+
+    fireEvent.change(screen.getByLabelText('追加导入月度考评表 .xlsx 文件'), {
+      target: { files: [m4Modified] },
+    });
+
+    // Conflict MUST return to unconfirmed and reopen DataCheckPanel
+    await waitFor(() => {
+      const reopenedPanel = screen.getByLabelText('数据核对栏');
+      const reopenedCard = within(reopenedPanel).getByTestId('arb-item-arb-hours-m04-cat6');
+      expect(within(reopenedCard).getByRole('button', { name: /确认采用/ })).toBeTruthy();
+      const toolbar = screen.getByRole('toolbar', { name: '工作台操作栏' });
+      const checkBtn = within(toolbar).getByRole('button', { name: /收起数据核对/ });
+      expect(checkBtn.textContent).toContain('1');
+      expect(checkBtn.textContent).not.toContain('已对齐');
+    });
+  });
+
+  it('[P2 #1-B] scopes arbitration confirmations per partition with zero cross-person leakage and preserves confirmation across A -> B -> A switches', async () => {
+    const fileAlice = await makeCustomWorkbookFile({
+      filename: '2026年4月_林远航.xlsx',
+      periodHeader: '2026年4月工作考评表',
+      employeeName: '林远航',
+      entries: {
+        6: {
+          content: '(1) 平台日常巡检维护 - 6\n(2) 接口数据核验 - 4',
+          days: 6, // arb-hours-m04-cat6
+        },
+      },
+    });
+
+    render(<App />);
+    await uploadOnLandingAndEnter([fileAlice]);
+
+    // Person A confirms the month-4 cat-6 conflict
+    const checkPanelA = await screen.findByLabelText('数据核对栏');
+    const cardA = within(checkPanelA).getByTestId('arb-item-arb-hours-m04-cat6');
+    fireEvent.click(within(cardA).getByRole('button', { name: /确认采用/ }));
+
+    await waitFor(() => {
+      expect(screen.queryByLabelText('数据核对栏')).toBeNull();
+      expect(screen.getByRole('button', { name: /数据核对/ }).textContent).toContain('已对齐');
+    });
+
+    // Upload Person B with the EXACT same month-4 cat-6 conflict (same ID & even identical numbers)
+    const fileBob = await makeCustomWorkbookFile({
+      filename: '2026年4月_周明轩.xlsx',
+      periodHeader: '2026年4月工作考评表',
+      employeeName: '周明轩',
+      entries: {
+        6: {
+          content: '(1) 平台日常巡检维护 - 6\n(2) 接口数据核验 - 4',
+          days: 6, // same arb-hours-m04-cat6!
+        },
+      },
+    });
+
+    fireEvent.change(screen.getByLabelText('追加导入月度考评表 .xlsx 文件'), {
+      target: { files: [fileBob] },
+    });
+
+    // Active partition switches to Person B -> Person B's conflict MUST be unconfirmed!
+    await waitFor(() => {
+      const switcher = screen.getByLabelText('切换人员与年度工作区') as HTMLSelectElement;
+      expect(switcher.value).toBe('周明轩::2026');
+      const checkPanelB = screen.getByLabelText('数据核对栏');
+      const cardB = within(checkPanelB).getByTestId('arb-item-arb-hours-m04-cat6');
+      expect(within(cardB).getByRole('button', { name: /确认采用/ })).toBeTruthy();
+      const toolbar = screen.getByRole('toolbar', { name: '工作台操作栏' });
+      expect(within(toolbar).getByRole('button', { name: /收起数据核对/ }).textContent).toContain(
+        '1',
+      );
+    });
+
+    // Switch back to Person A -> Person A's confirmation MUST still be preserved (NOT wiped!)
+    const switcher = screen.getByLabelText('切换人员与年度工作区') as HTMLSelectElement;
+    fireEvent.change(switcher, { target: { value: '林远航::2026' } });
+
+    await waitFor(() => {
+      expect(switcher.value).toBe('林远航::2026');
+      expect(screen.queryByLabelText('数据核对栏')).toBeNull();
+      const toolbar = screen.getByRole('toolbar', { name: '工作台操作栏' });
+      expect(within(toolbar).getByRole('button', { name: /数据核对/ }).textContent).toContain(
+        '已对齐',
+      );
+    });
+
+    // Switch back to Person B -> Person B is still unconfirmed
+    fireEvent.change(switcher, { target: { value: '周明轩::2026' } });
+    await waitFor(() => {
+      expect(switcher.value).toBe('周明轩::2026');
+      expect(screen.getByLabelText('数据核对栏')).toBeTruthy();
+      const toolbar = screen.getByRole('toolbar', { name: '工作台操作栏' });
+      expect(within(toolbar).getByRole('button', { name: /收起数据核对/ }).textContent).toContain(
+        '1',
+      );
+    });
+  });
+
+  it('[P2 #3] displays 本地保存失败 when IndexedDB is unavailable or fails put, and transitions to 已自动保存 when save succeeds or retry succeeds', async () => {
+    const fileA = await makeCustomWorkbookFile({
+      filename: '2026年5月_林远航.xlsx',
+      periodHeader: '2026年5月工作考评表',
+      employeeName: '林远航',
+      entries: { 6: { content: '传感器数据底座联调测试 - 12', days: 12 } },
+    });
+
+    // Case 1: globalThis.indexedDB is undefined -> MUST show 本地保存失败 (NEVER 已自动保存)
+    Object.defineProperty(globalThis, 'indexedDB', {
+      configurable: true,
+      writable: true,
+      value: undefined,
+    });
+
+    const firstRender = render(<App />);
+    await uploadOnLandingAndEnter([fileA]);
+
+    await waitFor(
+      () => {
+        const failedPill = screen.getByText('本地保存失败');
+        expect(failedPill).toBeTruthy();
+        expect(failedPill.className).toContain('is-failed');
+      },
+      { timeout: 1500 },
+    );
+    expect(screen.queryByText('已自动保存')).toBeNull();
+
+    // Now install working IndexedDB and click retry -> MUST transition to 已自动保存
+    installInMemoryIndexedDb();
+    fireEvent.click(screen.getByText('本地保存失败'));
+    await waitFor(
+      () => {
+        const savedPill = screen.getByText('已自动保存');
+        expect(savedPill).toBeTruthy();
+        expect(savedPill.className).toContain('is-saved');
+      },
+      { timeout: 1500 },
+    );
+    firstRender.unmount();
+
+    // Case 2: IndexedDB put fails asynchronously -> MUST display 本地保存失败, NOT 已自动保存
+    const failingIdb = {
+      open() {
+        const req: {
+          result?: unknown;
+          onupgradeneeded: ((ev: Event) => void) | null;
+          onsuccess: ((ev: Event) => void) | null;
+          onerror: ((ev: Event) => void) | null;
+          onblocked: ((ev: Event) => void) | null;
+        } = { onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+        queueMicrotask(() => {
+          req.result = {
+            objectStoreNames: { contains: () => true },
+            createObjectStore: () => ({}),
+            close: () => {},
+            onversionchange: null,
+            transaction: (_store: string, mode: IDBTransactionMode = 'readonly') => {
+              const tx: {
+                oncomplete: ((ev: Event) => void) | null;
+                onerror: ((ev: Event) => void) | null;
+                onabort: ((ev: Event) => void) | null;
+                objectStore: () => {
+                  get: () => unknown;
+                  put: () => unknown;
+                };
+              } = {
+                oncomplete: null,
+                onerror: null,
+                onabort: null,
+                objectStore: () => ({
+                  get() {
+                    const r: {
+                      result?: unknown;
+                      onsuccess: ((ev: Event) => void) | null;
+                      onerror: ((ev: Event) => void) | null;
+                    } = { onsuccess: null, onerror: null };
+                    queueMicrotask(() => {
+                      r.result = undefined;
+                      r.onsuccess?.(new Event('success'));
+                      queueMicrotask(() => tx.oncomplete?.(new Event('complete')));
+                    });
+                    return r;
+                  },
+                  put() {
+                    if (mode !== 'readwrite') throw new Error('ReadOnly');
+                    const r: {
+                      onsuccess: ((ev: Event) => void) | null;
+                      onerror: ((ev: Event) => void) | null;
+                    } = { onsuccess: null, onerror: null };
+                    queueMicrotask(() => {
+                      r.onerror?.(new Event('error'));
+                      queueMicrotask(() => tx.onabort?.(new Event('abort')));
+                    });
+                    return r;
+                  },
+                }),
+              };
+              return tx;
+            },
+          };
+          req.onsuccess?.(new Event('success'));
+        });
+        return req as unknown as IDBOpenDBRequest;
+      },
+    } as unknown as IDBFactory;
+
+    Object.defineProperty(globalThis, 'indexedDB', {
+      configurable: true,
+      writable: true,
+      value: failingIdb,
+    });
+    const secondRender = render(<App />);
+    await uploadOnLandingAndEnter([fileA]);
+    await waitFor(
+      () => {
+        expect(screen.getByText('本地保存失败')).toBeTruthy();
+      },
+      { timeout: 1500 },
+    );
+    expect(screen.queryByText('已自动保存')).toBeNull();
+    secondRender.unmount();
+
+    // Case 3: IndexedDB works from the start -> auto-save transitions cleanly to 已自动保存
+    installInMemoryIndexedDb();
+    render(<App />);
+    await uploadOnLandingAndEnter([fileA]);
+    await waitFor(
+      () => {
+        const savedPill = screen.getByText('已自动保存');
+        expect(savedPill).toBeTruthy();
+        expect(savedPill.className).toContain('is-saved');
+      },
+      { timeout: 1500 },
+    );
+  });
+
+  it('[P1 #3 E2E] remounts AssessmentWordView and clears uncommitted inline draft when switching partition dropdown from Person A to Person B', async () => {
+    const fileAlice = await makeCustomWorkbookFile({
+      filename: '2026年1月_林远航.xlsx',
+      periodHeader: '2026年1月工作考评表',
+      employeeName: '林远航',
+      entries: {
+        1: { content: '【24工业MEMS】高温寿命试验 - 14', days: 14 },
+      },
+    });
+    const fileBob = await makeCustomWorkbookFile({
+      filename: '2026年1月_周明轩.xlsx',
+      periodHeader: '2026年1月工作考评表',
+      employeeName: '周明轩',
+      entries: {
+        7: { content: '《工业总线一致性规范》草案起草 - 16', days: 16 },
+      },
+    });
+
+    render(<App />);
+    await uploadOnLandingAndEnter([fileAlice, fileBob]);
+
+    const switcher = (await screen.findByLabelText('切换人员与年度工作区')) as HTMLSelectElement;
+    // Switch explicitly to Person A first
+    fireEvent.change(switcher, { target: { value: '林远航::2026' } });
+    await waitFor(() => {
+      expect(switcher.value).toBe('林远航::2026');
+      expect(screen.getByText(/林远航 · 2026 年度（已传 1 个月，共 14 天）/)).toBeTruthy();
+    });
+
+    const paperBeforeSwitch = screen.getByLabelText('仪综所年度考核表正文');
+
+    // Start editing selfEvaluation on Person A WITHOUT clicking 完成修改
+    const uncommittedDraft = '林远航未提交的自我评价草稿，绝对不可写入周明轩。';
+    fireEvent.click(screen.getByTitle('点击编辑「自我评价」'));
+    const editor = screen.getByLabelText(/编辑：自我评价/) as HTMLTextAreaElement;
+    fireEvent.change(editor, { target: { value: uncommittedDraft } });
+    expect(editor.value).toBe(uncommittedDraft);
+
+    // Switch top-bar partition dropdown to Person B without saving the draft
+    fireEvent.change(switcher, { target: { value: '周明轩::2026' } });
+
+    await waitFor(() => {
+      expect(switcher.value).toBe('周明轩::2026');
+      expect(screen.getByText(/周明轩 · 2026 年度（已传 1 个月，共 16 天）/)).toBeTruthy();
+    });
+
+    // Uncommitted draft editor MUST be closed, NOT leaked into Person B, and AssessmentWordView MUST have remounted via key
+    expect(screen.queryByLabelText(/编辑：自我评价/)).toBeNull();
+    const paperAfterSwitch = screen.getByLabelText('仪综所年度考核表正文');
+    expect(paperAfterSwitch).not.toBe(paperBeforeSwitch);
+    expect(paperAfterSwitch.textContent).not.toContain(uncommittedDraft);
+    expect(document.body.textContent).not.toContain(uncommittedDraft);
+  });
 });

@@ -38,11 +38,13 @@ import {
 import { parsePriorAnnualDocx } from './core/priorDocxParser';
 import {
   broadcastAccountSync,
+  computeArbitrationEvidenceFingerprint,
   getTabSenderId,
   loadAccountWorkspaceState,
   normalizeAccountScope,
   purgeAccountWorkspaceState,
   resolveAnnualApiUrl,
+  sanitizeConfirmedArbitrations,
   saveAccountWorkspaceState,
   subscribeAccountSync,
   type AccountSyncEvent,
@@ -60,6 +62,7 @@ import {
   type AppHeaderViewer,
   type CanvasView,
   type PartitionOptionItem,
+  type WorkspaceSaveStatus,
 } from './ui/AppHeader';
 import { EmptyImportLanding } from './ui/EmptyImportLanding';
 import { DataCheckPanel, WorkbenchSidebar } from './ui/WorkbenchSidebar';
@@ -185,6 +188,7 @@ interface SavedPartitionWorkspace {
   baseDisambiguation: DisambiguationResult | null;
   disambiguation: DisambiguationResult | null;
   selectedOptions: Record<string, string>;
+  confirmedArbitrations: Record<string, string>;
   userDisambigPatches: LlmDisambiguationPatch[];
   llmDisambigPatch: LlmDisambiguationPatch | null;
   llmSynthPatch: LlmSynthesisPatch | null;
@@ -360,6 +364,21 @@ function extractSegmentOverridesFromLedger(
   return extracted;
 }
 
+function countPendingArbitrations(
+  targetLedger: CanonicalAnnualLedger | null | undefined,
+  confirmedMap: Record<string, string> | undefined,
+): number {
+  if (!targetLedger || targetLedger.arbitrations.length === 0) return 0;
+  const map = confirmedMap ?? {};
+  let pending = 0;
+  for (const arb of targetLedger.arbitrations) {
+    if (map[arb.id] !== computeArbitrationEvidenceFingerprint(arb)) {
+      pending += 1;
+    }
+  }
+  return pending;
+}
+
 function toPersistedPartitionRecord(
   ws: SavedPartitionWorkspace,
   updatedAt: number,
@@ -381,6 +400,7 @@ function toPersistedPartitionRecord(
     baseDisambiguation: ws.baseDisambiguation,
     disambiguation: ws.disambiguation,
     selectedOptions: ws.selectedOptions,
+    confirmedArbitrations: { ...ws.confirmedArbitrations },
     userDisambigPatches: ws.userDisambigPatches,
     llmDisambigPatch: ws.llmDisambigPatch,
     llmSynthPatch: ws.llmSynthPatch,
@@ -410,6 +430,7 @@ function fromPersistedPartitionRecord(rec: PersistedPartitionRecord): SavedParti
     baseDisambiguation: rec.baseDisambiguation ?? null,
     disambiguation: rec.disambiguation ?? null,
     selectedOptions: rec.selectedOptions ?? {},
+    confirmedArbitrations: sanitizeConfirmedArbitrations(rec.confirmedArbitrations),
     userDisambigPatches: rec.userDisambigPatches ?? [],
     llmDisambigPatch: rec.llmDisambigPatch ?? null,
     llmSynthPatch: rec.llmSynthPatch ?? null,
@@ -636,9 +657,8 @@ async function readApiErrorMessage(res: Response): Promise<string> {
 export function App(): JSX.Element {
   const [canvasView, setCanvasView] = useState<CanvasView>('word');
   const [dataCheckOpen, setDataCheckOpen] = useState<boolean>(false);
-  const [confirmedArbitrationIds, setConfirmedArbitrationIds] = useState<Record<string, boolean>>(
-    {},
-  );
+  const [confirmedArbitrations, setConfirmedArbitrations] = useState<Record<string, string>>({});
+  const [saveStatus, setSaveStatus] = useState<WorkspaceSaveStatus>('idle');
   const [activeAnchorId, setActiveAnchorId] = useState<string>('itei-sec-duty');
   const [hasVisitedWorkbench, setHasVisitedWorkbench] = useState<boolean>(false);
 
@@ -703,6 +723,8 @@ export function App(): JSX.Element {
   const isApplyingHydrationRef = useRef<boolean>(false);
   const isProcessingRef = useRef<boolean>(false);
   const lastSavedAtRef = useRef<number>(0);
+  const saveSeqRef = useRef<number>(0);
+  const isMountedRef = useRef<boolean>(true);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingSaveFlushRef = useRef<(() => void) | null>(null);
   const prevHydratedScopeTrackerRef = useRef<string | null>(null);
@@ -722,6 +744,7 @@ export function App(): JSX.Element {
     meta: UserMetaSupplement;
     yearLocked: boolean;
     selectedOptions: Record<string, string>;
+    confirmedArbitrations: Record<string, string>;
     userDisambigPatches: LlmDisambiguationPatch[];
     llmDisambigPatch: LlmDisambiguationPatch | null;
     llmSynthPatch: LlmSynthesisPatch | null;
@@ -740,6 +763,7 @@ export function App(): JSX.Element {
     meta: createDefaultMeta(),
     yearLocked: false,
     selectedOptions: {},
+    confirmedArbitrations: {},
     userDisambigPatches: [],
     llmDisambigPatch: null,
     llmSynthPatch: null,
@@ -755,6 +779,7 @@ export function App(): JSX.Element {
       saveTimerRef.current = null;
     }
     pendingSaveFlushRef.current = null;
+    saveSeqRef.current += 1;
   }, []);
 
   const updateActiveDraftsByMonth = useCallback(
@@ -828,6 +853,7 @@ export function App(): JSX.Element {
       meta: cleanMeta,
       yearLocked: false,
       selectedOptions: {},
+      confirmedArbitrations: {},
       userDisambigPatches: [],
       llmDisambigPatch: null,
       llmSynthPatch: null,
@@ -861,7 +887,9 @@ export function App(): JSX.Element {
     setHasVisitedWorkbench(false);
     setCanvasView('word');
     setDataCheckOpen(false);
-    setConfirmedArbitrationIds({});
+    setConfirmedArbitrations({});
+    saveSeqRef.current += 1;
+    setSaveStatus('idle');
     setActiveAnchorId('itei-sec-duty');
     setIsProcessing(false);
     setLlmStatus((prev) => (prev === 'running' ? 'ready' : prev));
@@ -1055,6 +1083,7 @@ export function App(): JSX.Element {
       baseDisambiguation,
       disambiguation,
       selectedOptions,
+      confirmedArbitrations,
       userDisambigPatches,
       llmDisambigPatch,
       llmSynthPatch,
@@ -1078,6 +1107,7 @@ export function App(): JSX.Element {
     baseDisambiguation,
     disambiguation,
     selectedOptions,
+    confirmedArbitrations,
     userDisambigPatches,
     llmDisambigPatch,
     llmSynthPatch,
@@ -1088,6 +1118,7 @@ export function App(): JSX.Element {
 
   const applyPartitionToActiveState = useCallback((ws: SavedPartitionWorkspace) => {
     const nextDrafts = ws.draftsByMonth ?? {};
+    const nextConfirmed = ws.confirmedArbitrations ?? {};
     activePartitionKeyRef.current = ws.key;
     activeDraftsByMonthRef.current = nextDrafts;
     liveUploadContextRef.current = {
@@ -1103,6 +1134,7 @@ export function App(): JSX.Element {
       meta: ws.meta,
       yearLocked: ws.yearLocked,
       selectedOptions: ws.selectedOptions,
+      confirmedArbitrations: nextConfirmed,
       userDisambigPatches: ws.userDisambigPatches,
       llmDisambigPatch: ws.llmDisambigPatch,
       llmSynthPatch: ws.llmSynthPatch,
@@ -1122,6 +1154,7 @@ export function App(): JSX.Element {
     setBaseDisambiguation(ws.baseDisambiguation);
     setDisambiguation(ws.disambiguation);
     setSelectedOptions(ws.selectedOptions);
+    setConfirmedArbitrations(nextConfirmed);
     setUserDisambigPatches(ws.userDisambigPatches);
     setLlmDisambigPatch(ws.llmDisambigPatch);
     setLlmSynthPatch(ws.llmSynthPatch);
@@ -1138,6 +1171,8 @@ export function App(): JSX.Element {
       hydratedScopeRef.current = null;
       setHydratedScope(null);
       prevHydratedScopeTrackerRef.current = null;
+      saveSeqRef.current += 1;
+      setSaveStatus('idle');
       return;
     }
 
@@ -1193,10 +1228,14 @@ export function App(): JSX.Element {
               setHasEnteredWorkbench(nextEntered);
               setHasVisitedWorkbench(nextEntered);
               setDataCheckOpen(
-                (restoredPartitions[chosenKey]?.ledger?.arbitrations.length ?? 0) > 0,
+                countPendingArbitrations(
+                  restoredPartitions[chosenKey]?.ledger,
+                  restoredPartitions[chosenKey]?.confirmedArbitrations,
+                ) > 0,
               );
               setPartitionsByKey(restoredPartitions);
               applyPartitionToActiveState(restoredPartitions[chosenKey]);
+              setSaveStatus('saved');
             }
           }
         }
@@ -1271,6 +1310,7 @@ export function App(): JSX.Element {
               setPartitionsByKey(restoredPartitions);
               applyPartitionToActiveState(restoredPartitions[chosenKey]);
               setLandingDraftsByMonth(restoredLandingDrafts);
+              setSaveStatus('saved');
             } else {
               clearWorkspaceStateInternal();
               setLandingDraftsByMonth(restoredLandingDrafts);
@@ -1319,12 +1359,75 @@ export function App(): JSX.Element {
     meta,
     yearLocked,
     selectedOptions,
+    confirmedArbitrations,
     userDisambigPatches,
     llmDisambigPatch,
     llmSynthPatch,
     docFieldOverrides,
     segmentOverrides,
   };
+
+  const executePersistWorkspace = useCallback((targetScope: string) => {
+    if (
+      accountScopeRef.current !== targetScope ||
+      hydratedScopeRef.current !== targetScope
+    ) {
+      return;
+    }
+    const snap = latestPersistInputsRef.current;
+    const mergedPartitions: Record<string, SavedPartitionWorkspace> = {
+      ...snap.partitionsByKey,
+      ...(snap.activeSnapshot ? { [snap.activeSnapshot.key]: snap.activeSnapshot } : {}),
+    };
+    const now = Date.now();
+    const persistedMap: Record<string, PersistedPartitionRecord> = {};
+    for (const [k, ws] of Object.entries(mergedPartitions)) {
+      persistedMap[k] = toPersistedPartitionRecord(ws, now);
+    }
+    const payload: PersistedAccountState = {
+      schemaVersion: 1,
+      accountScope: targetScope,
+      activePartitionKey: snap.activePartitionKey,
+      partitionsByKey: persistedMap,
+      landingDraftsByMonth: snap.landingDraftsByMonth,
+      hasEnteredWorkbench: snap.hasEnteredWorkbench,
+      updatedAt: now,
+    };
+    const thisSeq = ++saveSeqRef.current;
+    if (isMountedRef.current) {
+      setSaveStatus('saving');
+    }
+    void saveAccountWorkspaceState(payload).then((ok) => {
+      if (saveSeqRef.current !== thisSeq || accountScopeRef.current !== targetScope) {
+        return;
+      }
+      if (ok) {
+        lastSavedAtRef.current = now;
+        if (isMountedRef.current) {
+          setSaveStatus('saved');
+        }
+        broadcastAccountSync({
+          type: 'ACCOUNT_UPDATED',
+          accountScope: targetScope,
+          updatedAt: now,
+          senderId: getTabSenderId(),
+        });
+      } else if (isMountedRef.current) {
+        setSaveStatus('failed');
+      }
+    });
+  }, []);
+
+  const handleRetrySave = useCallback(() => {
+    const scope = accountScopeRef.current;
+    if (!scope || hydratedScopeRef.current !== scope) return;
+    if (saveTimerRef.current !== null) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    pendingSaveFlushRef.current = null;
+    executePersistWorkspace(scope);
+  }, [executePersistWorkspace]);
 
   // Debounced auto-save to per-account IndexedDB once hydration settles
   useEffect(() => {
@@ -1352,47 +1455,14 @@ export function App(): JSX.Element {
     const performSave = () => {
       saveTimerRef.current = null;
       pendingSaveFlushRef.current = null;
-      if (
-        accountScopeRef.current !== targetScope ||
-        hydratedScopeRef.current !== targetScope
-      ) {
-        return;
-      }
-      const snap = latestPersistInputsRef.current;
-      const mergedPartitions: Record<string, SavedPartitionWorkspace> = {
-        ...snap.partitionsByKey,
-        ...(snap.activeSnapshot ? { [snap.activeSnapshot.key]: snap.activeSnapshot } : {}),
-      };
-      const now = Date.now();
-      const persistedMap: Record<string, PersistedPartitionRecord> = {};
-      for (const [k, ws] of Object.entries(mergedPartitions)) {
-        persistedMap[k] = toPersistedPartitionRecord(ws, now);
-      }
-      const payload: PersistedAccountState = {
-        schemaVersion: 1,
-        accountScope: targetScope,
-        activePartitionKey: snap.activePartitionKey,
-        partitionsByKey: persistedMap,
-        landingDraftsByMonth: snap.landingDraftsByMonth,
-        hasEnteredWorkbench: snap.hasEnteredWorkbench,
-        updatedAt: now,
-      };
-      lastSavedAtRef.current = now;
-      void saveAccountWorkspaceState(payload).then((ok) => {
-        if (ok && accountScopeRef.current === targetScope) {
-          broadcastAccountSync({
-            type: 'ACCOUNT_UPDATED',
-            accountScope: targetScope,
-            updatedAt: now,
-            senderId: getTabSenderId(),
-          });
-        }
-      });
+      executePersistWorkspace(targetScope);
     };
 
     if (saveTimerRef.current !== null) {
       clearTimeout(saveTimerRef.current);
     }
+    saveSeqRef.current += 1;
+    setSaveStatus('saving');
     pendingSaveFlushRef.current = performSave;
     saveTimerRef.current = setTimeout(performSave, AUTO_SAVE_DEBOUNCE_MS);
   }, [
@@ -1412,6 +1482,7 @@ export function App(): JSX.Element {
     baseDisambiguation,
     disambiguation,
     selectedOptions,
+    confirmedArbitrations,
     userDisambigPatches,
     llmDisambigPatch,
     llmSynthPatch,
@@ -1421,10 +1492,13 @@ export function App(): JSX.Element {
     landingDraftsByMonth,
     hasEnteredWorkbench,
     ledger,
+    executePersistWorkspace,
   ]);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       if (saveTimerRef.current !== null) {
         clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
@@ -1451,6 +1525,7 @@ export function App(): JSX.Element {
       metaHint: UserMetaSupplement;
       nextYearLocked: boolean;
       existingSelections: Record<string, string>;
+      existingConfirmedArbitrations: Record<string, string>;
       manualPatches: LlmDisambiguationPatch[];
       activeLlmDisPatch: LlmDisambiguationPatch | null;
       activeLlmSynPatch: LlmSynthesisPatch | null;
@@ -1504,6 +1579,14 @@ export function App(): JSX.Element {
         params.activeSegOverrides,
       );
 
+      const nextConfirmedArbitrations: Record<string, string> = {};
+      for (const arb of overriddenLedger.arbitrations) {
+        const fp = computeArbitrationEvidenceFingerprint(arb);
+        if (params.existingConfirmedArbitrations[arb.id] === fp) {
+          nextConfirmedArbitrations[arb.id] = fp;
+        }
+      }
+
       const finalEmpName = state.resolvedMeta.employeeName || params.partitionEmployeeName;
       const finalYear = state.resolvedMeta.year || params.partitionYear;
 
@@ -1524,6 +1607,7 @@ export function App(): JSX.Element {
         baseDisambiguation: state.disambiguation,
         disambiguation: patchedDis,
         selectedOptions: initSelections,
+        confirmedArbitrations: nextConfirmedArbitrations,
         userDisambigPatches: params.manualPatches,
         llmDisambigPatch: params.activeLlmDisPatch,
         llmSynthPatch: params.activeLlmSynPatch,
@@ -1589,6 +1673,7 @@ export function App(): JSX.Element {
           metaHint: params.metaHint,
           nextYearLocked: params.nextYearLocked,
           existingSelections: useClean ? {} : selectedOptions,
+          existingConfirmedArbitrations: useClean ? {} : confirmedArbitrations,
           manualPatches: params.patchesOverride ?? (useClean ? [] : userDisambigPatches),
           activeLlmDisPatch: useClean ? null : llmDisambigPatch,
           activeLlmSynPatch: useClean ? null : llmSynthPatch,
@@ -1614,6 +1699,12 @@ export function App(): JSX.Element {
         };
 
         applyPartitionToActiveState(finalizedWs);
+        if (
+          hasEnteredWorkbenchRef.current &&
+          countPendingArbitrations(finalizedWs.ledger, finalizedWs.confirmedArbitrations) > 0
+        ) {
+          setDataCheckOpen(true);
+        }
         setPartitionsByKey((prev) => {
           if (useClean || Object.keys(prev).length <= 1) {
             return { [canonicalKey]: finalizedWs };
@@ -1647,6 +1738,7 @@ export function App(): JSX.Element {
       bundle,
       buildWorkspaceFromInputs,
       selectedOptions,
+      confirmedArbitrations,
       userDisambigPatches,
       llmDisambigPatch,
       llmSynthPatch,
@@ -1893,6 +1985,9 @@ export function App(): JSX.Element {
               existingSelections: inheritActiveState
                 ? ctx.selectedOptions
                 : baseWs?.selectedOptions ?? {},
+              existingConfirmedArbitrations: inheritActiveState
+                ? ctx.confirmedArbitrations
+                : baseWs?.confirmedArbitrations ?? {},
               manualPatches: inheritActiveState
                 ? ctx.userDisambigPatches
                 : baseWs?.userDisambigPatches ?? [],
@@ -1940,6 +2035,18 @@ export function App(): JSX.Element {
             (totalPartitionsCount > 1 &&
               ctx.activePartitionKey !== null &&
               targetPartition.key !== ctx.activePartitionKey);
+
+          if (hasEnteredWorkbenchRef.current) {
+            const nextPendingCount = countPendingArbitrations(
+              nextActiveWs.ledger,
+              nextActiveWs.confirmedArbitrations,
+            );
+            if (nextPendingCount > 0) {
+              setDataCheckOpen(true);
+            } else if (splitOccurred) {
+              setDataCheckOpen(false);
+            }
+          }
 
           if (priorConflictNotice) {
             setToastMessage(priorConflictNotice);
@@ -1995,6 +2102,9 @@ export function App(): JSX.Element {
       setLlmStatus((prev) => (prev === 'running' ? 'ready' : prev));
       setErrorMessage(null);
       applyPartitionToActiveState(target);
+      setDataCheckOpen(
+        countPendingArbitrations(target.ledger, target.confirmedArbitrations) > 0,
+      );
       setToastMessage(`已切换至「${target.label}」独立工作区。`);
     },
     [
@@ -2448,13 +2558,15 @@ export function App(): JSX.Element {
     ],
   );
 
-  const confirmedArbitrationSet = useMemo(
-    () =>
-      new Set(
-        Object.keys(confirmedArbitrationIds).filter((id) => Boolean(confirmedArbitrationIds[id])),
-      ),
-    [confirmedArbitrationIds],
-  );
+  const confirmedArbitrationSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const arb of ledger?.arbitrations ?? []) {
+      if (confirmedArbitrations[arb.id] === computeArbitrationEvidenceFingerprint(arb)) {
+        set.add(arb.id);
+      }
+    }
+    return set;
+  }, [ledger, confirmedArbitrations]);
 
   const pendingCheckCount = useMemo(
     () => (ledger?.arbitrations ?? []).filter((a) => !confirmedArbitrationSet.has(a.id)).length,
@@ -2463,9 +2575,15 @@ export function App(): JSX.Element {
 
   const handleConfirmArbitration = useCallback(
     (arbitrationId: string) => {
-      const nextMap = { ...confirmedArbitrationIds, [arbitrationId]: true };
-      setConfirmedArbitrationIds(nextMap);
-      const remaining = (ledger?.arbitrations ?? []).filter((a) => !nextMap[a.id]).length;
+      const targetArb = (ledger?.arbitrations ?? []).find((a) => a.id === arbitrationId);
+      if (!targetArb) return;
+      userMutationSeqRef.current += 1;
+      const nextMap: Record<string, string> = {
+        ...confirmedArbitrations,
+        [arbitrationId]: computeArbitrationEvidenceFingerprint(targetArb),
+      };
+      setConfirmedArbitrations(nextMap);
+      const remaining = countPendingArbitrations(ledger, nextMap);
       if (remaining === 0) {
         setDataCheckOpen(false);
         setToastMessage('各项数据均已确认，右侧核对栏已自动收起。');
@@ -2473,20 +2591,20 @@ export function App(): JSX.Element {
         setToastMessage('已确认并同步更新考核表、台账与述职 PPT。');
       }
     },
-    [confirmedArbitrationIds, ledger],
+    [confirmedArbitrations, ledger],
   );
 
   const handleAcceptAllRecommended = useCallback(() => {
     if (!bundle || !disambiguation || !ledger) return;
     userMutationSeqRef.current += 1;
     const rec: Record<string, string> = {};
-    const nextConfirmed: Record<string, boolean> = { ...confirmedArbitrationIds };
+    const nextConfirmed: Record<string, string> = { ...confirmedArbitrations };
     for (const arb of ledger.arbitrations) {
       rec[arb.id] = arb.recommendedOptionId;
-      nextConfirmed[arb.id] = true;
+      nextConfirmed[arb.id] = computeArbitrationEvidenceFingerprint(arb);
     }
     setSelectedOptions(rec);
-    setConfirmedArbitrationIds(nextConfirmed);
+    setConfirmedArbitrations(nextConfirmed);
     setDataCheckOpen(false);
     const rawNextLedger = recomputeLedgerWithArbitrations({
       bundle,
@@ -2502,7 +2620,7 @@ export function App(): JSX.Element {
     bundle,
     disambiguation,
     ledger,
-    confirmedArbitrationIds,
+    confirmedArbitrations,
     meta,
     priorBaseline,
     llmSynthPatch,
@@ -2523,6 +2641,7 @@ export function App(): JSX.Element {
           baseDisambiguation,
           disambiguation,
           selectedOptions,
+          confirmedArbitrations,
           userDisambigPatches,
           llmDisambigPatch,
           llmSynthPatch,
@@ -2554,6 +2673,7 @@ export function App(): JSX.Element {
     baseDisambiguation,
     disambiguation,
     selectedOptions,
+    confirmedArbitrations,
     userDisambigPatches,
     llmDisambigPatch,
     llmSynthPatch,
@@ -2579,6 +2699,7 @@ export function App(): JSX.Element {
           baseDisambiguation?: DisambiguationResult | null;
           disambiguation?: DisambiguationResult | null;
           selectedOptions?: Record<string, string>;
+          confirmedArbitrations?: Record<string, string>;
           userDisambigPatches?: LlmDisambiguationPatch[];
           llmDisambigPatch?: LlmDisambiguationPatch | null;
           llmSynthPatch?: LlmSynthesisPatch | null;
@@ -2639,6 +2760,7 @@ export function App(): JSX.Element {
         const nextDis = parsed.bundle && parsed.disambiguation ? parsed.disambiguation : null;
         const nextSelOpts =
           parsed.bundle && parsed.disambiguation ? (parsed.selectedOptions ?? {}) : {};
+        const nextConfirmedArbs = sanitizeConfirmedArbitrations(parsed.confirmedArbitrations);
         const nextUserPatches =
           parsed.bundle && parsed.disambiguation ? (parsed.userDisambigPatches ?? []) : [];
 
@@ -2659,6 +2781,7 @@ export function App(): JSX.Element {
           baseDisambiguation: nextBaseDis,
           disambiguation: nextDis,
           selectedOptions: nextSelOpts,
+          confirmedArbitrations: nextConfirmedArbs,
           userDisambigPatches: nextUserPatches,
           llmDisambigPatch: parsed.llmDisambigPatch ?? null,
           llmSynthPatch: parsed.llmSynthPatch ?? null,
@@ -2677,6 +2800,7 @@ export function App(): JSX.Element {
         setHasEnteredWorkbench(true);
         setHasVisitedWorkbench(true);
         applyPartitionToActiveState(restoredWs);
+        setDataCheckOpen(countPendingArbitrations(restoredLedger, nextConfirmedArbs) > 0);
         setPartitionsByKey({ [partKey]: restoredWs });
         setCanvasView('word');
         setErrorMessage(null);
@@ -3138,13 +3262,10 @@ export function App(): JSX.Element {
         busyExport={busyExport}
         partitions={partitionOptions}
         activePartitionKey={activePartitionKey}
-        onSelectPartition={(key) => {
-          setConfirmedArbitrationIds({});
-          const targetPart = partitionsByKey[key];
-          setDataCheckOpen((targetPart?.ledger?.arbitrations.length ?? 0) > 0);
-          handleSelectPartition(key);
-        }}
+        onSelectPartition={handleSelectPartition}
         viewer={viewer}
+        saveStatus={saveStatus}
+        onRetrySave={handleRetrySave}
       />
 
       {errorMessage ? (
@@ -3221,6 +3342,8 @@ export function App(): JSX.Element {
           <main className="itei-canvas" aria-label="年度成稿主工作区">
             {canvasView === 'word' ? (
               <AssessmentWordView
+                key={activePartitionKey ?? 'workspace-default'}
+                partitionKey={activePartitionKey ?? 'workspace-default'}
                 ledger={ledger}
                 onUpdateSegment={handleUpdateSegment}
                 onUpdateDocField={handleUpdateDocField}

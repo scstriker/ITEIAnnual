@@ -15,6 +15,8 @@ import { formatDaysValue } from './labels';
 
 export type CanvasView = 'word' | 'excel' | 'pptx';
 
+export type WorkspaceSaveStatus = 'idle' | 'saving' | 'saved' | 'failed';
+
 export interface PartitionOptionItem {
   key: string;
   label: string;
@@ -46,6 +48,8 @@ export interface AppHeaderProps {
   activePartitionKey?: string | null;
   onSelectPartition?: (key: string) => void;
   viewer?: AppHeaderViewer | null;
+  saveStatus?: WorkspaceSaveStatus;
+  onRetrySave?: () => void;
 }
 
 export function AppHeader(props: AppHeaderProps): JSX.Element {
@@ -68,6 +72,8 @@ export function AppHeader(props: AppHeaderProps): JSX.Element {
     activePartitionKey,
     onSelectPartition,
     viewer,
+    saveStatus = 'idle',
+    onRetrySave,
   } = props;
 
   const isBusy = busyExport !== null;
@@ -208,9 +214,39 @@ export function AppHeader(props: AppHeaderProps): JSX.Element {
           </div>
 
           <div className="itei-cmdbar-right">
-            <span className="itei-save-pill" role="status">
-              已自动保存
-            </span>
+            {saveStatus === 'saved' ? (
+              <span className="itei-save-pill is-saved" role="status">
+                已自动保存
+              </span>
+            ) : saveStatus === 'saving' ? (
+              <span className="itei-save-pill is-saving" role="status">
+                正在保存...
+              </span>
+            ) : saveStatus === 'failed' ? (
+              onRetrySave ? (
+                <button
+                  type="button"
+                  className="itei-save-pill is-failed"
+                  role="status"
+                  title="本机缓存写入失败，请及时导出文件备份，点击重试保存"
+                  onClick={onRetrySave}
+                >
+                  本地保存失败
+                </button>
+              ) : (
+                <span
+                  className="itei-save-pill is-failed"
+                  role="status"
+                  title="本机缓存写入失败，请及时导出文件备份"
+                >
+                  本地保存失败
+                </span>
+              )
+            ) : (
+              <span className="itei-save-pill is-idle" role="status">
+                尚未保存
+              </span>
+            )}
 
             {onTriggerLlmEnhance && llmStatus !== 'offline' ? (
               <button

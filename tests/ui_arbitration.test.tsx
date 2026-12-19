@@ -342,6 +342,108 @@ describe('AppHeader (ITEI Double-Row Workbar, Per-View Direct Export & Clean Bra
     fireEvent.change(switcher, { target: { value: '周明轩::2026' } });
     expect(onSelectPartition).toHaveBeenCalledWith('周明轩::2026');
   });
+
+  it('[P2 #3] renders accurate workspace save status pill for idle, saving, saved, and retryable failed states', () => {
+    const onRetrySave = vi.fn();
+    const noopAsync = vi.fn(async () => {});
+
+    const { rerender } = render(
+      <AppHeader
+        ledger={makeTestLedger()}
+        canvasView="word"
+        llmStatus="offline"
+        onExportXlsx={noopAsync}
+        onExportCleanDocx={noopAsync}
+        onExportPptx={noopAsync}
+        onExportAllZip={noopAsync}
+        busyExport={null}
+      />,
+    );
+
+    // Default when saveStatus is omitted must be idle ('尚未保存'), NEVER falsely claiming '已自动保存'
+    const defaultPill = screen.getByRole('status');
+    expect(defaultPill.textContent).toBe('尚未保存');
+    expect(defaultPill.className).toContain('is-idle');
+
+    // Explicit saving state
+    rerender(
+      <AppHeader
+        ledger={makeTestLedger()}
+        canvasView="word"
+        llmStatus="offline"
+        saveStatus="saving"
+        onRetrySave={onRetrySave}
+        onExportXlsx={noopAsync}
+        onExportCleanDocx={noopAsync}
+        onExportPptx={noopAsync}
+        onExportAllZip={noopAsync}
+        busyExport={null}
+      />,
+    );
+    const savingPill = screen.getByRole('status');
+    expect(savingPill.textContent).toBe('正在保存...');
+    expect(savingPill.className).toContain('is-saving');
+
+    // Explicit saved state
+    rerender(
+      <AppHeader
+        ledger={makeTestLedger()}
+        canvasView="word"
+        llmStatus="offline"
+        saveStatus="saved"
+        onRetrySave={onRetrySave}
+        onExportXlsx={noopAsync}
+        onExportCleanDocx={noopAsync}
+        onExportPptx={noopAsync}
+        onExportAllZip={noopAsync}
+        busyExport={null}
+      />,
+    );
+    const savedPill = screen.getByRole('status');
+    expect(savedPill.textContent).toBe('已自动保存');
+    expect(savedPill.className).toContain('is-saved');
+
+    // Failed state with retry callback renders a clickable button
+    rerender(
+      <AppHeader
+        ledger={makeTestLedger()}
+        canvasView="word"
+        llmStatus="offline"
+        saveStatus="failed"
+        onRetrySave={onRetrySave}
+        onExportXlsx={noopAsync}
+        onExportCleanDocx={noopAsync}
+        onExportPptx={noopAsync}
+        onExportAllZip={noopAsync}
+        busyExport={null}
+      />,
+    );
+    const failedBtn = screen.getByRole('status');
+    expect(failedBtn.tagName).toBe('BUTTON');
+    expect(failedBtn.textContent).toBe('本地保存失败');
+    expect(failedBtn.className).toContain('is-failed');
+    fireEvent.click(failedBtn);
+    expect(onRetrySave).toHaveBeenCalledTimes(1);
+
+    // Failed state without retry callback renders non-button span
+    rerender(
+      <AppHeader
+        ledger={makeTestLedger()}
+        canvasView="word"
+        llmStatus="offline"
+        saveStatus="failed"
+        onExportXlsx={noopAsync}
+        onExportCleanDocx={noopAsync}
+        onExportPptx={noopAsync}
+        onExportAllZip={noopAsync}
+        busyExport={null}
+      />,
+    );
+    const failedSpan = screen.getByRole('status');
+    expect(failedSpan.tagName).toBe('SPAN');
+    expect(failedSpan.textContent).toBe('本地保存失败');
+    expect(failedSpan.className).toContain('is-failed');
+  });
 });
 
 describe('EmptyImportLanding (Institutional Minimal Upload, Pure 3x4 Calendar, Hover Preview & Confirm Modal)', () => {

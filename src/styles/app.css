@@ -281,8 +281,55 @@ textarea {
   width: 7px;
   height: 7px;
   border-radius: var(--radius-pill);
-  background-color: var(--success);
+  background-color: var(--ink-disabled);
   flex-shrink: 0;
+}
+
+.itei-save-pill.is-saved {
+  color: var(--ink-muted);
+}
+
+.itei-save-pill.is-saved::before {
+  background-color: var(--success);
+}
+
+.itei-save-pill.is-saving {
+  color: var(--brand-navy);
+}
+
+.itei-save-pill.is-saving::before {
+  background-color: var(--brand-navy);
+}
+
+.itei-save-pill.is-idle {
+  color: var(--ink-muted);
+}
+
+.itei-save-pill.is-idle::before {
+  background-color: var(--ink-disabled);
+}
+
+.itei-save-pill.is-failed {
+  appearance: none;
+  padding: 2px var(--space-2);
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-sm);
+  background-color: var(--danger-bg);
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.itei-save-pill.is-failed::before {
+  background-color: var(--danger);
+}
+
+button.itei-save-pill.is-failed {
+  cursor: pointer;
+  transition: opacity 140ms ease-out, background-color 140ms ease-out;
+}
+
+button.itei-save-pill.is-failed:hover {
+  opacity: 0.88;
 }
 
 .itei-check-toggle.is-open {
@@ -2608,7 +2655,7 @@ textarea {
 
 @media (max-width: 1080px) {
   .itei-header-summary,
-  .itei-save-pill {
+  .itei-save-pill:not(.is-failed) {
     display: none;
   }
   .itei-cmdbar {

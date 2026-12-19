@@ -1,4 +1,5 @@
 import type {
+  ArbitrationItem,
   CanonicalAnnualLedger,
   DisambiguationResult,
   IngestionBundle,
@@ -43,6 +44,7 @@ export interface PersistedPartitionRecord {
   baseDisambiguation: DisambiguationResult | null;
   disambiguation: DisambiguationResult | null;
   selectedOptions: Record<string, string>;
+  confirmedArbitrations?: Record<string, string>;
   userDisambigPatches: LlmDisambiguationPatch[];
   llmDisambigPatch: LlmDisambiguationPatch | null;
   llmSynthPatch: LlmSynthesisPatch | null;
@@ -191,6 +193,65 @@ function isSafeRecordKey(key: string): boolean {
   return key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
 }
 
+function canonicalizeArbitrationPayload(
+  payload: Record<string, string | number | boolean> | undefined | null,
+): string {
+  if (!payload || typeof payload !== 'object') return '{}';
+  const ordered: Record<string, string | number | boolean> = {};
+  for (const key of Object.keys(payload).sort()) {
+    ordered[key] = payload[key];
+  }
+  return JSON.stringify(ordered);
+}
+
+/**
+ * Computes a pure, deterministic fingerprint over an arbitration item's underlying
+ * conflict evidence (ID, kind, month/category/project scope, title, summary,
+ * recommended option, sorted evidence spans, evidence quotes, and option payloads).
+ * Intentionally excludes selectedOptionId so changing only the user's choice does
+ * not alter the evidence identity, while any change to underlying conflict numbers,
+ * options, quotes, or spans invalidates prior confirmations.
+ */
+export function computeArbitrationEvidenceFingerprint(arb: ArbitrationItem): string {
+  const sortedSpans = [...(arb.evidenceSpans ?? [])].sort();
+  const quotes = [...(arb.evidenceQuotes ?? [])];
+  const optionSignatures = (arb.options ?? []).map(
+    (o) =>
+      `${o.optionId}:${o.label}:${o.description ?? ''}:${canonicalizeArbitrationPayload(o.payload)}`,
+  );
+  const canonical = JSON.stringify([
+    arb.id,
+    arb.kind,
+    arb.month ?? '',
+    arb.categoryId ?? '',
+    arb.projectId ?? '',
+    arb.title,
+    arb.summary,
+    arb.recommendedOptionId,
+    sortedSpans,
+    quotes,
+    optionSignatures,
+  ]);
+  const bytes = encodeUtf8Bytes(canonical);
+  const lane1 = fnv1a32(bytes, 0x811c9dc5);
+  const lane2 = fnv1a32(encodeUtf8Bytes(`arb_fp_v1:${canonical}`), 0x050c5d1f);
+  return `fp_${bytes.length.toString(36)}_${lane1.toString(16).padStart(8, '0')}${lane2.toString(16).padStart(8, '0')}`;
+}
+
+export function sanitizeConfirmedArbitrations(raw: unknown): Record<string, string> {
+  const sanitized: Record<string, string> = {};
+  if (!raw || typeof raw !== 'object') {
+    return sanitized;
+  }
+  for (const [arbId, fingerprint] of Object.entries(raw as Record<string, unknown>)) {
+    if (!isSafeRecordKey(arbId) || typeof fingerprint !== 'string' || fingerprint.length === 0) {
+      continue;
+    }
+    sanitized[arbId] = fingerprint;
+  }
+  return sanitized;
+}
+
 function toUint8Array(value: unknown): Uint8Array | null {
   if (value == null) return null;
   if (value instanceof Uint8Array) {
@@ -254,6 +315,7 @@ function rehydratePartitionRecord(part: PersistedPartitionRecord): PersistedPart
 
   const priorBuffer = part.priorBuffer != null ? toUint8Array(part.priorBuffer) : null;
   const meta = rehydrateUserMeta(part.meta);
+  const confirmedArbitrations = sanitizeConfirmedArbitrations(part.confirmedArbitrations);
   const ledger =
     part.ledger && typeof part.ledger === 'object' && part.ledger.meta
       ? {
@@ -268,6 +330,7 @@ function rehydratePartitionRecord(part: PersistedPartitionRecord): PersistedPart
     filesByMonth,
     priorBuffer,
     meta,
+    confirmedArbitrations,
     ledger,
   };
 }

@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { ArbitrationItem } from '../src/core/contract';
 import type { PersistedAccountState, PersistedPartitionRecord, AccountSyncEvent } from '../src/core/accountStore';
 import {
   broadcastAccountSync,
+  computeArbitrationEvidenceFingerprint,
   getAccountDbName,
   getTabSenderId,
   loadAccountWorkspaceState,
@@ -989,6 +991,155 @@ describe('accountStore — API URL resolution, per-account IndexedDB isolation &
         }),
       ).not.toThrow();
       expect(() => unsub()).not.toThrow();
+    });
+  });
+
+  describe('[P2 #1] computeArbitrationEvidenceFingerprint & confirmedArbitrations persistence', () => {
+    function makeHoursArbitration(overrides?: Partial<ArbitrationItem>): ArbitrationItem {
+      return {
+        id: 'arb-hours-m04-cat6',
+        kind: 'HOURS_CONFLICT',
+        title: '4月「实验室和平台运维」账实工时不一致（分项 10 天 vs C列 6 天）',
+        summary: '4月 B8 各子项工时合计 10 天，与 C 列填报小计 6 天不符。',
+        confidence: 0.92,
+        month: 4,
+        categoryId: 6,
+        evidenceSpans: ['M04#actual.cat6.i1', 'M04#actual.cat6.i0'],
+        evidenceQuotes: ['[4月 B8] 平台运维巡检 - 6', '[4月 B8] 数据清洗 - 4'],
+        options: [
+          {
+            optionId: 'itemized',
+            label: '按 B 列分项工时之和核定（10 天）',
+            description: '采用分项加总值 10 天',
+            payload: { mode: 'itemized', days: 10, month: 4, categoryId: 6 },
+          },
+          {
+            optionId: 'cell',
+            label: '按 C 列分类账面小计核定（6 天）',
+            description: '采用账面小计 6 天',
+            payload: { mode: 'cell', days: 6, month: 4, categoryId: 6 },
+          },
+        ],
+        recommendedOptionId: 'itemized',
+        selectedOptionId: 'itemized',
+        ...overrides,
+      };
+    }
+
+    it('produces deterministic fingerprints invariant to selectedOptionId/span order and changes whenever underlying evidence changes', () => {
+      const base = makeHoursArbitration();
+      const fpBase = computeArbitrationEvidenceFingerprint(base);
+      expect(typeof fpBase).toBe('string');
+      expect(fpBase.length).toBeGreaterThan(8);
+
+      // Identical evidence with different selectedOptionId or reordered evidenceSpans keeps identical fingerprint
+      const differentSelection = makeHoursArbitration({
+        selectedOptionId: 'cell',
+        evidenceSpans: ['M04#actual.cat6.i0', 'M04#actual.cat6.i1'],
+      });
+      expect(computeArbitrationEvidenceFingerprint(differentSelection)).toBe(fpBase);
+
+      // Changing option payload days MUST change fingerprint
+      const changedDays = makeHoursArbitration({
+        options: [
+          {
+            optionId: 'itemized',
+            label: '按 B 列分项工时之和核定（12 天）',
+            description: '采用分项加总值 12 天',
+            payload: { mode: 'itemized', days: 12, month: 4, categoryId: 6 },
+          },
+          base.options[1],
+        ],
+      });
+      expect(computeArbitrationEvidenceFingerprint(changedDays)).not.toBe(fpBase);
+
+      // Changing only payload numeric value (keeping labels identical) MUST change fingerprint
+      const changedPayloadOnly = makeHoursArbitration({
+        options: [
+          {
+            ...base.options[0],
+            payload: { mode: 'itemized', days: 11, month: 4, categoryId: 6 },
+          },
+          base.options[1],
+        ],
+      });
+      expect(computeArbitrationEvidenceFingerprint(changedPayloadOnly)).not.toBe(fpBase);
+
+      // Changing evidenceQuotes MUST change fingerprint
+      const changedQuotes = makeHoursArbitration({
+        evidenceQuotes: ['[4月 B8] 平台运维巡检 - 7', '[4月 B8] 数据清洗 - 3'],
+      });
+      expect(computeArbitrationEvidenceFingerprint(changedQuotes)).not.toBe(fpBase);
+
+      // Changing evidenceSpans MUST change fingerprint
+      const changedSpans = makeHoursArbitration({
+        evidenceSpans: ['M04#actual.cat6.i0', 'M04#actual.cat6.i2'],
+      });
+      expect(computeArbitrationEvidenceFingerprint(changedSpans)).not.toBe(fpBase);
+
+      // Changing recommendedOptionId or summary or title MUST change fingerprint
+      expect(
+        computeArbitrationEvidenceFingerprint(
+          makeHoursArbitration({ recommendedOptionId: 'cell' }),
+        ),
+      ).not.toBe(fpBase);
+      expect(
+        computeArbitrationEvidenceFingerprint(
+          makeHoursArbitration({ summary: '更新后的冲突摘要说明' }),
+        ),
+      ).not.toBe(fpBase);
+      expect(
+        computeArbitrationEvidenceFingerprint(
+          makeHoursArbitration({ month: 5 }),
+        ),
+      ).not.toBe(fpBase);
+    });
+
+    it('round-trips PersistedPartitionRecord.confirmedArbitrations through IndexedDB and strips unsafe keys', async () => {
+      const scope = normalizeAccountScope('alice@itei.cn');
+      const arb = makeHoursArbitration();
+      const fp = computeArbitrationEvidenceFingerprint(arb);
+
+      const state = buildSampleAccountState(scope, {
+        key: '2026::alice',
+        confirmedArbitrations: {
+          [arb.id]: fp,
+          'arb-merge-proj1': 'fp_valid_second',
+        },
+      });
+      expect(await saveAccountWorkspaceState(state)).toBe(true);
+
+      // Inject unsafe prototype-pollution keys and malformed non-string values into stored raw record
+      const dbName = getAccountDbName(scope);
+      const rawRoot = idbHarness.getRawStoredRoot(dbName) as {
+        id: string;
+        payload: PersistedAccountState;
+      };
+      const taintedConfirmed: Record<string, unknown> = Object.create(null);
+      taintedConfirmed[arb.id] = fp;
+      taintedConfirmed['arb-merge-proj1'] = 'fp_valid_second';
+      taintedConfirmed['__proto__'] = 'fp_evil_proto';
+      taintedConfirmed['constructor'] = 'fp_evil_ctor';
+      taintedConfirmed['prototype'] = 'fp_evil_prototype';
+      taintedConfirmed['arb-bad-num'] = 12345;
+      taintedConfirmed['arb-empty'] = '';
+      (
+        rawRoot.payload.partitionsByKey['2026::alice'] as unknown as {
+          confirmedArbitrations: Record<string, unknown>;
+        }
+      ).confirmedArbitrations = taintedConfirmed;
+      idbHarness.setRawStoredRoot(dbName, rawRoot);
+
+      const loaded = await loadAccountWorkspaceState(scope);
+      expect(loaded).not.toBeNull();
+      const restoredConfirmed = loaded!.partitionsByKey['2026::alice'].confirmedArbitrations;
+      expect(restoredConfirmed).toEqual({
+        [arb.id]: fp,
+        'arb-merge-proj1': 'fp_valid_second',
+      });
+      expect(Object.prototype.hasOwnProperty.call(restoredConfirmed, '__proto__')).toBe(false);
+      expect(Object.prototype.hasOwnProperty.call(restoredConfirmed, 'constructor')).toBe(false);
+      expect(Object.prototype.hasOwnProperty.call(restoredConfirmed, 'prototype')).toBe(false);
     });
   });
 });
