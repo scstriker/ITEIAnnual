@@ -1,11 +1,11 @@
 import ExcelJS from 'exceljs';
 import {
   ITEI_CATEGORIES,
-  ITEI_CATEGORY_MAP,
   resolveActiveSegmentText,
   type CanonicalAnnualLedger,
   type RevisionSegment,
 } from '../core/contract';
+import { DETAIL_MONTHS, buildMonthlyDetailSheetData } from '../core/monthlyDetailRows';
 
 const WorkbookCtor: typeof ExcelJS.Workbook =
   ExcelJS.Workbook ?? (ExcelJS as unknown as { default: typeof ExcelJS }).default.Workbook;
@@ -382,15 +382,15 @@ function buildSheet2MonthlyDetail(workbook: ExcelJS.Workbook, ledger: CanonicalA
     '合计天数',
   ]);
 
+  const detailData = buildMonthlyDetailSheetData(ledger);
   let currentRow = 3;
-  let sumProjectDays = 0;
 
-  if (ledger.projects.length === 0 && roundDays(ledger.totalAnnualDays) === 0) {
+  if (detailData.isEmpty) {
     const emptyRow = ws.getRow(currentRow);
     emptyRow.getCell(1).value = '暂无项目记录';
     emptyRow.getCell(2).value = '—';
     emptyRow.getCell(3).value = '—';
-    for (let m = 1; m <= 12; m++) {
+    for (const m of DETAIL_MONTHS) {
       emptyRow.getCell(3 + m).value = '—';
     }
     emptyRow.getCell(16).value = 0;
@@ -399,24 +399,22 @@ function buildSheet2MonthlyDetail(workbook: ExcelJS.Workbook, ledger: CanonicalA
     emptyRow.height = 24;
     currentRow++;
   } else {
-    ledger.projects.forEach((project, idx) => {
+    detailData.projectRows.forEach((projectRow, idx) => {
       const row = ws.getRow(currentRow);
-      const catName = ITEI_CATEGORY_MAP[project.categoryId]?.name ?? String(project.categoryId);
-      const progressText = `${project.startPhase} → ${project.currentPhase}`;
 
-      row.getCell(1).value = project.canonicalName;
-      row.getCell(2).value = catName;
-      row.getCell(3).value = progressText;
+      row.getCell(1).value = projectRow.canonicalName;
+      row.getCell(2).value = projectRow.categoryName;
+      row.getCell(3).value = projectRow.progressText;
 
       const heightSamples: Array<{ text: string; colWidth: number }> = [
-        { text: project.canonicalName, colWidth: 30 },
+        { text: projectRow.canonicalName, colWidth: 30 },
       ];
 
-      for (let m = 1; m <= 12; m++) {
-        const mCell = project.monthlyMatrix?.[m];
+      for (const m of DETAIL_MONTHS) {
+        const mCell = projectRow.monthlyCells[m];
         const targetCell = row.getCell(3 + m);
         if (mCell && mCell.active) {
-          const summary = (mCell.summaryText || '推进项目任务').trim();
+          const summary = mCell.summaryText || '推进项目任务';
           const cellStr = `${summary}（${formatDaysNumber(mCell.allocatedDays)}天）`;
           targetCell.value = cellStr;
           heightSamples.push({ text: cellStr, colWidth: 20 });
@@ -425,9 +423,7 @@ function buildSheet2MonthlyDetail(workbook: ExcelJS.Workbook, ledger: CanonicalA
         }
       }
 
-      const projDays = roundDays(project.totalDays);
-      sumProjectDays += projDays;
-      row.getCell(16).value = projDays;
+      row.getCell(16).value = projectRow.totalDays;
 
       const alignments: Partial<Record<number, ExcelJS.Alignment['horizontal']>> = {
         1: 'left',
@@ -435,8 +431,8 @@ function buildSheet2MonthlyDetail(workbook: ExcelJS.Workbook, ledger: CanonicalA
         3: 'center',
         16: 'right',
       };
-      for (let m = 1; m <= 12; m++) {
-        const mCell = project.monthlyMatrix?.[m];
+      for (const m of DETAIL_MONTHS) {
+        const mCell = projectRow.monthlyCells[m];
         alignments[3 + m] = mCell && mCell.active ? 'left' : 'center';
       }
 
@@ -447,8 +443,8 @@ function buildSheet2MonthlyDetail(workbook: ExcelJS.Workbook, ledger: CanonicalA
         bold: true,
         color: { argb: ARGB_ITEI_NAVY },
       };
-      for (let m = 1; m <= 12; m++) {
-        const mCell = project.monthlyMatrix?.[m];
+      for (const m of DETAIL_MONTHS) {
+        const mCell = projectRow.monthlyCells[m];
         if (!mCell || !mCell.active) {
           row.getCell(3 + m).font = {
             name: FONT_FAMILY,
@@ -467,30 +463,30 @@ function buildSheet2MonthlyDetail(workbook: ExcelJS.Workbook, ledger: CanonicalA
       row.height = estimateRowHeight(heightSamples, 26);
       currentRow++;
     });
-  }
 
-  // 若存在未归到具体项目的零散天数差额，补充大白话行以确保两张表全年合计一致
-  const nonProjectDiff = roundDays(ledger.totalAnnualDays - sumProjectDays);
-  if (Math.abs(nonProjectDiff) >= 0.01) {
-    const adjRow = ws.getRow(currentRow);
-    adjRow.getCell(1).value = '其他零散工作';
-    adjRow.getCell(2).value = '零散事项';
-    adjRow.getCell(3).value = '—';
-    for (let m = 1; m <= 12; m++) {
-      adjRow.getCell(3 + m).value = '—';
+    // 若存在未归到具体项目的零散天数差额，补充大白话行以确保两张表全年合计一致
+    if (detailData.nonProjectAdjustmentRow) {
+      const adj = detailData.nonProjectAdjustmentRow;
+      const adjRow = ws.getRow(currentRow);
+      adjRow.getCell(1).value = adj.label;
+      adjRow.getCell(2).value = adj.categoryName;
+      adjRow.getCell(3).value = adj.progressText;
+      for (const m of DETAIL_MONTHS) {
+        adjRow.getCell(3 + m).value = '—';
+      }
+      adjRow.getCell(16).value = adj.totalDays;
+      const adjAlign: Partial<Record<number, ExcelJS.Alignment['horizontal']>> = {
+        1: 'left',
+        2: 'center',
+        3: 'center',
+        16: 'right',
+      };
+      for (const m of DETAIL_MONTHS) adjAlign[3 + m] = 'center';
+      applyDataRowBaseStyle(adjRow, 16, false, adjAlign);
+      adjRow.getCell(16).numFmt = '0.##';
+      adjRow.height = 24;
+      currentRow++;
     }
-    adjRow.getCell(16).value = nonProjectDiff;
-    const adjAlign: Partial<Record<number, ExcelJS.Alignment['horizontal']>> = {
-      1: 'left',
-      2: 'center',
-      3: 'center',
-      16: 'right',
-    };
-    for (let m = 1; m <= 12; m++) adjAlign[3 + m] = 'center';
-    applyDataRowBaseStyle(adjRow, 16, false, adjAlign);
-    adjRow.getCell(16).numFmt = '0.##';
-    adjRow.height = 24;
-    currentRow++;
   }
 
   const lastDataRow = currentRow - 1;
@@ -499,10 +495,10 @@ function buildSheet2MonthlyDetail(workbook: ExcelJS.Workbook, ledger: CanonicalA
   ws.mergeCells(`A${currentRow}:O${currentRow}`);
   const sumRow = ws.getRow(currentRow);
   sumRow.height = 28;
-  sumRow.getCell(1).value = `全年合计（共 ${ledger.projects.length} 项工作）`;
+  sumRow.getCell(1).value = `全年合计（共 ${detailData.projectCount} 项工作）`;
   sumRow.getCell(16).value = {
     formula: `SUM(P3:P${lastDataRow})`,
-    result: roundDays(ledger.totalAnnualDays),
+    result: detailData.totalAnnualDays,
   };
 
   for (let c = 1; c <= 16; c++) {
