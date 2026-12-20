@@ -493,3 +493,117 @@ export interface WorkerSynthesizeRequest {
     }>;
   }>;
 }
+
+// ============================================================================
+// 6. 双模会话状态机、源清单、版本与身份门禁契约 (Batch 1 SSOT)
+// ============================================================================
+
+export const SUMMARY_YEARS = [2024, 2025, 2026, 2027] as const;
+export type SummaryYear = (typeof SUMMARY_YEARS)[number];
+export type YearKey = `year:${SummaryYear}`;
+
+export type LockedTrackMode = 'quick' | 'advanced';
+export type QuickWizardStep = 1 | 2 | 3 | 4 | 5;
+export type AdvancedPipelineStep = 2 | 3 | 4;
+
+export type YearSessionState =
+  | { status: 'uploading' }
+  | { status: 'quickLocked'; step: QuickWizardStep }
+  | { status: 'quickResult'; finalizedRevision: number }
+  | { status: 'advancedLocked'; step: 2 | 3 }
+  | { status: 'advancedLocked'; step: 4; finalizedRevision: number }
+  | { status: 'recoveryRequired'; previousMode: LockedTrackMode | null; reason: string };
+
+export interface SourceMonthManifestEntry {
+  month: number;
+  filename: string;
+  fileHash: string;
+  sheetName?: string;
+  confirmedMonth: number;
+  monthSource: MonthInferenceSource;
+  sourceEmployeeName: string;
+  sourceYear: number;
+  yearSource?: YearInferenceSource;
+}
+
+export interface SourceManifest {
+  year: SummaryYear;
+  yearKey: YearKey;
+  sourceEmployeeName: string;
+  entriesByMonth: Partial<Record<number, SourceMonthManifestEntry>>;
+  manifestHash: string;
+}
+
+export type RoleFocusOption = 'balanced' | 'research' | 'support_std' | 'platform_mgmt';
+export type ProseVerbosityOption = 'full_preserve' | 'phase_summary' | 'concise_exec';
+export type PptDensityOption = 'comprehensive' | 'briefing';
+export type SelfEvalTagOption =
+  | 'duty_owner'
+  | 'quality_secrecy'
+  | 'cross_team'
+  | 'deep_innovation';
+
+export const NEXT_YEAR_MOTTOS = [
+  '稳中求进　创新发展　互补协同　守牢底线',
+  '锚定主业　攻坚克难　夯实底座　提质增效',
+  '强化支撑　深耕科研　协同创新　行稳致远',
+] as const;
+
+export type NextYearMotto = (typeof NEXT_YEAR_MOTTOS)[number];
+
+export const DEFAULT_NEXT_YEAR_MOTTO: NextYearMotto = NEXT_YEAR_MOTTOS[0];
+
+export interface PptDisplayOptions {
+  pptDensity: PptDensityOption;
+  nextYearMotto: NextYearMotto;
+}
+
+export interface QuickPresetSelections {
+  jobTitleOverride?: string;
+  roleFocus: RoleFocusOption;
+  proseVerbosity: ProseVerbosityOption;
+  pptDensity: PptDensityOption;
+  flagshipProjectIds: string[];
+  selfEvalTags: SelfEvalTagOption[];
+  nextYearMotto: NextYearMotto;
+}
+
+export interface OrphanedDraftReference {
+  id: string;
+  spanSignature: string;
+  anchorSpanIds: string[];
+  originalProjectName: string;
+  months: number[];
+  customText: string;
+  createdAtRevision: number;
+}
+
+export interface PartitionRevisionMeta {
+  sessionEpoch: number;
+  revision: number;
+  documentRevision: number;
+  optionsRevision: number;
+  engineVersion: string;
+  templateVersion: string;
+  generatedDate: string;
+}
+
+export type AuthLifecycleStatus =
+  | 'checking'
+  | 'authenticated'
+  | 'unauthorized'
+  | 'account_disabled'
+  | 'forbidden_role'
+  | 'service_unavailable'
+  | 'logged_out';
+
+export interface SessionFenceSnapshot {
+  sessionToken: number;
+  accountScope: string | null;
+  dbInstanceId: string | null;
+  yearKey: YearKey;
+  sessionEpoch: number;
+  workspaceEpoch: number;
+  documentRevision?: number;
+  optionsRevision?: number;
+}

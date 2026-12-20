@@ -93,23 +93,38 @@ function installInMemoryIndexedDb(): {
   databases: Map<string, Map<string, unknown>>;
   openCalls: string[];
   deleteCalls: string[];
+  blockNextDelete?: boolean;
 } {
+  interface InternalDb {
+    version: number;
+    stores: Map<string, { keyPath: string; records: Map<string, unknown> }>;
+    rwLockChain: Promise<void>;
+  }
+  const internalDbs = new Map<string, InternalDb>();
   const databases = new Map<string, Map<string, unknown>>();
   const openCalls: string[] = [];
   const deleteCalls: string[] = [];
+  const state = {
+    databases,
+    openCalls,
+    deleteCalls,
+    blockNextDelete: false,
+  };
 
   const factory = {
-    open(dbName: string) {
+    open(dbName: string, requestedVersion = 1) {
       openCalls.push(dbName);
       const req: {
         result?: unknown;
-        error: Error | null;
+        error: DOMException | Error | null;
+        transaction?: { abort: () => void } | null;
         onupgradeneeded: ((ev: Event) => void) | null;
         onsuccess: ((ev: Event) => void) | null;
         onerror: ((ev: Event) => void) | null;
         onblocked: ((ev: Event) => void) | null;
       } = {
         error: null,
+        transaction: null,
         onupgradeneeded: null,
         onsuccess: null,
         onerror: null,
@@ -117,74 +132,211 @@ function installInMemoryIndexedDb(): {
       };
 
       queueMicrotask(() => {
-        const isNew = !databases.has(dbName);
-        if (isNew) {
-          databases.set(dbName, new Map());
+        const existing = internalDbs.get(dbName);
+        const oldVersion = existing?.version ?? 0;
+        if (existing && requestedVersion < existing.version) {
+          req.error = new DOMException('VersionError', 'VersionError');
+          req.onerror?.(new Event('error'));
+          return;
         }
-        const records = databases.get(dbName)!;
+
+        const backing: InternalDb = existing ?? {
+          version: requestedVersion,
+          stores: new Map(),
+          rwLockChain: Promise.resolve(),
+        };
+        if (existing && requestedVersion > existing.version) {
+          existing.version = requestedVersion;
+        }
+
+        let abortedUpgrade = false;
         const db = {
           name: dbName,
+          version: backing.version,
           objectStoreNames: {
-            contains: (n: string) => n === 'workspace',
+            get length() {
+              return backing.stores.size;
+            },
+            contains: (n: string) => backing.stores.has(n),
+            item: (i: number) => Array.from(backing.stores.keys())[i] ?? null,
           },
-          createObjectStore: () => ({}),
+          createObjectStore: (sName: string, opts?: { keyPath?: string }) => {
+            const recs = new Map<string, unknown>();
+            backing.stores.set(sName, { keyPath: opts?.keyPath ?? 'id', records: recs });
+            if (sName === 'workspace') {
+              databases.set(dbName, recs);
+            }
+            return {};
+          },
           close: () => {},
           onversionchange: null,
-          transaction: (_storeName: string, mode: IDBTransactionMode = 'readonly') => {
+          transaction: (storeNames: string | string[], mode: IDBTransactionMode = 'readonly') => {
+            const scope = new Set(Array.isArray(storeNames) ? storeNames : [storeNames]);
+            let pending = 0;
+            let finished = false;
+            let aborted = false;
+            let started = mode !== 'readwrite';
+            let releaseRw: (() => void) | null = null;
+            const queuedOps: Array<() => void> = [];
+            const stagedWrites: Array<() => void> = [];
+
+            if (mode === 'readwrite') {
+              const prev = backing.rwLockChain;
+              backing.rwLockChain = new Promise<void>((res) => {
+                releaseRw = res;
+              });
+              void prev.then(() => {
+                started = true;
+                while (queuedOps.length > 0) {
+                  queueMicrotask(queuedOps.shift()!);
+                }
+              });
+            }
+
+            const enqueue = (op: () => void) => {
+              pending += 1;
+              if (started) {
+                queueMicrotask(op);
+              } else {
+                queuedOps.push(op);
+              }
+            };
+
             const tx: {
               oncomplete: ((ev: Event) => void) | null;
               onerror: ((ev: Event) => void) | null;
               onabort: ((ev: Event) => void) | null;
-              objectStore: () => {
+              objectStore: (sName: string) => {
                 get: (key: string) => unknown;
                 put: (val: Record<string, unknown>) => unknown;
+                delete: (key: string) => unknown;
+                clear: () => unknown;
               };
             } = {
               oncomplete: null,
               onerror: null,
               onabort: null,
-              objectStore: () => ({
-                get(key: string) {
-                  const r: {
-                    result?: unknown;
-                    onsuccess: ((ev: Event) => void) | null;
-                    onerror: ((ev: Event) => void) | null;
-                  } = { onsuccess: null, onerror: null };
-                  queueMicrotask(() => {
-                    const stored = records.get(String(key));
-                    r.result = stored !== undefined ? structuredClone(stored) : undefined;
-                    r.onsuccess?.(new Event('success'));
-                    queueMicrotask(() => tx.oncomplete?.(new Event('complete')));
-                  });
-                  return r;
-                },
-                put(val: Record<string, unknown>) {
-                  if (mode !== 'readwrite') {
-                    throw new Error('ReadOnly');
+              objectStore: (sName: string) => {
+                if (!scope.has(sName) || !backing.stores.has(sName)) {
+                  throw new DOMException(`Missing store ${sName}`, 'NotFoundError');
+                }
+                const storeObj = backing.stores.get(sName)!;
+                const finishOne = () => {
+                  pending -= 1;
+                  if (pending <= 0 && !finished && !aborted) {
+                    queueMicrotask(() => {
+                      if (finished || aborted) return;
+                      for (const fn of stagedWrites) fn();
+                      finished = true;
+                      releaseRw?.();
+                      releaseRw = null;
+                      tx.oncomplete?.(new Event('complete'));
+                    });
                   }
-                  const r: {
-                    result?: unknown;
-                    onsuccess: ((ev: Event) => void) | null;
-                    onerror: ((ev: Event) => void) | null;
-                  } = { onsuccess: null, onerror: null };
-                  queueMicrotask(() => {
-                    const cloned = structuredClone(val);
-                    const id = String(cloned.id ?? 'workspace_root');
-                    records.set(id, cloned);
-                    r.result = id;
-                    r.onsuccess?.(new Event('success'));
-                    queueMicrotask(() => tx.oncomplete?.(new Event('complete')));
-                  });
-                  return r;
-                },
-              }),
+                };
+                return {
+                  get(key: string) {
+                    const r: {
+                      result?: unknown;
+                      onsuccess: ((ev: Event) => void) | null;
+                      onerror: ((ev: Event) => void) | null;
+                    } = { onsuccess: null, onerror: null };
+                    enqueue(() => {
+                      if (aborted) return;
+                      const stored = storeObj.records.get(String(key));
+                      r.result = stored !== undefined ? structuredClone(stored) : undefined;
+                      r.onsuccess?.(new Event('success'));
+                      finishOne();
+                    });
+                    return r;
+                  },
+                  put(val: Record<string, unknown>) {
+                    if (mode !== 'readwrite') {
+                      throw new Error('ReadOnly');
+                    }
+                    const r: {
+                      result?: unknown;
+                      onsuccess: ((ev: Event) => void) | null;
+                      onerror: ((ev: Event) => void) | null;
+                    } = { onsuccess: null, onerror: null };
+                    enqueue(() => {
+                      if (aborted) return;
+                      const cloned = structuredClone(val);
+                      const id = String(cloned[storeObj.keyPath] ?? cloned.id ?? 'workspace_root');
+                      stagedWrites.push(() => {
+                        storeObj.records.set(id, cloned);
+                      });
+                      r.result = id;
+                      r.onsuccess?.(new Event('success'));
+                      finishOne();
+                    });
+                    return r;
+                  },
+                  delete(key: string) {
+                    if (mode !== 'readwrite') {
+                      throw new Error('ReadOnly');
+                    }
+                    const r: {
+                      onsuccess: ((ev: Event) => void) | null;
+                      onerror: ((ev: Event) => void) | null;
+                    } = { onsuccess: null, onerror: null };
+                    enqueue(() => {
+                      if (aborted) return;
+                      stagedWrites.push(() => {
+                        storeObj.records.delete(String(key));
+                      });
+                      r.onsuccess?.(new Event('success'));
+                      finishOne();
+                    });
+                    return r;
+                  },
+                  clear() {
+                    if (mode !== 'readwrite') {
+                      throw new Error('ReadOnly');
+                    }
+                    const r: {
+                      onsuccess: ((ev: Event) => void) | null;
+                      onerror: ((ev: Event) => void) | null;
+                    } = { onsuccess: null, onerror: null };
+                    enqueue(() => {
+                      if (aborted) return;
+                      stagedWrites.push(() => {
+                        storeObj.records.clear();
+                      });
+                      r.onsuccess?.(new Event('success'));
+                      finishOne();
+                    });
+                    return r;
+                  },
+                };
+              },
             };
+            void aborted;
             return tx;
           },
         };
         req.result = db;
-        if (isNew) {
-          req.onupgradeneeded?.(new Event('upgradeneeded'));
+        if (!existing || requestedVersion > oldVersion) {
+          req.transaction = {
+            abort: () => {
+              abortedUpgrade = true;
+            },
+          };
+          const upEv = new Event('upgradeneeded') as Event & { oldVersion: number };
+          Object.defineProperty(upEv, 'oldVersion', { value: oldVersion });
+          req.onupgradeneeded?.(upEv);
+          req.transaction = null;
+          if (abortedUpgrade) {
+            req.error = new DOMException('Aborted', 'AbortError');
+            req.onerror?.(new Event('error'));
+            return;
+          }
+          if (!existing) {
+            internalDbs.set(dbName, backing);
+            if (!databases.has(dbName)) {
+              databases.set(dbName, backing.stores.get('workspace')?.records ?? new Map());
+            }
+          }
         }
         req.onsuccess?.(new Event('success'));
       });
@@ -200,6 +352,11 @@ function installInMemoryIndexedDb(): {
         onblocked: ((ev: Event) => void) | null;
       } = { onsuccess: null, onerror: null, onblocked: null };
       queueMicrotask(() => {
+        if (state.blockNextDelete) {
+          req.onblocked?.(new Event('blocked'));
+          return;
+        }
+        internalDbs.delete(dbName);
         databases.delete(dbName);
         req.onsuccess?.(new Event('success'));
       });
@@ -213,7 +370,7 @@ function installInMemoryIndexedDb(): {
     value: factory,
   });
 
-  return { databases, openCalls, deleteCalls };
+  return state;
 }
 
 async function makeCustomWorkbookFile(params: {
@@ -1850,7 +2007,22 @@ describe('Interactive Single-Page Workbench Flows', () => {
             createObjectStore: () => ({}),
             close: () => {},
             onversionchange: null,
-            transaction: (_store: string, mode: IDBTransactionMode = 'readonly') => {
+            transaction: (_store: string | string[], mode: IDBTransactionMode = 'readonly') => {
+              let pending = 0;
+              let aborted = false;
+              let completed = false;
+              const maybeComplete = () => {
+                pending -= 1;
+                if (pending <= 0 && !aborted && !completed) {
+                  completed = true;
+                  queueMicrotask(() => tx.oncomplete?.(new Event('complete')));
+                }
+              };
+              const failTx = () => {
+                if (aborted || completed) return;
+                aborted = true;
+                queueMicrotask(() => tx.onabort?.(new Event('abort')));
+              };
               const tx: {
                 oncomplete: ((ev: Event) => void) | null;
                 onerror: ((ev: Event) => void) | null;
@@ -1858,6 +2030,8 @@ describe('Interactive Single-Page Workbench Flows', () => {
                 objectStore: () => {
                   get: () => unknown;
                   put: () => unknown;
+                  delete: () => unknown;
+                  clear: () => unknown;
                 };
               } = {
                 oncomplete: null,
@@ -1865,27 +2039,56 @@ describe('Interactive Single-Page Workbench Flows', () => {
                 onabort: null,
                 objectStore: () => ({
                   get() {
+                    pending += 1;
                     const r: {
                       result?: unknown;
                       onsuccess: ((ev: Event) => void) | null;
                       onerror: ((ev: Event) => void) | null;
                     } = { onsuccess: null, onerror: null };
                     queueMicrotask(() => {
+                      if (aborted) return;
                       r.result = undefined;
                       r.onsuccess?.(new Event('success'));
-                      queueMicrotask(() => tx.oncomplete?.(new Event('complete')));
+                      maybeComplete();
                     });
                     return r;
                   },
                   put() {
                     if (mode !== 'readwrite') throw new Error('ReadOnly');
+                    pending += 1;
                     const r: {
                       onsuccess: ((ev: Event) => void) | null;
                       onerror: ((ev: Event) => void) | null;
                     } = { onsuccess: null, onerror: null };
                     queueMicrotask(() => {
                       r.onerror?.(new Event('error'));
-                      queueMicrotask(() => tx.onabort?.(new Event('abort')));
+                      failTx();
+                    });
+                    return r;
+                  },
+                  delete() {
+                    if (mode !== 'readwrite') throw new Error('ReadOnly');
+                    pending += 1;
+                    const r: {
+                      onsuccess: ((ev: Event) => void) | null;
+                      onerror: ((ev: Event) => void) | null;
+                    } = { onsuccess: null, onerror: null };
+                    queueMicrotask(() => {
+                      r.onerror?.(new Event('error'));
+                      failTx();
+                    });
+                    return r;
+                  },
+                  clear() {
+                    if (mode !== 'readwrite') throw new Error('ReadOnly');
+                    pending += 1;
+                    const r: {
+                      onsuccess: ((ev: Event) => void) | null;
+                      onerror: ((ev: Event) => void) | null;
+                    } = { onsuccess: null, onerror: null };
+                    queueMicrotask(() => {
+                      r.onerror?.(new Event('error'));
+                      failTx();
                     });
                     return r;
                   },
@@ -3658,14 +3861,22 @@ describe('Interactive Single-Page Workbench Flows', () => {
                   if (mode === 'readonly') {
                     const origObjStore = realTx.objectStore.bind(realTx);
                     let heldComplete: (() => void) | null = null;
-                    let getCompleted = false;
+                    let released = false;
+                    const heldGets: Array<() => void> = [];
+                    releaseInitialHydration = () => {
+                      released = true;
+                      while (heldGets.length > 0) {
+                        heldGets.shift()!();
+                      }
+                      heldComplete?.();
+                    };
                     const txProxy = {
                       get oncomplete() {
                         return realTx.oncomplete;
                       },
                       set oncomplete(fn: ((ev: Event) => void) | null) {
                         realTx.oncomplete = (completeEv) => {
-                          if (getCompleted) {
+                          if (released) {
                             fn?.(completeEv);
                           } else {
                             heldComplete = () => fn?.(completeEv);
@@ -3694,17 +3905,15 @@ describe('Interactive Single-Page Workbench Flows', () => {
                               onsuccess: ((ev: Event) => void) | null;
                               onerror: ((ev: Event) => void) | null;
                             } = { onsuccess: null, onerror: null };
-                            let capturedEvent: Event | null = null;
                             realGetReq.onsuccess = (gEv) => {
                               getProxy.result = realGetReq.result;
-                              capturedEvent = gEv;
+                              if (released) {
+                                getProxy.onsuccess?.(gEv);
+                              } else {
+                                heldGets.push(() => getProxy.onsuccess?.(gEv));
+                              }
                             };
                             realGetReq.onerror = (eEv) => getProxy.onerror?.(eEv);
-                            releaseInitialHydration = () => {
-                              getCompleted = true;
-                              getProxy.onsuccess?.(capturedEvent ?? new Event('success'));
-                              heldComplete?.();
-                            };
                             return getProxy;
                           },
                         };
@@ -4291,6 +4500,135 @@ describe('Interactive Single-Page Workbench Flows', () => {
         writable: true,
         value: origBC,
       });
+    }
+  });
+
+  it('[Batch 1 / S06, S07, S08] enters service_unavailable gate on cold-start network rejection or HTTP 200 missing viewer (zero local-offline fallback), suppresses ACCOUNT_CLEARED when deleteDatabase is blocked, and blocks in-flight export download after logout', async () => {
+    const idbHarness = installInMemoryIndexedDb();
+    window.history.replaceState({}, '', '/annual/');
+
+    let probeState: 'pending' | 'net_error' | '200_missing_viewer' | 'ok' = 'pending';
+    let releasePendingProbe!: () => void;
+    const subject = 'user@itei.cn';
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/annual/health')) {
+        if (probeState === 'pending') {
+          await new Promise<void>((res) => {
+            releasePendingProbe = res;
+          });
+          throw new Error('cold-start network offline');
+        }
+        if (probeState === 'net_error') {
+          throw new Error('cold-start network offline');
+        }
+        if (probeState === '200_missing_viewer') {
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            viewer: { authenticated: true, subject, name: '测试员工' },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/annual/logout')) {
+        return new Response(JSON.stringify({ ok: true, logoutUrl: '/logout' }), { status: 200 });
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+
+    // 1. While cold-start /api/annual/health is in flight (checking): MUST NOT mount uploader, MUST NOT expose year switcher, ZERO IDB opens!
+    const navSpy = vi.fn();
+    idbHarness.openCalls.length = 0;
+    const mount1 = render(<App onNavigateToUrl={navSpy} />);
+    expect(screen.getByRole('main', { name: 'ITEINav 身份认证检测中' })).toBeTruthy();
+    expect(screen.queryByRole('main', { name: '上传月度工作总结' })).toBeNull();
+    expect(screen.queryByLabelText('切换汇总年度')).toBeNull();
+    expect(idbHarness.openCalls).toHaveLength(0);
+
+    // Release pending probe as cold-start network error -> MUST enter service_unavailable gate without opening local-offline IDB!
+    probeState = 'net_error';
+    releasePendingProbe?.();
+    const gate1 = await screen.findByRole('main', { name: 'ITEINav 身份认证门禁' });
+    expect(within(gate1).getByText('身份认证服务暂时不可用')).toBeTruthy();
+    expect(idbHarness.openCalls).toHaveLength(0);
+    expect(screen.queryByRole('main', { name: '上传月度工作总结' })).toBeNull();
+    mount1.unmount();
+
+    // 2. Cold-start HTTP 200 missing viewer -> MUST enter service_unavailable gate without opening local-offline IDB!
+    probeState = '200_missing_viewer';
+    idbHarness.openCalls.length = 0;
+    const mount2 = render(<App onNavigateToUrl={navSpy} />);
+    const gate2 = await screen.findByRole('main', { name: 'ITEINav 身份认证门禁' });
+    expect(within(gate2).getByText('身份认证服务暂时不可用')).toBeTruthy();
+    expect(idbHarness.openCalls).toHaveLength(0);
+
+    // 3. Recover to authenticated, upload a workbook, start export, and logout with blocked deleteDatabase
+    probeState = 'ok';
+    fireEvent.click(within(gate2).getByRole('button', { name: '重新检测登录状态' }));
+    await waitFor(() => {
+      expect(screen.getByLabelText('当前已登录账号').textContent).toBe('测试员工');
+    });
+
+    const m1 = await makeCustomWorkbookFile({
+      filename: '测试员工-1月.xlsx',
+      periodHeader: '2026年1月工作考评表',
+      employeeName: '测试员工',
+      entries: { 1: { content: '【项目甲】完成样机验证 - 10', days: 10 } },
+    });
+    await uploadOnLandingAndEnter([m1]);
+    await waitFor(() => {
+      expect(screen.getByLabelText('仪综所年度考核表正文')).toBeTruthy();
+    });
+
+    const postedEvents: Array<{ type?: string }> = [];
+    const origBC = globalThis.BroadcastChannel;
+    class SpyBC {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      constructor(_name: string) {}
+      postMessage(data: unknown) {
+        postedEvents.push(data as { type?: string });
+      }
+      close() {}
+    }
+    Object.defineProperty(globalThis, 'BroadcastChannel', {
+      configurable: true,
+      writable: true,
+      value: SpyBC,
+    });
+
+    try {
+      const anchorClickSpy = vi
+        .spyOn(HTMLAnchorElement.prototype, 'click')
+        .mockImplementation(() => {});
+
+      // Start Export Word (async), and BEFORE microtasks finish, click Logout while deleteDatabase is blocked!
+      idbHarness.blockNextDelete = true;
+      fireEvent.click(screen.getByRole('button', { name: '导出 Word' }));
+      fireEvent.click(screen.getByRole('button', { name: '退出登录' }));
+
+      await waitFor(() => {
+        expect(navSpy).toHaveBeenCalledWith('/logout');
+      });
+      await new Promise((r) => setTimeout(r, 80));
+
+      // In-flight export MUST NOT trigger browser download after logout!
+      expect(anchorClickSpy).not.toHaveBeenCalled();
+      // ACCOUNT_LOGGED_OUT was broadcast, while ACCOUNT_CLEARED was suppressed because deleteDatabase was blocked!
+      expect(postedEvents.some((e) => e.type === 'ACCOUNT_LOGGED_OUT')).toBe(true);
+      expect(postedEvents.some((e) => e.type === 'ACCOUNT_CLEARED')).toBe(false);
+    } finally {
+      Object.defineProperty(globalThis, 'BroadcastChannel', {
+        configurable: true,
+        writable: true,
+        value: origBC,
+      });
+      mount2.unmount();
     }
   });
 });

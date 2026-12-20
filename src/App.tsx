@@ -41,9 +41,11 @@ import {
   broadcastAccountSync,
   computeArbitrationEvidenceFingerprint,
   getTabSenderId,
+  isValidSummaryYear,
   loadAccountWorkspaceState,
   normalizeAccountScope,
   purgeAccountWorkspaceState,
+  resetYearPartitionCas,
   resolveAnnualApiUrl,
   sanitizeConfirmedArbitrations,
   saveAccountWorkspaceState,
@@ -55,6 +57,12 @@ import {
   type PersistedPartitionRecord,
   type PersistedSegmentOverride,
 } from './core/accountStore';
+import {
+  evaluateHealthProbeOutcome,
+  sanitizeSameOriginAuthPath,
+  shouldRequireWorkerAuthProbe,
+} from './state/sessionFence';
+export { sanitizeSameOriginAuthPath };
 import { loadBuiltinDemoMonthlyFiles } from './core/demoDataset';
 import { exportAnnualXlsx } from './exporters/xlsxExporter';
 import { exportAnnualDocx } from './exporters/docxExporter';
@@ -291,15 +299,22 @@ function triggerBrowserDownload(bytes: Uint8Array, filename: string, mimeType: s
 }
 
 function shouldProbeWorkerApi(): boolean {
-  if (typeof window === 'undefined') return false;
-  const proto = window.location?.protocol ?? '';
-  const host = window.location?.hostname ?? '';
-  if (proto !== 'https:' && proto !== 'http:') return false;
-  if (host.endsWith('sensor-cloud.org')) return true;
-  const pathname = window.location?.pathname ?? '';
-  if (pathname.startsWith('/annual')) return true;
-  if (typeof (globalThis.fetch as unknown as { mock?: unknown })?.mock === 'object') return true;
-  return false;
+  const metaEnv = (import.meta as unknown as { env?: { PROD?: boolean } }).env;
+  const isProdBuild = Boolean(metaEnv?.PROD);
+  const proto = typeof window !== 'undefined' ? (window.location?.protocol ?? '') : '';
+  const host = typeof window !== 'undefined' ? (window.location?.hostname ?? '') : '';
+  const pathname = typeof window !== 'undefined' ? (window.location?.pathname ?? '') : '';
+  const hasFetchMock =
+    typeof (globalThis.fetch as unknown as { mock?: unknown })?.mock === 'object';
+
+  return shouldRequireWorkerAuthProbe({
+    isProdBuild,
+    isCanvasStandalone: __ITEI_CANVAS_STANDALONE__,
+    protocol: proto,
+    hostname: host,
+    pathname,
+    hasFetchMock,
+  });
 }
 
 function getSegmentOverrideKey(seg: Pick<RevisionSegment, 'segmentId' | 'projectId'>): string {
@@ -736,74 +751,6 @@ interface AuthGateState {
   reason: AuthGateReason;
 }
 
-const TRUSTED_AUTH_ORIGINS = new Set<string>(['https://nav.sensor-cloud.org']);
-
-export function sanitizeSameOriginAuthPath(
-  raw: unknown,
-  fallback: '/sign-in' | '/logout',
-): string {
-  if (typeof raw !== 'string' || raw.length === 0) {
-    return fallback;
-  }
-  if (/[\u0000-\u001f\u007f\s]/.test(raw)) {
-    return fallback;
-  }
-  if (raw.startsWith('/')) {
-    if (raw.startsWith('//') || raw.startsWith('/\\')) {
-      return fallback;
-    }
-    const queryOrHashIdx = raw.search(/[?#]/);
-    const pathPart = queryOrHashIdx === -1 ? raw : raw.slice(0, queryOrHashIdx);
-    if (pathPart.includes('\\')) {
-      return fallback;
-    }
-    try {
-      const sentinelOrigin = 'https://itei-same-origin.invalid';
-      const parsed = new URL(raw, sentinelOrigin);
-      if (parsed.origin !== sentinelOrigin) {
-        return fallback;
-      }
-    } catch {
-      return fallback;
-    }
-    return raw;
-  }
-
-  try {
-    const parsed = new URL(raw);
-    if (
-      parsed.protocol !== 'https:' ||
-      !TRUSTED_AUTH_ORIGINS.has(parsed.origin) ||
-      parsed.username !== '' ||
-      parsed.password !== ''
-    ) {
-      return fallback;
-    }
-    if (!raw.startsWith(`${parsed.origin}/`)) {
-      return fallback;
-    }
-    const afterOrigin = raw.slice(parsed.origin.length);
-    if (afterOrigin.startsWith('//') || afterOrigin.startsWith('/\\')) {
-      return fallback;
-    }
-    const queryOrHashIdx = afterOrigin.search(/[?#]/);
-    const pathPart = queryOrHashIdx === -1 ? afterOrigin : afterOrigin.slice(0, queryOrHashIdx);
-    if (pathPart.includes('\\')) {
-      return fallback;
-    }
-    return raw;
-  } catch {
-    return fallback;
-  }
-}
-
-function resolveAuthGateReason(rawCode: unknown, httpStatus?: number): AuthGateReason {
-  if (rawCode === 'forbidden_role') return 'forbidden_role';
-  if (rawCode === 'account_disabled') return 'account_disabled';
-  if (httpStatus === 403) return 'account_disabled';
-  return 'unauthorized';
-}
-
 export function App(props?: AppProps): JSX.Element {
   const onNavigateToUrlProp = props?.onNavigateToUrl;
   const navigateTo = useCallback(
@@ -829,8 +776,7 @@ export function App(props?: AppProps): JSX.Element {
   const [activeAnchorId, setActiveAnchorId] = useState<string>('itei-sec-duty');
   const [hasVisitedWorkbench, setHasVisitedWorkbench] = useState<boolean>(false);
 
-  const initialScope =
-    __ITEI_CANVAS_STANDALONE__ || !shouldProbeWorkerApi() ? 'local-offline' : null;
+  const initialScope = !shouldProbeWorkerApi() ? 'local-offline' : null;
   const [accountScope, setAccountScope] = useState<string | null>(initialScope);
   const [hydratedScope, setHydratedScope] = useState<string | null>(null);
 
@@ -1006,25 +952,19 @@ export function App(props?: AppProps): JSX.Element {
   }, []);
 
   const isGuardTokenValid = useCallback((guardToken?: string): boolean => {
+    if (accountScopeRef.current === null) return false;
     if (guardToken === undefined) return true;
     try {
       const parsed = JSON.parse(guardToken) as AsyncGuardPayload;
       if (parsed.accountEpoch !== accountEpochRef.current) return false;
       if (parsed.workspaceEpoch !== workspaceEpochRef.current) return false;
-      if (parsed.accountScope !== null && accountScopeRef.current !== parsed.accountScope) {
+      if (parsed.accountScope === null || accountScopeRef.current !== parsed.accountScope) {
         return false;
       }
       if (
         parsed.partitionKey !== null &&
         activePartitionKeyRef.current !== null &&
         parsed.partitionKey !== activePartitionKeyRef.current
-      ) {
-        return false;
-      }
-      if (
-        parsed.accountScope === null &&
-        accountScopeRef.current === null &&
-        isExplicitlyUnauthenticatedRef.current
       ) {
         return false;
       }
@@ -1189,165 +1129,124 @@ export function App(props?: AppProps): JSX.Element {
   );
 
   useEffect(() => {
-    if (__ITEI_CANVAS_STANDALONE__ || !shouldProbeWorkerApi()) return;
+    if (!shouldProbeWorkerApi()) return;
     let cancelled = false;
-
-    const updateAuthUrls = (authObj?: { loginUrl?: unknown; logoutUrl?: unknown }) => {
-      if (!authObj || typeof authObj !== 'object') return;
-      if (authObj.loginUrl !== undefined) {
-        authUrlsRef.current.loginUrl = sanitizeSameOriginAuthPath(authObj.loginUrl, '/sign-in');
-      }
-      if (authObj.logoutUrl !== undefined) {
-        authUrlsRef.current.logoutUrl = sanitizeSameOriginAuthPath(authObj.logoutUrl, '/logout');
-      }
-    };
 
     const probeHealth = () => {
       if (isLoggingOutRef.current) return;
       const probeSeq = ++healthProbeSeqRef.current;
 
+      const handleEvaluatedOutcome = (
+        outcome: ReturnType<typeof evaluateHealthProbeOutcome>,
+        rawData?: { llmConfigured?: boolean; activeProvider?: string } | null,
+      ) => {
+        authUrlsRef.current.loginUrl = outcome.loginUrl;
+        authUrlsRef.current.logoutUrl = outcome.logoutUrl;
+
+        if (
+          rawData &&
+          (rawData.llmConfigured ||
+            (rawData.activeProvider && rawData.activeProvider !== 'offline-deterministic'))
+        ) {
+          setLlmStatus((prev) => (prev === 'running' ? prev : 'ready'));
+        }
+
+        if (outcome.kind === 'preserve_session') {
+          return;
+        }
+
+        if (outcome.kind === 'gate') {
+          enterAuthGate(outcome.status);
+          return;
+        }
+
+        setAuthGateState(null);
+        isExplicitlyUnauthenticatedRef.current = false;
+        suppressAutoHealthProbeRef.current = false;
+        const incomingSubject = outcome.viewer.subject;
+        const nextScope = outcome.accountScope;
+        try {
+          window.sessionStorage?.setItem(ACTIVE_SUBJECT_STORAGE_KEY, incomingSubject);
+        } catch {
+          // ignore sessionStorage errors
+        }
+
+        if (outcome.switchedAccount) {
+          cancelPendingAutoSave();
+          accountEpochRef.current += 1;
+          userMutationSeqRef.current = 0;
+          hydratedScopeRef.current = null;
+          setHydratedScope(null);
+          clearWorkspaceStateInternal();
+          setToastMessage('检测到登录账号切换，已隔离并清空上一账号的本地工作区。');
+        }
+        viewerSubjectRef.current = incomingSubject;
+        accountScopeRef.current = nextScope;
+        setAccountScope(nextScope);
+        setViewer({
+          authenticated: true,
+          subject: incomingSubject,
+          username: outcome.viewer.username,
+          name: outcome.viewer.name,
+          email: outcome.viewer.email,
+          role: outcome.viewer.role,
+        });
+      };
+
+      let storedSubject: string | null = null;
+      try {
+        storedSubject = window.sessionStorage?.getItem(ACTIVE_SUBJECT_STORAGE_KEY) ?? null;
+      } catch {
+        storedSubject = null;
+      }
+      const hasConfirmedAuth =
+        viewerSubjectRef.current !== null &&
+        accountScopeRef.current !== null &&
+        accountScopeRef.current !== 'local-offline';
+
       fetch(resolveAnnualApiUrl('/health'))
         .then(async (res) => {
           if (cancelled || healthProbeSeqRef.current !== probeSeq) return;
-          if (!res.ok) {
-            if (res.status === 401 || res.status === 403) {
-              let errorBody: {
-                auth?: { loginUrl?: unknown; logoutUrl?: unknown };
-                viewer?: { code?: unknown };
-                error?: { code?: unknown } | string;
-              } | null = null;
-              try {
-                errorBody = (await res.json()) as {
-                  auth?: { loginUrl?: unknown; logoutUrl?: unknown };
-                  viewer?: { code?: unknown };
-                  error?: { code?: unknown } | string;
-                };
-              } catch {
-                errorBody = null;
-              }
-              if (cancelled || healthProbeSeqRef.current !== probeSeq) return;
-              updateAuthUrls(errorBody?.auth);
-              const rawCode =
-                errorBody?.viewer?.code ??
-                (typeof errorBody?.error === 'object' && errorBody?.error !== null
-                  ? errorBody.error.code
-                  : undefined);
-              enterAuthGate(resolveAuthGateReason(rawCode, res.status));
-            } else if (res.status >= 500) {
-              if (viewerSubjectRef.current === null && accountScopeRef.current === null) {
-                let errorBody: { auth?: { loginUrl?: unknown; logoutUrl?: unknown } } | null = null;
-                try {
-                  errorBody = (await res.json()) as {
-                    auth?: { loginUrl?: unknown; logoutUrl?: unknown };
-                  };
-                } catch {
-                  errorBody = null;
-                }
-                if (cancelled || healthProbeSeqRef.current !== probeSeq) return;
-                updateAuthUrls(errorBody?.auth);
-                if (viewerSubjectRef.current === null && accountScopeRef.current === null) {
-                  enterAuthGate('service_unavailable');
-                }
-              }
-            } else if (
-              viewerSubjectRef.current === null &&
-              accountScopeRef.current === null &&
-              !isExplicitlyUnauthenticatedRef.current
-            ) {
-              accountScopeRef.current = 'local-offline';
-              setAccountScope('local-offline');
-            }
-            return;
-          }
-
-          const data = (await res.json()) as {
+          let parsedBody: {
             llmConfigured?: boolean;
             activeProvider?: string;
             auth?: { loginUrl?: unknown; logoutUrl?: unknown };
             viewer?: AppHeaderViewer & { code?: unknown };
-          };
+            error?: { code?: unknown } | string;
+          } | null = null;
+          let invalidJson = false;
+          try {
+            parsedBody = (await res.json()) as typeof parsedBody;
+          } catch {
+            invalidJson = true;
+          }
           if (cancelled || healthProbeSeqRef.current !== probeSeq) return;
 
-          updateAuthUrls(data.auth);
-
-          if (
-            data.llmConfigured ||
-            (data.activeProvider && data.activeProvider !== 'offline-deterministic')
-          ) {
-            setLlmStatus((prev) => (prev === 'running' ? prev : 'ready'));
-          }
-
-          if (data.viewer?.authenticated && data.viewer.subject) {
-            setAuthGateState(null);
-            isExplicitlyUnauthenticatedRef.current = false;
-            suppressAutoHealthProbeRef.current = false;
-            const incomingSubject = data.viewer.subject;
-            const nextScope = normalizeAccountScope(incomingSubject);
-            let storedSubject: string | null = null;
-            try {
-              storedSubject = window.sessionStorage?.getItem(ACTIVE_SUBJECT_STORAGE_KEY) ?? null;
-              window.sessionStorage?.setItem(ACTIVE_SUBJECT_STORAGE_KEY, incomingSubject);
-            } catch {
-              // ignore sessionStorage errors
-            }
-            const switchedAccount =
-              (storedSubject !== null && storedSubject !== incomingSubject) ||
-              (viewerSubjectRef.current !== null && viewerSubjectRef.current !== incomingSubject) ||
-              (accountScopeRef.current !== null && accountScopeRef.current !== nextScope);
-
-            if (switchedAccount) {
-              cancelPendingAutoSave();
-              accountEpochRef.current += 1;
-              userMutationSeqRef.current = 0;
-              hydratedScopeRef.current = null;
-              setHydratedScope(null);
-              clearWorkspaceStateInternal();
-              setToastMessage('检测到登录账号切换，已隔离并清空上一账号的本地工作区。');
-            }
-            viewerSubjectRef.current = incomingSubject;
-            accountScopeRef.current = nextScope;
-            setAccountScope(nextScope);
-            const nextViewer: AppHeaderViewer = {
-              authenticated: true,
-              subject: incomingSubject,
-              username: data.viewer.username,
-              name: data.viewer.name,
-              email: data.viewer.email,
-              role: data.viewer.role,
-            };
-            setViewer(nextViewer);
-          } else if (data.viewer && data.viewer.authenticated === false) {
-            const viewerCode = data.viewer.code;
-            if (
-              viewerCode === 'identity_unavailable' ||
-              viewerCode === 'access_unavailable'
-            ) {
-              if (viewerSubjectRef.current === null && accountScopeRef.current === null) {
-                enterAuthGate('service_unavailable');
-              }
-              return;
-            }
-            enterAuthGate(resolveAuthGateReason(viewerCode));
-          } else if (
-            viewerSubjectRef.current === null &&
-            accountScopeRef.current === null &&
-            !isExplicitlyUnauthenticatedRef.current
-          ) {
-            setAuthGateState(null);
-            accountScopeRef.current = 'local-offline';
-            setAccountScope('local-offline');
-          }
+          const outcome = evaluateHealthProbeOutcome({
+            hasAuthenticatedSession: hasConfirmedAuth,
+            currentSubject: viewerSubjectRef.current,
+            currentAccountScope: accountScopeRef.current,
+            storedSessionSubject: storedSubject,
+            previousLoginUrl: authUrlsRef.current.loginUrl,
+            previousLogoutUrl: authUrlsRef.current.logoutUrl,
+            httpStatus: res.status,
+            invalidJson,
+            body: parsedBody,
+          });
+          handleEvaluatedOutcome(outcome, res.ok && !invalidJson ? parsedBody : null);
         })
         .catch(() => {
           if (cancelled || healthProbeSeqRef.current !== probeSeq) return;
-          if (
-            viewerSubjectRef.current === null &&
-            accountScopeRef.current === null &&
-            !isExplicitlyUnauthenticatedRef.current
-          ) {
-            accountScopeRef.current = 'local-offline';
-            setAccountScope('local-offline');
-          }
+          const outcome = evaluateHealthProbeOutcome({
+            hasAuthenticatedSession: hasConfirmedAuth,
+            currentSubject: viewerSubjectRef.current,
+            currentAccountScope: accountScopeRef.current,
+            storedSessionSubject: storedSubject,
+            previousLoginUrl: authUrlsRef.current.loginUrl,
+            previousLogoutUrl: authUrlsRef.current.logoutUrl,
+            networkError: true,
+          });
+          handleEvaluatedOutcome(outcome, null);
         });
     };
 
@@ -2205,7 +2104,7 @@ export function App(props?: AppProps): JSX.Element {
   const handleUploadMonthly = useCallback(
     async (incoming: MonthlyFileInput[], guardToken?: string) => {
       if (incoming.length === 0) return;
-      if (!isGuardTokenValid(guardToken)) return;
+      if (accountScopeRef.current === null || !isGuardTokenValid(guardToken)) return;
 
       const oversized = incoming.find((f) => getBufferByteLength(f.buffer) > MAX_OFFICE_FILE_BYTES);
       if (oversized) {
@@ -3702,22 +3601,35 @@ export function App(props?: AppProps): JSX.Element {
     ],
   );
 
-  const handleResetWorkspace = useCallback(() => {
+  const handleResetWorkspace = useCallback(async () => {
     cancelPendingAutoSave();
-    accountEpochRef.current += 1;
-    userMutationSeqRef.current = 0;
-    clearWorkspaceStateInternal();
+    workspaceEpochRef.current += 1;
+    const targetYr = selectedYearRef.current;
+    const targetKey = yearKey(targetYr);
+    const preservedOtherYears = { ...liveUploadContextRef.current.workspacesByYear };
+    delete preservedOtherYears[targetKey];
+    clearActiveYearToEmpty(targetYr, preservedOtherYears);
+
     const scope = accountScopeRef.current;
-    if (scope) {
-      void purgeAccountWorkspaceState(scope);
-      broadcastAccountSync({
-        type: 'ACCOUNT_CLEARED',
+    if (scope && isValidSummaryYear(targetYr)) {
+      const resetRes = await resetYearPartitionCas({
         accountScope: scope,
-        senderId: getTabSenderId(),
+        yearKey: yearKey(targetYr),
       });
+      if (resetRes.ok) {
+        broadcastAccountSync({
+          type: 'PARTITION_RESET',
+          accountScope: scope,
+          dbInstanceId: resetRes.dbInstanceId,
+          yearKey: yearKey(targetYr),
+          sessionEpoch: resetRes.stateRecord.sessionEpoch,
+          revision: 0,
+          senderId: getTabSenderId(),
+        });
+      }
     }
-    setToastMessage('已清空当前账号工作台及本机缓存。');
-  }, [cancelPendingAutoSave, clearWorkspaceStateInternal]);
+    setToastMessage(`已重置 ${targetYr} 年度会话，其他年度数据保持不变。`);
+  }, [cancelPendingAutoSave, clearActiveYearToEmpty]);
 
   const handleTriggerLlmEnhance = useCallback(async () => {
     if (__ITEI_CANVAS_STANDALONE__) return;
@@ -3990,12 +3902,36 @@ export function App(props?: AppProps): JSX.Element {
     ? `${ledger.meta.employeeName || '考核人'}${ledger.meta.year}年度`
     : '仪综所年度总结';
 
+  const isExportContextStillValid = useCallback(
+    (captured: {
+      accountEpoch: number;
+      workspaceEpoch: number;
+      accountScope: string | null;
+      partitionKey: string;
+    }): boolean => {
+      if (isLoggingOutRef.current) return false;
+      if (!captured.accountScope || accountScopeRef.current !== captured.accountScope) return false;
+      if (accountEpochRef.current !== captured.accountEpoch) return false;
+      if (workspaceEpochRef.current !== captured.workspaceEpoch) return false;
+      if (activePartitionKeyRef.current !== captured.partitionKey) return false;
+      return true;
+    },
+    [],
+  );
+
   const handleExportXlsx = useCallback(async () => {
-    if (!ledger) return;
+    if (!ledger || isLoggingOutRef.current || !accountScopeRef.current) return;
+    const captured = {
+      accountEpoch: accountEpochRef.current,
+      workspaceEpoch: workspaceEpochRef.current,
+      accountScope: accountScopeRef.current,
+      partitionKey: activePartitionKeyRef.current,
+    };
     setBusyExport('xlsx');
     setErrorMessage(null);
     try {
       const bytes = await exportAnnualXlsx(ledger);
+      if (!isExportContextStillValid(captured)) return;
       triggerBrowserDownload(
         bytes,
         `${baseFileStem}年度工作台账.xlsx`,
@@ -4003,18 +3939,28 @@ export function App(props?: AppProps): JSX.Element {
       );
       setToastMessage(`导出完成：${baseFileStem}年度工作台账.xlsx`);
     } catch (err) {
+      if (!isExportContextStillValid(captured)) return;
       setErrorMessage(err instanceof Error ? `导出年度台账失败：${err.message}` : '导出年度台账失败');
     } finally {
-      setBusyExport(null);
+      if (isMountedRef.current) {
+        setBusyExport(null);
+      }
     }
-  }, [ledger, baseFileStem]);
+  }, [isExportContextStillValid, ledger, baseFileStem]);
 
   const handleExportCleanDocx = useCallback(async () => {
-    if (!ledger) return;
+    if (!ledger || isLoggingOutRef.current || !accountScopeRef.current) return;
+    const captured = {
+      accountEpoch: accountEpochRef.current,
+      workspaceEpoch: workspaceEpochRef.current,
+      accountScope: accountScopeRef.current,
+      partitionKey: activePartitionKeyRef.current,
+    };
     setBusyExport('docx-clean');
     setErrorMessage(null);
     try {
       const bytes = await exportAnnualDocx(ledger, { trackChangesMode: false });
+      if (!isExportContextStillValid(captured)) return;
       triggerBrowserDownload(
         bytes,
         `${baseFileStem}年终考核表.docx`,
@@ -4022,18 +3968,28 @@ export function App(props?: AppProps): JSX.Element {
       );
       setToastMessage(`导出完成：${baseFileStem}年终考核表.docx`);
     } catch (err) {
+      if (!isExportContextStillValid(captured)) return;
       setErrorMessage(err instanceof Error ? `导出考核表失败：${err.message}` : '导出考核表失败');
     } finally {
-      setBusyExport(null);
+      if (isMountedRef.current) {
+        setBusyExport(null);
+      }
     }
-  }, [ledger, baseFileStem]);
+  }, [isExportContextStillValid, ledger, baseFileStem]);
 
   const handleExportPptx = useCallback(async () => {
-    if (!ledger) return;
+    if (!ledger || isLoggingOutRef.current || !accountScopeRef.current) return;
+    const captured = {
+      accountEpoch: accountEpochRef.current,
+      workspaceEpoch: workspaceEpochRef.current,
+      accountScope: accountScopeRef.current,
+      partitionKey: activePartitionKeyRef.current,
+    };
     setBusyExport('pptx');
     setErrorMessage(null);
     try {
       const bytes = await exportAnnualPptx(ledger);
+      if (!isExportContextStillValid(captured)) return;
       triggerBrowserDownload(
         bytes,
         `${baseFileStem}述职报告.pptx`,
@@ -4041,14 +3997,23 @@ export function App(props?: AppProps): JSX.Element {
       );
       setToastMessage(`导出完成：${baseFileStem}述职报告.pptx`);
     } catch (err) {
+      if (!isExportContextStillValid(captured)) return;
       setErrorMessage(err instanceof Error ? `导出述职报告失败：${err.message}` : '导出述职报告失败');
     } finally {
-      setBusyExport(null);
+      if (isMountedRef.current) {
+        setBusyExport(null);
+      }
     }
-  }, [ledger, baseFileStem]);
+  }, [isExportContextStillValid, ledger, baseFileStem]);
 
   const handleExportAllZip = useCallback(async () => {
-    if (!ledger) return;
+    if (!ledger || isLoggingOutRef.current || !accountScopeRef.current) return;
+    const captured = {
+      accountEpoch: accountEpochRef.current,
+      workspaceEpoch: workspaceEpochRef.current,
+      accountScope: accountScopeRef.current,
+      partitionKey: activePartitionKeyRef.current,
+    };
     setBusyExport('zip');
     setErrorMessage(null);
     try {
@@ -4057,19 +4022,24 @@ export function App(props?: AppProps): JSX.Element {
         exportAnnualDocx(ledger, { trackChangesMode: false }),
         exportAnnualPptx(ledger),
       ]);
+      if (!isExportContextStillValid(captured)) return;
       const zip = new JSZip();
       zip.file(`${baseFileStem}年终考核表.docx`, cleanDocxBytes);
       zip.file(`${baseFileStem}年度工作台账.xlsx`, xlsxBytes);
       zip.file(`${baseFileStem}述职报告.pptx`, pptxBytes);
       const zipBytes = await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+      if (!isExportContextStillValid(captured)) return;
       triggerBrowserDownload(zipBytes, `${baseFileStem}年度工作总结材料.zip`, 'application/zip');
       setToastMessage(`导出完成：${baseFileStem}年度工作总结材料.zip（含考核表、台账、述职 PPT）`);
     } catch (err) {
+      if (!isExportContextStillValid(captured)) return;
       setErrorMessage(err instanceof Error ? `打包导出失败：${err.message}` : '打包导出失败');
     } finally {
-      setBusyExport(null);
+      if (isMountedRef.current) {
+        setBusyExport(null);
+      }
     }
-  }, [ledger, baseFileStem]);
+  }, [isExportContextStillValid, ledger, baseFileStem]);
 
   const handleEnterWorkbench = useCallback(() => {
     if (!ledger) return;
@@ -4160,12 +4130,14 @@ export function App(props?: AppProps): JSX.Element {
           accountScope: scopeToPurge,
           senderId: getTabSenderId(),
         });
-        await purgeAccountWorkspaceState(scopeToPurge);
-        broadcastAccountSync({
-          type: 'ACCOUNT_CLEARED',
-          accountScope: scopeToPurge,
-          senderId: getTabSenderId(),
-        });
+        const purged = await purgeAccountWorkspaceState(scopeToPurge);
+        if (purged) {
+          broadcastAccountSync({
+            type: 'ACCOUNT_CLEARED',
+            accountScope: scopeToPurge,
+            senderId: getTabSenderId(),
+          });
+        }
       }
 
       let finalLogoutUrl = authUrlsRef.current.logoutUrl;
@@ -4192,7 +4164,9 @@ export function App(props?: AppProps): JSX.Element {
   }, [cancelPendingAutoSave, clearWorkspaceStateInternal, navigateTo]);
 
   const isAuthGated = authGateState !== null;
-  const showWorkbench = !isAuthGated && Boolean(ledger && isActiveFrozen);
+  const isAuthChecking = accountScope === null && !isAuthGated;
+  const isIdentityUnconfirmed = isAuthGated || isAuthChecking;
+  const showWorkbench = !isIdentityUnconfirmed && Boolean(ledger && isActiveFrozen);
   const showSidePanels = showWorkbench && canvasView !== 'pptx';
   const showRightCheckPanel = showSidePanels && dataCheckOpen;
   const activeReplacementPrompt = pendingMonthReplacements[0] ?? null;
@@ -4217,10 +4191,10 @@ export function App(props?: AppProps): JSX.Element {
         onExportAllZip={handleExportAllZip}
         busyExport={busyExport}
         availableYears={AVAILABLE_SUMMARY_YEARS}
-        selectedYear={isAuthGated ? undefined : selectedYear}
-        onSelectYear={isAuthGated ? undefined : handleSelectYear}
+        selectedYear={isIdentityUnconfirmed ? undefined : selectedYear}
+        onSelectYear={isIdentityUnconfirmed ? undefined : handleSelectYear}
         viewer={viewer}
-        onLogout={!isAuthGated && viewer?.authenticated ? () => void handleLogout() : undefined}
+        onLogout={!isIdentityUnconfirmed && viewer?.authenticated ? () => void handleLogout() : undefined}
         isLoggingOut={isLoggingOut}
         saveStatus={saveStatus}
         onRetrySave={handleRetrySave}
@@ -4321,6 +4295,15 @@ export function App(props?: AppProps): JSX.Element {
                 </>
               )}
             </div>
+          </section>
+        </main>
+      ) : isAuthChecking ? (
+        <main className="itei-auth-gate" aria-label="ITEINav 身份认证检测中">
+          <section className="itei-auth-gate-card">
+            <h2 className="itei-auth-gate-title">正在确认 ITEINav 登录身份</h2>
+            <p className="itei-auth-gate-desc">
+              正在核验统一身份认证状态，身份确认前暂不挂载上传区与本地数据库。
+            </p>
           </section>
         </main>
       ) : !showWorkbench || !ledger ? (
