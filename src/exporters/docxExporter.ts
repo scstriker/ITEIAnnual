@@ -7,6 +7,7 @@ import {
   type ITEICategoryId,
   type RevisionSegment,
 } from '../core/contract';
+import { formatCentiDays, toCentiDays } from '../core/workdays';
 
 export interface DocxExportOptions {
   trackChangesMode?: boolean;
@@ -21,7 +22,7 @@ const TABLE_GRID_COLS: readonly number[] = [
   824, 534, 1114, 1236, 775, 357, 1366, 231, 997, 1232,
 ] as const;
 
-const ATTACHMENT_TARGET_WIDTH_EMU = 5_365_750; // 14.90 cm，与《陈实2025年度年终总结.docx》字节级对齐
+const ATTACHMENT_TARGET_WIDTH_EMU = 5_365_750; // 14.90 cm，与所内标准年度考核表母版宽度对齐
 const ATTACHMENT_DEFAULT_HEIGHT_EMU = 3_018_234; // 默认 16:9 高度回退
 const ATTACHMENT_MAX_HEIGHT_EMU = 7_500_000; // 单页最大安全高度上限
 
@@ -48,10 +49,12 @@ function normalizeIsoTimestamp(iso?: string): string {
   return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
-function formatDays(days: number): string {
-  if (!Number.isFinite(days)) return '0';
-  if (Number.isInteger(days)) return String(days);
-  return String(Number(days.toFixed(2)));
+function formatDays(days: number, centiDays?: number): string {
+  if (typeof centiDays === 'number' && Number.isSafeInteger(centiDays) && centiDays >= 0) {
+    return formatCentiDays(centiDays);
+  }
+  if (!Number.isFinite(days) || days <= 0) return '0';
+  return formatCentiDays(toCentiDays(days));
 }
 
 function splitNonEmptyLines(text: string | undefined | null): string[] {
@@ -252,7 +255,7 @@ function ensurePrefixedFlagshipText(text: string, prefixLabel: '（1）支撑类
 }
 
 /**
- * 构建封面 27 个自然段（无硬分页符，保留文档网格行距以自然撑满第 1 页，与《陈实2025》一致）
+ * 构建封面 27 个自然段（无硬分页符，保留文档网格行距以自然撑满第 1 页，与所内考核表母版一致）
  */
 function buildCoverParagraphsXml(params: {
   year: number;
@@ -669,15 +672,16 @@ function buildAssessmentTableXml(params: {
   for (const cat of ITEI_CATEGORIES) {
     const catId: ITEICategoryId = cat.id;
     const catDays = Number(ledger.categories[catId]?.reconciledDays ?? 0);
+    const catCenti = ledger.categories[catId]?.reconciledCentiDays;
 
-    if (catDays <= 0) {
+    if ((catCenti !== undefined ? catCenti : catDays) <= 0) {
       // E-10 红线：0 天类别仅保留加粗分类标题，绝不写 "（0天）"，绝不写 "无"
       reportParas.push(buildTableTextParagraph(cat.fullLabel, { align: 'left', bold: true }));
       continue;
     }
 
     reportParas.push(
-      buildTableTextParagraph(`${cat.fullLabel}（${formatDays(catDays)}天）`, {
+      buildTableTextParagraph(`${cat.fullLabel}（${formatDays(catDays, catCenti)}天）`, {
         align: 'left',
         bold: true,
       })
@@ -702,7 +706,7 @@ function buildAssessmentTableXml(params: {
       );
     }
 
-    // 对齐《陈实2025》：软件截图附件优先紧随（6）实验室和平台运维之后嵌入
+    // 对齐所内考核表母版：软件截图附件优先紧随（6）实验室和平台运维之后嵌入
     if (catId === 6 && attachments.length > 0 && cat6Days > 0) {
       reportParas.push(...buildAttachmentParagraphsXml(attachments));
       attachmentsEmbedded = true;

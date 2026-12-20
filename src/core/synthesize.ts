@@ -14,22 +14,23 @@ import {
   type RevisionSegment,
   type SynthesizedAssessmentDoc,
 } from './contract';
+import {
+  centiDaysToDays,
+  formatCentiDays,
+  resolveCentiDaysFromNumberOrCenti,
+  toCentiDays,
+} from './workdays';
 
 // ============================================================================
 // 1. 数值与时间区间格式化工具
 // ============================================================================
 
-function roundWorkdays(days: number): number {
-  if (!Number.isFinite(days)) return 0;
-  return Math.round(days * 10) / 10;
-}
-
-function formatWorkdays(days: number): string {
-  const rounded = roundWorkdays(days);
-  if (Number.isInteger(rounded)) {
-    return String(rounded);
-  }
-  return rounded.toFixed(1).replace(/\.0$/, '');
+function formatWorkdays(days: number, centiDays?: number): string {
+  const resolved = resolveCentiDaysFromNumberOrCenti(
+    centiDays,
+    Number.isFinite(days) && days >= 0 ? days : 0,
+  );
+  return formatCentiDays(resolved ?? 0);
 }
 
 function formatMonthSpanLabel(months: number[]): string {
@@ -217,20 +218,22 @@ function parseSpanMetadata(
   originalCategoryId: ITEICategoryId;
   cellRef: string;
 } {
-  const monthMatch = spanId.match(/M(\d{1,2})\b/i);
+  const monthMatch = spanId.match(/^M(\d{1,2})(?=#|\b)/i);
   const month = monthMatch ? Number(monthMatch[1]) : fallbackMonth;
 
-  const catMatch = spanId.match(/cat([1-8])\b/i);
+  const tail = spanId.includes('#') ? spanId.slice(spanId.lastIndexOf('#') + 1) : spanId;
+
+  const catMatch = tail.match(/(?:^|\.)cat([1-8])(?=\.|\b|$)/i) ?? tail.match(/cat([1-8])\b/i);
   const originalCategoryId = catMatch
     ? (Number(catMatch[1]) as ITEICategoryId)
     : fallbackCategoryId;
 
-  const explicitCellMatch = spanId.match(/\b([A-C]\d{1,2})\b/);
+  const explicitCellMatch = tail.match(/(?:^|\.)([A-C]\d{1,2})(?=\.|\b|$)/);
   if (explicitCellMatch) {
     return { month, originalCategoryId, cellRef: explicitCellMatch[1] };
   }
 
-  const isPlan = /\bplan\b/i.test(spanId);
+  const isPlan = /^plan(?:\.|\b|$)/i.test(tail);
   const rowNumber = isPlan ? originalCategoryId + 12 : originalCategoryId + 2;
   return {
     month,
@@ -801,7 +804,7 @@ function synthesizeCategoryGoals(
     }
 
     const catLedger = ledgerCore.categories[cid];
-    // 0 天空类别严格置空字符串 ""，绝不输出 "无"（对齐陈实2025年度考核表）
+    // 0 天空类别严格置空字符串 ""，绝不输出 "无"（对齐所内标准年度考核表）
     if (!catLedger || catLedger.reconciledDays <= 0) {
       result[cid] = '';
       continue;
@@ -1417,21 +1420,35 @@ export function assembleCanonicalLedger(
   priorBaseline?: PriorDocxBaseline | null,
   llmPatch?: LlmSynthesisPatch | null,
 ): CanonicalAnnualLedger {
-  const categoryDaysSum = roundWorkdays(
-    ITEI_CATEGORIES.reduce(
-      (sum, def) => sum + (ledgerCore.categories[def.id]?.reconciledDays ?? 0),
-      0,
-    ),
-  );
+  const categoryCentiSum = ITEI_CATEGORIES.reduce((sum, def) => {
+    const cat = ledgerCore.categories[def.id];
+    if (!cat) return sum;
+    return (
+      sum +
+      (resolveCentiDaysFromNumberOrCenti(cat.reconciledCentiDays, cat.reconciledDays) ?? 0)
+    );
+  }, 0);
 
-  const normalizedTotalDays =
-    categoryDaysSum > 0
-      ? categoryDaysSum
-      : roundWorkdays(ledgerCore.totalAnnualDays);
+  const coreTotalCenti =
+    resolveCentiDaysFromNumberOrCenti(
+      ledgerCore.totalAnnualCentiDays,
+      Number.isFinite(ledgerCore.totalAnnualDays) && ledgerCore.totalAnnualDays >= 0
+        ? ledgerCore.totalAnnualDays
+        : 0,
+    ) ?? 0;
+
+  // 保持核定整数总工时与八类核定之和一致，绝不按一位小数二次取整重写
+  const preservedTotalCenti =
+    ledgerCore.totalAnnualCentiDays !== undefined
+      ? coreTotalCenti
+      : categoryCentiSum > 0
+        ? categoryCentiSum
+        : toCentiDays(Math.max(0, ledgerCore.totalAnnualDays || 0));
 
   const normalizedCore: Omit<CanonicalAnnualLedger, 'document'> = {
     ...ledgerCore,
-    totalAnnualDays: normalizedTotalDays,
+    totalAnnualCentiDays: preservedTotalCenti,
+    totalAnnualDays: centiDaysToDays(preservedTotalCenti),
   };
 
   const document = synthesizeAssessmentDocument(

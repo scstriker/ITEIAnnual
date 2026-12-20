@@ -859,6 +859,7 @@ describe('AC-007: exportAnnualXlsx 2-Sheet Plain-Chinese Ledger Exporter', () =>
       categoryName: '零散事项',
       progressText: '—',
       totalDays: 2,
+      totalCentiDays: 200,
     });
     expect(detailData.totalAnnualDays).toBe(106.5);
 

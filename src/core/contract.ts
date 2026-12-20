@@ -39,9 +39,21 @@ export const ITEI_CATEGORY_MAP: Record<ITEICategoryId, ITEICategoryDef> = {
 // 1. 月度 XLSX 解析与脏数据探针契约 (src/core/ingest.ts)
 // ============================================================================
 
-export type MonthInferenceSource = 'sheet_period' | 'filename' | 'slot' | 'fallback';
+/** 非负安全整数工时单位：1 天 === 100 CentiDays */
+export type CentiDays = number;
 
-export type YearInferenceSource = 'sheet_period' | 'filename' | 'fallback';
+/** 年度会话内稳定的来源条目键 */
+export type SourceSpanId = string;
+
+export type MonthInferenceSource =
+  | 'sheet_period'
+  | 'sheet_aux'
+  | 'filename'
+  | 'slot'
+  | 'unassigned'
+  | 'fallback';
+
+export type YearInferenceSource = 'sheet_period' | 'sheet_aux' | 'filename' | 'fallback';
 
 export interface MonthlyFileInput {
   filename: string;
@@ -66,6 +78,61 @@ export interface RawWorkItem {
   itemizedDays: number | null; // 从子项尾部 "- 3" / "-2.5" / "（3天）" 提取的分项工时；未标则为 null
   categoryCellDays: number; // 对应 C 列该分类填报的账面小计天数
   isTruncatedFragment: boolean; // 如 7月 B7 "(1) 原子级" 半截残缺废片
+  fileHash?: string; // 原始工作簿 SHA-256 哈希
+  rawCellText?: string; // 未去表头、未去工时标记的原格完整字符串（LF 换行规范化）
+  rawStart?: number; // 相对于 rawCellText 的 UTF-16 半开区间起点 [rawStart, rawEnd)
+  rawEnd?: number; // 相对于 rawCellText 的 UTF-16 半开区间终点 [rawStart, rawEnd)
+  rawItemizedText?: string | null; // 原始提取到的工时后缀文本
+  itemizedCentiDays?: CentiDays | null; // 分项整数工时（百分之一天），未标则为 null
+  categoryCellCentiDays?: CentiDays; // 对应 C 列账面小计整数工时（百分之一天）
+  relatedPlanCellRef?: string; // 关联计划区单元格坐标，例如 B3 对应 B13
+}
+
+export interface SourceSpanRecord {
+  spanId: SourceSpanId;
+  fileHash: string;
+  filename: string;
+  sheetName: string;
+  confirmedMonth: number; // 1..12；待指派状态为 0
+  monthSource: MonthInferenceSource;
+  section: 'actual' | 'plan';
+  originalCategoryId: ITEICategoryId;
+  cellRef: string;
+  cColCellRef: string;
+  relatedPlanCellRef?: string;
+  itemIndex: number;
+  rawCellText: string;
+  rawStart: number;
+  rawEnd: number;
+  rawText: string;
+  cleanedText: string;
+  extractedTitleHint?: string;
+  rawBookCellText: string;
+  bookCellCentiDays: CentiDays;
+  itemizedCentiDays: CentiDays | null;
+  isTruncatedFragment: boolean;
+}
+
+export interface SourceSpanIndex {
+  spansById: Record<SourceSpanId, SourceSpanRecord>;
+  orderedActualSpanIds: SourceSpanId[];
+  orderedPlanSpanIds: SourceSpanId[];
+}
+
+export type ClauseOriginKind = 'raw' | 'synthesized' | 'manual';
+
+export interface ClauseSourceAnchor {
+  spanId: SourceSpanId;
+  rawStart: number;
+  rawEnd: number;
+}
+
+export interface ClauseProvenance {
+  clauseId: string;
+  originKind: ClauseOriginKind;
+  clauseText: string;
+  sourceSpanIds: SourceSpanId[];
+  anchors: ClauseSourceAnchor[];
 }
 
 export interface SheetProjectRow {
@@ -96,7 +163,11 @@ export type IngestionAnomalyType =
   | 'STALE_SHEET2_DATE' // Sheet2 残留上年度或旧月份考核周期字符串
   | 'BROKEN_SHEET2_BANNER' // Sheet2 删行导致“测业转化”横幅错位覆盖表头
   | 'MISSING_MONTHS' // 全年缺失部分月份（如缺 11、12 月）
-  | 'DUPLICATE_MONTH_OVERRIDDEN'; // 同月份重复上传已按后者覆盖
+  | 'DUPLICATE_MONTH_OVERRIDDEN' // 同月份重复上传已按后者覆盖
+  | 'UNASSIGNED_MONTH' // 批量导入无法从表头或文件名判定唯一月份，进入待指派状态
+  | 'CONFLICTING_SHEET_PERIOD' // 表内存在互相矛盾的周期月份强证据，进入待指派状态
+  | 'MONTH_SLOT_DISCREPANCY' // 单月人工指派月份与表内周期或文件名月份存在差异提示
+  | 'INVALID_WORKDAY_VALUE'; // 单元格或分项存在负工时、非法数字或越界工时
 
 export interface IngestionAnomaly {
   id: string;
@@ -110,22 +181,36 @@ export interface IngestionAnomaly {
   cellDays?: number;
   itemizedSumDays?: number;
   recommendedDays?: number;
+  cellCentiDays?: CentiDays;
+  itemizedSumCentiDays?: CentiDays;
+  recommendedCentiDays?: CentiDays;
 }
 
 export interface MonthlyReportParsed {
-  month: number;
+  month: number; // 1..12；若未识别待指派则为 0
   yearHint: number;
   filename: string;
   employeeName: string;
+  department?: string;
   periodText: string;
   monthSource?: MonthInferenceSource;
   yearSource?: YearInferenceSource;
+  isMonthUnassigned?: boolean;
+  inferredSheetMonth?: number | null;
+  inferredFilenameMonth?: number | null;
+  slotDiscrepancyNote?: string;
   fileHash?: string;
+  sheetName?: string;
   displayName?: string;
+  rawCellsByRef?: Record<string, string>;
   categoryActualDays: Record<ITEICategoryId, number>; // C3:C10 账面值
   categoryItemizedSumDays: Record<ITEICategoryId, number | null>; // B3:B10 分项提取和（无任何分项标记则为 null）
+  categoryActualCentiDays?: Record<ITEICategoryId, CentiDays>;
+  categoryItemizedSumCentiDays?: Record<ITEICategoryId, CentiDays | null>;
   reportedTotalDays: number; // C11 读取值
   computedCategorySumDays: number; // sum(C3:C10)
+  reportedTotalCentiDays?: CentiDays;
+  computedCategorySumCentiDays?: CentiDays;
   hasFormulaOnTotal: boolean;
   actualItems: RawWorkItem[];
   planItems: RawWorkItem[];
@@ -134,12 +219,34 @@ export interface MonthlyReportParsed {
   anomalies: IngestionAnomaly[];
 }
 
+export type IsolatedUploadReason =
+  | 'oversized'
+  | 'corrupted'
+  | 'cross_employee'
+  | 'cross_year'
+  | 'invalid_workday';
+
+export interface IsolatedUploadRecord {
+  filename: string;
+  fileHash?: string;
+  reason: IsolatedUploadReason;
+  message: string;
+  detectedEmployeeName?: string;
+  detectedYear?: number;
+}
+
 export interface IngestionBundle {
   year: number;
   employeeName: string;
+  department?: string;
   coveredMonths: number[];
   missingMonths: number[];
-  reports: MonthlyReportParsed[]; // 按 month 升序排列
+  reports: MonthlyReportParsed[]; // 按 month 升序排列（仅含 1..12 已确认月份）
+  unassignedReports?: MonthlyReportParsed[]; // 待指派月份文件，不占 1 月
+  isolatedFiles?: IsolatedUploadRecord[]; // 已隔离的跨人、跨年、损坏、超限文件
+  duplicateFilenames?: string[]; // 按原始字节 SHA-256 去重跳过的重复文件名
+  sourceManifest?: SourceManifest;
+  sourceSpanIndex?: SourceSpanIndex;
   allAnomalies: IngestionAnomaly[];
 }
 
@@ -222,7 +329,7 @@ export interface ArbitrationItem {
 export interface DisambiguatedCluster {
   projectId: string;
   canonicalName: string;
-  shortCode?: string; // 纵向课题简称如 "22超声"、"23球管可靠性" 或系统英文名 "MDES"
+  shortCode?: string; // 纵向课题简称（如“22超声”）或系统英文代号（如“MDES”）
   aliases: string[];
   primaryCategoryId: ITEICategoryId;
   observedCategories: ITEICategoryId[];
@@ -269,6 +376,7 @@ export interface MonthlyProjectCell {
   active: boolean;
   phase?: ProjectPhase;
   allocatedDays: number;
+  allocatedCentiDays?: CentiDays;
   summaryText: string;
   sourceSpanIds: string[];
   originalCategoryId?: ITEICategoryId;
@@ -303,7 +411,8 @@ export interface CanonicalProject {
   currentPhase: ProjectPhase;
   phaseTrajectory: Array<{ month: number; phase: ProjectPhase }>;
   hasPhaseRegression: boolean;
-  totalDays: number; // 精确到 0.5 天或 0.1 天
+  totalDays: number; // 由 totalCentiDays / 100 精确换算（保留最多两位小数）
+  totalCentiDays?: CentiDays; // 非负整数百分之一天，严格恒等于 12 个月矩阵之和与成员条目分摊之和
   monthlyMatrix: Record<number, MonthlyProjectCell>;
   latestStateMetrics: MetricRecord[];
   accumulatedDeliverables: MetricRecord[];
@@ -323,8 +432,13 @@ export interface CategoryLedger {
   reportedDaysSum: number; // 原始月报 C 列简单相加
   itemizedDaysSum: number; // 原始月报 B 列分项提取和
   reconciledDays: number; // 经仲裁与跨类归口后的最终核定天数
+  reportedCentiDaysSum?: CentiDays;
+  itemizedCentiDaysSum?: CentiDays;
+  reconciledCentiDays?: CentiDays;
   projects: CanonicalProject[];
   nonProjectDaysAdjustment: number; // 无具体项目归属的零散/幽灵核定工时补偿，确保类别工时闭环
+  nonProjectAdjustmentCentiDays?: CentiDays;
+  sharePermille?: number; // 0..1000 Hamilton 最大余数千分比（totalAnnualCentiDays === 0 时为 undefined）
 }
 
 export interface AttachmentImage {
@@ -429,6 +543,9 @@ export interface CanonicalAnnualLedger {
   coveredMonths: number[];
   missingMonths: number[];
   totalAnnualDays: number; // 严格恒等于 sum(categories[1..8].reconciledDays)
+  totalAnnualCentiDays?: CentiDays; // 严格恒等于 sum(categories[1..8].reconciledCentiDays)
+  allocatedCentiDaysBySpanId?: Record<SourceSpanId, CentiDays>;
+  sourceSpanIndex?: SourceSpanIndex;
   categories: Record<ITEICategoryId, CategoryLedger>;
   projects: CanonicalProject[];
   arbitrations: ArbitrationItem[];
@@ -522,8 +639,15 @@ export interface SourceMonthManifestEntry {
   confirmedMonth: number;
   monthSource: MonthInferenceSource;
   sourceEmployeeName: string;
+  sourceDepartment?: string;
   sourceYear: number;
   yearSource?: YearInferenceSource;
+  rawPeriodText?: string;
+  rawEmployeeCellText?: string;
+  inferredSheetMonth?: number | null;
+  inferredFilenameMonth?: number | null;
+  slotDiscrepancyNote?: string;
+  rawCellsByRef?: Record<string, string>;
 }
 
 export interface SourceManifest {

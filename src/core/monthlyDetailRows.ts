@@ -1,10 +1,12 @@
-import { ITEI_CATEGORY_MAP, type CanonicalAnnualLedger } from './contract';
+import { ITEI_CATEGORY_MAP, type CanonicalAnnualLedger, type CentiDays } from './contract';
+import { centiDaysToDays, resolveCentiDaysFromNumberOrCenti } from './workdays';
 
 export const DETAIL_MONTHS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] as const;
 
 export interface MonthlyDetailCell {
   active: boolean;
   allocatedDays: number;
+  allocatedCentiDays: CentiDays;
   summaryText: string;
 }
 
@@ -15,6 +17,7 @@ export interface MonthlyDetailProjectRow {
   progressText: string;
   monthlyCells: Record<number, MonthlyDetailCell>;
   totalDays: number;
+  totalCentiDays: CentiDays;
 }
 
 export interface NonProjectAdjustmentRow {
@@ -23,21 +26,20 @@ export interface NonProjectAdjustmentRow {
   categoryName: '零散事项';
   progressText: '—';
   totalDays: number;
+  totalCentiDays: CentiDays;
 }
 
 export interface MonthlyDetailSheetData {
   projectRows: MonthlyDetailProjectRow[];
   nonProjectAdjustmentRow: NonProjectAdjustmentRow | null;
   sumProjectDays: number;
+  sumProjectCentiDays: CentiDays;
   nonProjectDiff: number;
+  nonProjectDiffCentiDays: CentiDays;
   totalAnnualDays: number;
+  totalAnnualCentiDays: CentiDays;
   projectCount: number;
   isEmpty: boolean;
-}
-
-function roundDays(val: number): number {
-  if (!Number.isFinite(val)) return 0;
-  return Math.round(val * 100) / 100;
 }
 
 export function buildMonthlyDetailSheetData(
@@ -48,19 +50,26 @@ export function buildMonthlyDetailSheetData(
     for (const m of DETAIL_MONTHS) {
       const mCell = project.monthlyMatrix?.[m];
       if (mCell && mCell.active) {
+        const cellCenti =
+          resolveCentiDaysFromNumberOrCenti(mCell.allocatedCentiDays, mCell.allocatedDays) ?? 0;
         monthlyCells[m] = {
           active: true,
-          allocatedDays: roundDays(mCell.allocatedDays),
+          allocatedDays: centiDaysToDays(cellCenti),
+          allocatedCentiDays: cellCenti,
           summaryText: (mCell.summaryText ?? '').trim(),
         };
       } else {
         monthlyCells[m] = {
           active: false,
           allocatedDays: 0,
+          allocatedCentiDays: 0,
           summaryText: '',
         };
       }
     }
+
+    const rowTotalCenti =
+      resolveCentiDaysFromNumberOrCenti(project.totalCentiDays, project.totalDays) ?? 0;
 
     return {
       projectId: project.projectId,
@@ -68,22 +77,29 @@ export function buildMonthlyDetailSheetData(
       categoryName: ITEI_CATEGORY_MAP[project.categoryId]?.name ?? String(project.categoryId),
       progressText: `${project.startPhase} → ${project.currentPhase}`,
       monthlyCells,
-      totalDays: roundDays(project.totalDays),
+      totalDays: centiDaysToDays(rowTotalCenti),
+      totalCentiDays: rowTotalCenti,
     };
   });
 
-  const sumProjectDays = roundDays(projectRows.reduce((sum, row) => sum + row.totalDays, 0));
-  const totalAnnualDays = roundDays(ledger.totalAnnualDays);
-  const nonProjectDiff = roundDays(totalAnnualDays - sumProjectDays);
+  const sumProjectCentiDays = projectRows.reduce((sum, row) => sum + row.totalCentiDays, 0);
+  const totalAnnualCentiDays =
+    resolveCentiDaysFromNumberOrCenti(ledger.totalAnnualCentiDays, ledger.totalAnnualDays) ?? 0;
+  const nonProjectDiffCentiDays = Math.max(0, totalAnnualCentiDays - sumProjectCentiDays);
+
+  const sumProjectDays = centiDaysToDays(sumProjectCentiDays);
+  const totalAnnualDays = centiDaysToDays(totalAnnualCentiDays);
+  const nonProjectDiff = centiDaysToDays(nonProjectDiffCentiDays);
 
   const nonProjectAdjustmentRow: NonProjectAdjustmentRow | null =
-    Math.abs(nonProjectDiff) >= 0.01
+    nonProjectDiffCentiDays > 0
       ? {
           rowId: '__non_project_adjustment__',
           label: '其他零散工作',
           categoryName: '零散事项',
           progressText: '—',
           totalDays: nonProjectDiff,
+          totalCentiDays: nonProjectDiffCentiDays,
         }
       : null;
 
@@ -91,8 +107,11 @@ export function buildMonthlyDetailSheetData(
     projectRows,
     nonProjectAdjustmentRow,
     sumProjectDays,
+    sumProjectCentiDays,
     nonProjectDiff,
+    nonProjectDiffCentiDays,
     totalAnnualDays,
+    totalAnnualCentiDays,
     projectCount: projectRows.length,
     isEmpty: projectRows.length === 0 && nonProjectAdjustmentRow === null,
   };

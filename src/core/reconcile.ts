@@ -5,9 +5,9 @@
  * 1. `inferProjectPhase(text)`：确定性 7 阶段生命周期分类状态机。
  * 2. 应用用户仲裁选择（`selectedOptions` 覆盖 `disambiguation.arbitrations`）：
  *    FRAGMENT_DISCARD / ENTITY_MERGE / CATEGORY_DRIFT / HOURS_CONFLICT / PHANTOM_HOURS_CONFIRM / PHASE_REGRESSION。
- * 3. 单元格内精确工时分摊与跨类归口移动，严格保障数学守恒不变量：
- *    - 每个分类：`reconciledDays === sum(projects.totalDays) + nonProjectDaysAdjustment`
- *    - 全局守恒：`totalAnnualDays === sum(categories[1..8].reconciledDays)`（误差 < 1e-6）
+ * 3. 单元格内精确整数工时分摊（CentiDays）与跨类归口移动，严格保障五层数学守恒不变量：
+ *    - 每个分类：`reconciledCentiDays === sum(projects.totalCentiDays) + nonProjectAdjustmentCentiDays`
+ *    - 全局守恒：`totalAnnualCentiDays === sum(categories[1..8].reconciledCentiDays) === 独立原格核定之和`
  * 4. 指标语义分流：`LATEST_WINS`（覆盖旧态并记入 `supersededHistory`）vs `ACCUMULATE_DEDUP`（跨月累加、相邻月同交付物去重）。
  */
 
@@ -17,6 +17,7 @@ import {
   CanonicalAnnualLedger,
   CanonicalProject,
   CategoryLedger,
+  CentiDays,
   DisambiguatedCluster,
   DisambiguationResult,
   IngestionBundle,
@@ -28,23 +29,24 @@ import {
   PROJECT_PHASE_ORDER,
   ProjectPhase,
   RawWorkItem,
+  SourceSpanId,
   UserMetaSupplement,
 } from './contract';
+import {
+  WorkdayConservationError,
+  allocateCentiDays,
+  allocateCentiDaysEvenly,
+  allocatePermilleShares,
+  assertWorkdayConservation,
+  centiDaysToDays,
+  extractArbitrationPayloadCentiDays,
+  formatCentiDays,
+  resolveCentiDaysFromNumberOrCenti,
+} from './workdays';
 
 // ============================================================================
-// 数值精度与中文数字工具
+// 中文数字与分类工具
 // ============================================================================
-
-function roundDays(value: number): number {
-  if (!Number.isFinite(value) || Math.abs(value) < 1e-9) {
-    return 0;
-  }
-  return Math.round((value + Number.EPSILON) * 1e6) / 1e6;
-}
-
-function roundToTenth(value: number): number {
-  return Math.round((value + Number.EPSILON) * 10) / 10;
-}
 
 const CN_DIGIT_MAP: Record<string, number> = {
   零: 0,
@@ -97,15 +99,8 @@ function isValidCategoryId(val: unknown): val is ITEICategoryId {
   return typeof val === 'number' && Number.isInteger(val) && val >= 1 && val <= 8;
 }
 
-function extractPayloadDays(payload?: Record<string, string | number | boolean>): number | undefined {
-  if (!payload) return undefined;
-  for (const key of ['days', 'resolvedDays', 'effectiveDays', 'value']) {
-    const val = payload[key];
-    if (typeof val === 'number' && Number.isFinite(val)) {
-      return val;
-    }
-  }
-  return undefined;
+function pad2Month(month: number): string {
+  return String(month).padStart(2, '0');
 }
 
 // ============================================================================
@@ -778,95 +773,99 @@ function clusterMatchesArbitration(cluster: DisambiguatedCluster, arb: Arbitrati
 }
 
 // ============================================================================
-// 4. 单元格内精确工时分配
+// 4. 单元格内精确整数工时分配（Hamilton 最大余数法）
 // ============================================================================
 
-function distributeDaysEvenly(totalDays: number, count: number): number[] {
-  if (count <= 0) return [];
-  if (count === 1) return [roundDays(totalDays)];
-  if (Math.abs(totalDays) < 1e-9) return new Array<number>(count).fill(0);
-
-  const rawShare = totalDays / count;
-  const isCleanHalf = Math.abs(rawShare * 2 - Math.round(rawShare * 2)) < 1e-9;
-  const perItem = isCleanHalf ? roundDays(Math.round(rawShare * 2) / 2) : roundToTenth(rawShare);
-
-  const allocations: number[] = [];
-  let runningSum = 0;
-  for (let i = 0; i < count - 1; i++) {
-    allocations.push(perItem);
-    runningSum = roundDays(runningSum + perItem);
-  }
-  const lastShare = roundDays(totalDays - runningSum);
-  allocations.push(lastShare);
-  return allocations;
-}
-
-function allocateIntraCellWorkdays(
-  effectiveCellDays: number,
-  cellSpans: RawWorkItem[],
+function allocateIntraCellWorkdaysCenti(
+  effectiveCellCentiDays: CentiDays,
+  cellSpans: readonly RawWorkItem[],
 ): {
-  allocationsBySpanId: Map<string, number>;
-  cellNonProjectAdjustment: number;
+  allocationsBySpanId: Map<SourceSpanId, CentiDays>;
+  cellNonProjectAdjustmentCentiDays: CentiDays;
 } {
-  const allocationsBySpanId = new Map<string, number>();
+  const allocationsBySpanId = new Map<SourceSpanId, CentiDays>();
 
   if (cellSpans.length === 0) {
     return {
       allocationsBySpanId,
-      cellNonProjectAdjustment: roundDays(effectiveCellDays),
+      cellNonProjectAdjustmentCentiDays: effectiveCellCentiDays,
     };
   }
 
-  const markedSpans = cellSpans.filter((s) => s.itemizedDays !== null && s.itemizedDays !== undefined);
-  const unmarkedSpans = cellSpans.filter((s) => s.itemizedDays === null || s.itemizedDays === undefined);
+  // 严格按原表单元格内条目顺序排序，确保合拆项目不改变余数分配优先级
+  const sortedSpans = [...cellSpans].sort(
+    (a, b) => a.itemIndex - b.itemIndex || a.spanId.localeCompare(b.spanId),
+  );
 
-  if (markedSpans.length === 0) {
-    const shares = distributeDaysEvenly(effectiveCellDays, cellSpans.length);
-    cellSpans.forEach((span, idx) => {
+  const markedEntries: Array<{ span: RawWorkItem; itemizedCentiDays: CentiDays }> = [];
+  const unmarkedSpans: RawWorkItem[] = [];
+
+  for (const span of sortedSpans) {
+    const itemCenti = resolveCentiDaysFromNumberOrCenti(span.itemizedCentiDays, span.itemizedDays);
+    if (itemCenti !== null) {
+      markedEntries.push({ span, itemizedCentiDays: itemCenti });
+    } else {
+      unmarkedSpans.push(span);
+    }
+  }
+
+  if (markedEntries.length === 0) {
+    const shares = allocateCentiDaysEvenly(effectiveCellCentiDays, sortedSpans.length);
+    sortedSpans.forEach((span, idx) => {
       allocationsBySpanId.set(span.spanId, shares[idx]);
     });
     return {
       allocationsBySpanId,
-      cellNonProjectAdjustment: 0,
+      cellNonProjectAdjustmentCentiDays: 0,
     };
   }
 
-  let markedSum = 0;
-  for (const span of markedSpans) {
-    const d = roundDays(span.itemizedDays ?? 0);
-    allocationsBySpanId.set(span.spanId, d);
-    markedSum = roundDays(markedSum + d);
-  }
+  const markedSumCentiDays = markedEntries.reduce((acc, e) => acc + e.itemizedCentiDays, 0);
 
-  const residual = roundDays(effectiveCellDays - markedSum);
-
-  if (Math.abs(residual) < 1e-9) {
+  if (effectiveCellCentiDays < markedSumCentiDays) {
+    const markedWeights = markedEntries.map((e) => e.itemizedCentiDays);
+    const scaledShares = allocateCentiDays(effectiveCellCentiDays, markedWeights);
+    markedEntries.forEach((entry, idx) => {
+      allocationsBySpanId.set(entry.span.spanId, scaledShares[idx]);
+    });
     for (const span of unmarkedSpans) {
       allocationsBySpanId.set(span.spanId, 0);
     }
     return {
       allocationsBySpanId,
-      cellNonProjectAdjustment: 0,
+      cellNonProjectAdjustmentCentiDays: 0,
     };
   }
 
-  if (residual > 0 && unmarkedSpans.length > 0) {
-    const unmarkedShares = distributeDaysEvenly(residual, unmarkedSpans.length);
+  for (const entry of markedEntries) {
+    allocationsBySpanId.set(entry.span.spanId, entry.itemizedCentiDays);
+  }
+
+  const residualCentiDays = effectiveCellCentiDays - markedSumCentiDays;
+  if (residualCentiDays === 0) {
+    for (const span of unmarkedSpans) {
+      allocationsBySpanId.set(span.spanId, 0);
+    }
+    return {
+      allocationsBySpanId,
+      cellNonProjectAdjustmentCentiDays: 0,
+    };
+  }
+
+  if (unmarkedSpans.length > 0) {
+    const unmarkedShares = allocateCentiDaysEvenly(residualCentiDays, unmarkedSpans.length);
     unmarkedSpans.forEach((span, idx) => {
       allocationsBySpanId.set(span.spanId, unmarkedShares[idx]);
     });
     return {
       allocationsBySpanId,
-      cellNonProjectAdjustment: 0,
+      cellNonProjectAdjustmentCentiDays: 0,
     };
   }
 
-  for (const span of unmarkedSpans) {
-    allocationsBySpanId.set(span.spanId, 0);
-  }
   return {
     allocationsBySpanId,
-    cellNonProjectAdjustment: residual,
+    cellNonProjectAdjustmentCentiDays: residualCentiDays,
   };
 }
 
@@ -883,20 +882,36 @@ export function reconcileAnnualLedger(params: {
 }): Omit<CanonicalAnnualLedger, 'document'> {
   const { bundle, disambiguation, meta, priorBaseline, selectedOptions } = params;
 
-  // Step 1: 解析所有输入仲裁项的最终生效选项
+  // Step 1: 解析所有输入仲裁项的最终生效选项（单元格工时冲突与无文本工时在 Step 4 按保留条目动态核实后输出）
   const resolvedArbs = resolveArbitrations(disambiguation.arbitrations, selectedOptions);
-  const outputArbitrations: ArbitrationItem[] = resolvedArbs.map((r) => r.item);
+  const outputArbitrations: ArbitrationItem[] = resolvedArbs
+    .filter(
+      (r) => r.item.kind !== 'HOURS_CONFLICT' && r.item.kind !== 'PHANTOM_HOURS_CONFIRM',
+    )
+    .map((r) => r.item);
 
-  // 建立全量原始 actual RawWorkItem 索引
+  // 建立锁定月报实际条目与计划条目索引，并拦截未指派月份或非法工时月报进入正式台账
   const rawSpanById = new Map<string, RawWorkItem>();
+  const reportPlanSpanIds = new Set<string>();
   for (const report of bundle.reports) {
-    for (const item of report.actualItems) {
-      rawSpanById.set(item.spanId, item);
+    if (report.isMonthUnassigned || !Number.isInteger(report.month) || report.month < 1 || report.month > 12) {
+      throw new Error(`错误：待指派月份月报“${report.filename}”尚未指定月份，不得进入正式年度台账。`);
     }
-  }
-  for (const cluster of disambiguation.clusters) {
-    for (const item of cluster.actualSpans) {
-      if (!rawSpanById.has(item.spanId)) {
+    const invalidWorkday = report.anomalies.find((a) => a.type === 'INVALID_WORKDAY_VALUE');
+    if (invalidWorkday) {
+      throw new Error(
+        invalidWorkday.message.startsWith('错误：')
+          ? invalidWorkday.message
+          : `错误：${invalidWorkday.message}`,
+      );
+    }
+    for (const planItem of report.planItems) {
+      reportPlanSpanIds.add(planItem.spanId);
+    }
+    for (const item of report.actualItems) {
+      if (item.section === 'plan') {
+        reportPlanSpanIds.add(item.spanId);
+      } else {
         rawSpanById.set(item.spanId, item);
       }
     }
@@ -924,6 +939,16 @@ export function reconcileAnnualLedger(params: {
   const workingClusters: DisambiguatedCluster[] = [];
 
   for (const origCluster of disambiguation.clusters) {
+    for (const s of origCluster.actualSpans) {
+      if (s.section === 'plan' || reportPlanSpanIds.has(s.spanId)) {
+        throw new WorkdayConservationError(
+          1,
+          `错误：计划区条目 ${s.spanId} 不得混入实际项目 ${origCluster.projectId}。`,
+          { spanId: s.spanId, entityId: origCluster.projectId },
+        );
+      }
+    }
+
     const filteredSpans = origCluster.actualSpans.filter((s) => !activeDiscardedSet.has(s.spanId));
     if (filteredSpans.length === 0) {
       continue;
@@ -972,28 +997,35 @@ export function reconcileAnnualLedger(params: {
     }
   }
 
-  // 防御重复 spanId 跨簇出现，并为恢复的独立残片生成独立簇
-  const claimedSpanIds = new Set<string>();
+  // 严格核验分区无重复归属（禁止静默去重掩盖非法分区），并为恢复的独立残片生成独立簇
+  const claimedSpanOwner = new Map<string, string>();
   for (const c of workingClusters) {
-    c.actualSpans = c.actualSpans.filter((s) => {
-      if (claimedSpanIds.has(s.spanId)) return false;
-      claimedSpanIds.add(s.spanId);
-      return true;
-    });
+    for (const s of c.actualSpans) {
+      const prevOwner = claimedSpanOwner.get(s.spanId);
+      if (prevOwner !== undefined) {
+        throw new WorkdayConservationError(
+          1,
+          `错误：来源条目 ${s.spanId} 被重复归属至项目 ${prevOwner} 与 ${c.projectId}。`,
+          { spanId: s.spanId, entityId: c.projectId },
+        );
+      }
+      claimedSpanOwner.set(s.spanId, c.projectId);
+    }
   }
 
   for (const recId of recoveredSpanIds) {
-    if (claimedSpanIds.has(recId)) continue;
+    if (claimedSpanOwner.has(recId)) continue;
     const rawSpan = rawSpanById.get(recId);
     if (!rawSpan) continue;
-    claimedSpanIds.add(recId);
+    const recProjectId = `recovered_${rawSpan.spanId.replace(/[^a-zA-Z0-9_]/g, '_')}`;
+    claimedSpanOwner.set(recId, recProjectId);
     const title =
       rawSpan.extractedTitleHint?.trim() ||
       rawSpan.cleanedText.trim() ||
       rawSpan.rawText.trim() ||
       `恢复条目_${rawSpan.spanId}`;
     workingClusters.push({
-      projectId: `recovered_${rawSpan.spanId.replace(/[^a-zA-Z0-9_]/g, '_')}`,
+      projectId: recProjectId,
       canonicalName: title,
       aliases: [title],
       primaryCategoryId: rawSpan.categoryId,
@@ -1008,7 +1040,7 @@ export function reconcileAnnualLedger(params: {
 
   const activeClusters = workingClusters.filter((c) => c.actualSpans.length > 0);
 
-  // Step 4: 计算每个 (month, origCategoryId) 单元格的核定工时 effectiveCellDays 并做单元格内分摊
+  // Step 4: 计算每个 (month, origCategoryId) 单元格的核定整数工时 effectiveCellCentiDays 并做单元格内分摊
   const reportByMonth = new Map(bundle.reports.map((r) => [r.month, r]));
   const allActiveSpansByCell = new Map<string, RawWorkItem[]>();
   for (const cluster of activeClusters) {
@@ -1032,8 +1064,12 @@ export function reconcileAnnualLedger(params: {
       reportedDaysSum: 0,
       itemizedDaysSum: 0,
       reconciledDays: 0,
+      reportedCentiDaysSum: 0,
+      itemizedCentiDaysSum: 0,
+      reconciledCentiDays: 0,
       projects: [],
       nonProjectDaysAdjustment: 0,
+      nonProjectAdjustmentCentiDays: 0,
     };
   }
 
@@ -1058,7 +1094,9 @@ export function reconcileAnnualLedger(params: {
     }
   }
 
-  const allocatedDaysBySpanId = new Map<string, number>();
+  const allocatedCentiDaysBySpanId: Record<SourceSpanId, CentiDays> = {};
+  const cellAdjustmentsByCellKey: Record<string, CentiDays> = {};
+
   const monthsToProcess = Array.from(
     new Set<number>([
       ...bundle.reports.map((r) => r.month),
@@ -1074,73 +1112,248 @@ export function reconcileAnnualLedger(params: {
       const cellKey = `${month}:${catId}`;
       const cellSpans = allActiveSpansByCell.get(cellKey) ?? [];
 
-      const rawReportedCell = report ? (report.categoryActualDays[catId] ?? 0) : 0;
-      const activeMarkedSpans = cellSpans.filter((s) => s.itemizedDays !== null && s.itemizedDays !== undefined);
-      const activeMarkedSum =
-        activeMarkedSpans.length > 0
-          ? roundDays(activeMarkedSpans.reduce((acc, s) => acc + (s.itemizedDays ?? 0), 0))
-          : null;
-      const rawItemizedCell =
-        report && report.categoryItemizedSumDays[catId] !== null && report.categoryItemizedSumDays[catId] !== undefined
-          ? report.categoryItemizedSumDays[catId]!
-          : (activeMarkedSum ?? 0);
+      const rawReportedCellCentiDays = report
+        ? (resolveCentiDaysFromNumberOrCenti(
+            report.categoryActualCentiDays?.[catId],
+            report.categoryActualDays[catId] ?? 0,
+          ) ?? 0)
+        : 0;
 
-      categories[catId].reportedDaysSum = roundDays(categories[catId].reportedDaysSum + rawReportedCell);
-      categories[catId].itemizedDaysSum = roundDays(categories[catId].itemizedDaysSum + rawItemizedCell);
+      let markedCount = 0;
+      let markedSumCentiDays = 0;
+      for (const s of cellSpans) {
+        const itemCenti = resolveCentiDaysFromNumberOrCenti(s.itemizedCentiDays, s.itemizedDays);
+        if (itemCenti !== null) {
+          markedCount += 1;
+          markedSumCentiDays += itemCenti;
+        }
+      }
+      const activeMarkedSumCentiDays: CentiDays | null = markedCount > 0 ? markedSumCentiDays : null;
 
-      let effectiveCellDays = report
-        ? rawReportedCell
-        : (activeMarkedSum ?? (cellSpans[0]?.categoryCellDays ?? 0));
+      const reportItemizedCentiDays = report
+        ? resolveCentiDaysFromNumberOrCenti(
+            report.categoryItemizedSumCentiDays?.[catId],
+            report.categoryItemizedSumDays[catId],
+          )
+        : null;
+      const rawItemizedCellCentiDays = reportItemizedCentiDays ?? (activeMarkedSumCentiDays ?? 0);
 
-      const hoursArb = hoursConflictByCell.get(cellKey);
+      categories[catId].reportedCentiDaysSum =
+        (categories[catId].reportedCentiDaysSum ?? 0) + rawReportedCellCentiDays;
+      categories[catId].itemizedCentiDaysSum =
+        (categories[catId].itemizedCentiDaysSum ?? 0) + rawItemizedCellCentiDays;
+
+      let effectiveCellCentiDays: CentiDays = report
+        ? rawReportedCellCentiDays
+        : (activeMarkedSumCentiDays ??
+          (resolveCentiDaysFromNumberOrCenti(
+            cellSpans[0]?.categoryCellCentiDays,
+            cellSpans[0]?.categoryCellDays ?? 0,
+          ) ?? 0));
+
+      const hasActiveHoursConflict =
+        activeMarkedSumCentiDays !== null &&
+        activeMarkedSumCentiDays !== rawReportedCellCentiDays;
+
+      let hoursArb = hasActiveHoursConflict ? hoursConflictByCell.get(cellKey) : undefined;
+      if (!hoursArb && hasActiveHoursConflict && activeMarkedSumCentiDays !== null) {
+        const genHoursId = `arb-hours-m${pad2Month(month)}-cat${catId}`;
+        const recommendedOptionId =
+          activeMarkedSumCentiDays >= rawReportedCellCentiDays ? 'itemized' : 'cell';
+        const effectiveOptionId =
+          (selectedOptions && genHoursId in selectedOptions
+            ? selectedOptions[genHoursId]
+            : undefined) ?? recommendedOptionId;
+        const itemizedFmt = formatCentiDays(activeMarkedSumCentiDays);
+        const cellFmt = formatCentiDays(rawReportedCellCentiDays);
+        const maxFmt = formatCentiDays(Math.max(activeMarkedSumCentiDays, rawReportedCellCentiDays));
+        const cellRef = cellSpans[0]?.cellRef ?? `B${2 + catId}`;
+
+        const synthHoursItem: ArbitrationItem = {
+          id: genHoursId,
+          kind: 'HOURS_CONFLICT',
+          title: `${month}月「${catDef.name}」账实工时不一致（分项 ${itemizedFmt} 天 vs C列 ${cellFmt} 天）`,
+          summary: `${month}月 ${cellRef} 各子项工时合计 ${itemizedFmt} 天，与 C 列填报小计 ${cellFmt} 天不符，推荐取较大有效口径（${maxFmt} 天）避免漏记。`,
+          confidence: 0.92,
+          month,
+          categoryId: catId,
+          evidenceSpans: cellSpans.map((s) => s.spanId),
+          evidenceQuotes: cellSpans.map(
+            (s) => `[${s.month}月 ${s.cellRef}] ${s.rawText || s.cleanedText}`,
+          ),
+          options: [
+            {
+              optionId: 'itemized',
+              label: `按 B 列分项工时之和核定（${itemizedFmt} 天）`,
+              description: `采用单元格内各子条目分项标记加总值 ${itemizedFmt} 天`,
+              payload: {
+                mode: 'itemized',
+                centiDays: activeMarkedSumCentiDays,
+                days: centiDaysToDays(activeMarkedSumCentiDays),
+                resolvedDays: centiDaysToDays(activeMarkedSumCentiDays),
+                month,
+                categoryId: catId,
+              },
+            },
+            {
+              optionId: 'cell',
+              label: `按 C 列分类账面小计核定（${cellFmt} 天）`,
+              description: `采用月报 C 列工作量单元格填报值 ${cellFmt} 天`,
+              payload: {
+                mode: 'cell',
+                centiDays: rawReportedCellCentiDays,
+                days: centiDaysToDays(rawReportedCellCentiDays),
+                resolvedDays: centiDaysToDays(rawReportedCellCentiDays),
+                month,
+                categoryId: catId,
+              },
+            },
+          ],
+          recommendedOptionId,
+          selectedOptionId: effectiveOptionId,
+        };
+        outputArbitrations.push(synthHoursItem);
+        hoursArb = {
+          item: synthHoursItem,
+          effectiveOptionId,
+          chosenOption: synthHoursItem.options.find((o) => o.optionId === effectiveOptionId),
+        };
+        hoursConflictByCell.set(cellKey, hoursArb);
+      } else if (hoursArb) {
+        outputArbitrations.push(hoursArb.item);
+      }
+
       if (hoursArb) {
         const optId = hoursArb.effectiveOptionId.toLowerCase();
         const payload = hoursArb.chosenOption?.payload;
-        const explicitDays = extractPayloadDays(payload);
-        if (explicitDays !== undefined) {
-          effectiveCellDays = explicitDays;
-        } else if (optId.includes('itemized') || optId.includes('b_col') || payload?.source === 'itemized') {
-          effectiveCellDays =
-            report?.categoryItemizedSumDays[catId] ?? activeMarkedSum ?? rawReportedCell;
-        } else if (optId.includes('cell') || optId.includes('c_col') || payload?.source === 'cell') {
-          effectiveCellDays = rawReportedCell;
+        if (
+          optId === 'itemized' ||
+          optId.includes('itemized') ||
+          optId.includes('b_col') ||
+          payload?.mode === 'itemized' ||
+          payload?.source === 'itemized'
+        ) {
+          effectiveCellCentiDays = activeMarkedSumCentiDays ?? rawReportedCellCentiDays;
+        } else if (
+          optId === 'cell' ||
+          optId.includes('cell') ||
+          optId.includes('c_col') ||
+          payload?.mode === 'cell' ||
+          payload?.source === 'cell'
+        ) {
+          effectiveCellCentiDays = rawReportedCellCentiDays;
+        } else {
+          const explicitCenti = extractArbitrationPayloadCentiDays(payload);
+          if (explicitCenti !== undefined) {
+            effectiveCellCentiDays = explicitCenti;
+          }
         }
       }
 
-      const phantomArb = phantomHoursByCell.get(cellKey);
-      if (phantomArb) {
+      const hasActivePhantomHours = cellSpans.length === 0 && rawReportedCellCentiDays > 0;
+      let phantomArb = hasActivePhantomHours ? phantomHoursByCell.get(cellKey) : undefined;
+      if (!phantomArb && hasActivePhantomHours) {
+        const genPhantomId = `arb-phantom-m${pad2Month(month)}-cat${catId}`;
+        const recommendedOptionId = 'keep_in_category';
+        const effectiveOptionId =
+          (selectedOptions && genPhantomId in selectedOptions
+            ? selectedOptions[genPhantomId]
+            : undefined) ?? recommendedOptionId;
+        const cellFmt = formatCentiDays(rawReportedCellCentiDays);
+        const cellRef = `B${2 + catId}`;
+
+        const synthPhantomItem: ArbitrationItem = {
+          id: genPhantomId,
+          kind: 'PHANTOM_HOURS_CONFIRM',
+          title: `${month}月「${catDef.name}」无文本账面工时确认（${cellFmt} 天）`,
+          summary: `${month}月 ${cellRef} 未填写具体工作条目文本，但 C 列记录了 ${cellFmt} 天工时。默认保留计入该类别调整工时以与原月报账面总和对齐，且不伪造正文项目。`,
+          confidence: 0.9,
+          month,
+          categoryId: catId,
+          evidenceSpans: [],
+          evidenceQuotes: [`[${month}月 ${cellRef}] B列空白无条目文本，C列填报 ${cellFmt} 天`],
+          options: [
+            {
+              optionId: 'keep_in_category',
+              label: `保留计入「${catDef.name}」类别总工时（${cellFmt} 天，推荐）`,
+              description: '作为类别内非项目工时计入总账，确保与原 Excel 合计一致且不在正文编造条目',
+              payload: {
+                action: 'keep_in_category',
+                keep: true,
+                centiDays: rawReportedCellCentiDays,
+                days: centiDaysToDays(rawReportedCellCentiDays),
+                resolvedDays: centiDaysToDays(rawReportedCellCentiDays),
+                month,
+                categoryId: catId,
+              },
+            },
+            {
+              optionId: 'zero_out',
+              label: '置零剔除该笔无文本工时（0 天）',
+              description: '不计入该类别与全年核定总工时',
+              payload: {
+                action: 'zero_out',
+                keep: false,
+                centiDays: 0,
+                days: 0,
+                resolvedDays: 0,
+                month,
+                categoryId: catId,
+              },
+            },
+          ],
+          recommendedOptionId,
+          selectedOptionId: effectiveOptionId,
+        };
+        outputArbitrations.push(synthPhantomItem);
+        phantomArb = {
+          item: synthPhantomItem,
+          effectiveOptionId,
+          chosenOption: synthPhantomItem.options.find((o) => o.optionId === effectiveOptionId),
+        };
+        phantomHoursByCell.set(cellKey, phantomArb);
+      } else if (phantomArb) {
+        outputArbitrations.push(phantomArb.item);
+      }
+
+      if (phantomArb && cellSpans.length === 0) {
         const optId = phantomArb.effectiveOptionId.toLowerCase();
         const payload = phantomArb.chosenOption?.payload;
-        const explicitDays = extractPayloadDays(payload);
-        if (explicitDays !== undefined) {
-          effectiveCellDays = explicitDays;
-        } else if (
+        if (
           payload?.keep === false ||
+          payload?.action === 'zero_out' ||
           optId === 'zero' ||
           optId.includes('zero') ||
           optId.includes('discard') ||
           optId.includes('drop') ||
           optId.includes('clear')
         ) {
-          effectiveCellDays = 0;
-        } else if (payload?.keep === true || optId === 'keep' || optId.includes('keep') || optId.includes('retain')) {
-          effectiveCellDays = rawReportedCell;
+          effectiveCellCentiDays = 0;
+        } else if (
+          payload?.keep === true ||
+          payload?.action === 'keep_in_category' ||
+          optId === 'keep' ||
+          optId.includes('keep') ||
+          optId.includes('retain')
+        ) {
+          effectiveCellCentiDays = rawReportedCellCentiDays;
+        } else {
+          const explicitCenti = extractArbitrationPayloadCentiDays(payload);
+          if (explicitCenti !== undefined) {
+            effectiveCellCentiDays = explicitCenti;
+          }
         }
       }
 
-      effectiveCellDays = roundDays(effectiveCellDays);
-
-      const { allocationsBySpanId: cellAllocs, cellNonProjectAdjustment } = allocateIntraCellWorkdays(
-        effectiveCellDays,
-        cellSpans,
-      );
+      const { allocationsBySpanId: cellAllocs, cellNonProjectAdjustmentCentiDays } =
+        allocateIntraCellWorkdaysCenti(effectiveCellCentiDays, cellSpans);
 
       for (const [spanId, alloc] of cellAllocs.entries()) {
-        allocatedDaysBySpanId.set(spanId, alloc);
+        allocatedCentiDaysBySpanId[spanId] = alloc;
       }
-      categories[catId].nonProjectDaysAdjustment = roundDays(
-        categories[catId].nonProjectDaysAdjustment + cellNonProjectAdjustment,
-      );
+      cellAdjustmentsByCellKey[cellKey] = cellNonProjectAdjustmentCentiDays;
+      categories[catId].nonProjectAdjustmentCentiDays =
+        (categories[catId].nonProjectAdjustmentCentiDays ?? 0) + cellNonProjectAdjustmentCentiDays;
     }
   }
 
@@ -1171,13 +1384,14 @@ export function reconcileAnnualLedger(params: {
         month: m,
         active: false,
         allocatedDays: 0,
+        allocatedCentiDays: 0,
         summaryText: '',
         sourceSpanIds: [],
       };
     }
 
     const rawTrajectory: Array<{ month: number; phase: ProjectPhase }> = [];
-    let projectTotalDays = 0;
+    let projectTotalCentiDays = 0;
 
     for (const month of activeMonths) {
       const mSpans = spansByMonth.get(month)!;
@@ -1189,10 +1403,11 @@ export function reconcileAnnualLedger(params: {
         }
       }
 
-      const monthDays = roundDays(
-        mSpans.reduce((acc, s) => acc + (allocatedDaysBySpanId.get(s.spanId) ?? 0), 0),
+      const monthCentiDays = mSpans.reduce(
+        (acc, s) => acc + (allocatedCentiDaysBySpanId[s.spanId] ?? 0),
+        0,
       );
-      projectTotalDays = roundDays(projectTotalDays + monthDays);
+      projectTotalCentiDays += monthCentiDays;
 
       const summaryText = mSpans
         .map((s) => (s.cleanedText || s.rawText).trim())
@@ -1203,7 +1418,8 @@ export function reconcileAnnualLedger(params: {
         month,
         active: true,
         phase: monthPhase,
-        allocatedDays: monthDays,
+        allocatedDays: centiDaysToDays(monthCentiDays),
+        allocatedCentiDays: monthCentiDays,
         summaryText,
         sourceSpanIds: mSpans.map((s) => s.spanId),
         originalCategoryId: mSpans[0].categoryId,
@@ -1348,7 +1564,8 @@ export function reconcileAnnualLedger(params: {
       currentPhase,
       phaseTrajectory: finalTrajectory,
       hasPhaseRegression,
-      totalDays: projectTotalDays,
+      totalDays: centiDaysToDays(projectTotalCentiDays),
+      totalCentiDays: projectTotalCentiDays,
       monthlyMatrix,
       latestStateMetrics,
       accumulatedDeliverables,
@@ -1360,24 +1577,63 @@ export function reconcileAnnualLedger(params: {
     categories[canonicalProject.categoryId].projects.push(canonicalProject);
   }
 
-  // Step 6: 完成各类别排序、核定工时闭环与年度总工时守恒聚合
-  let totalAnnualDays = 0;
+  // Step 6: 完成各类别排序、核定整数工时闭环、千分比计算与五层独立守恒断言
+  let totalAnnualCentiDays = 0;
   const allProjects: CanonicalProject[] = [];
 
   for (const catDef of ITEI_CATEGORIES) {
     const catLedger = categories[catDef.id];
     catLedger.projects.sort(
       (a, b) =>
-        b.totalDays - a.totalDays ||
+        (b.totalCentiDays ?? 0) - (a.totalCentiDays ?? 0) ||
         (a.activeMonths[0] ?? 99) - (b.activeMonths[0] ?? 99) ||
         a.projectId.localeCompare(b.projectId),
     );
 
-    const projectDaysSum = roundDays(catLedger.projects.reduce((acc, p) => acc + p.totalDays, 0));
-    catLedger.reconciledDays = roundDays(projectDaysSum + catLedger.nonProjectDaysAdjustment);
-    totalAnnualDays = roundDays(totalAnnualDays + catLedger.reconciledDays);
+    const reportedCenti = catLedger.reportedCentiDaysSum ?? 0;
+    const itemizedCenti = catLedger.itemizedCentiDaysSum ?? 0;
+    const adjustmentCenti = catLedger.nonProjectAdjustmentCentiDays ?? 0;
+    const projectCentiSum = catLedger.projects.reduce((acc, p) => acc + (p.totalCentiDays ?? 0), 0);
+    const reconciledCenti = projectCentiSum + adjustmentCenti;
+
+    catLedger.reportedCentiDaysSum = reportedCenti;
+    catLedger.reportedDaysSum = centiDaysToDays(reportedCenti);
+    catLedger.itemizedCentiDaysSum = itemizedCenti;
+    catLedger.itemizedDaysSum = centiDaysToDays(itemizedCenti);
+    catLedger.nonProjectAdjustmentCentiDays = adjustmentCenti;
+    catLedger.nonProjectDaysAdjustment = centiDaysToDays(adjustmentCenti);
+    catLedger.reconciledCentiDays = reconciledCenti;
+    catLedger.reconciledDays = centiDaysToDays(reconciledCenti);
+
+    totalAnnualCentiDays += reconciledCenti;
     allProjects.push(...catLedger.projects);
   }
+
+  const categoryReconciledList = ITEI_CATEGORIES.map(
+    (c) => categories[c.id].reconciledCentiDays ?? 0,
+  );
+  const permilleShares = allocatePermilleShares(categoryReconciledList);
+  if (permilleShares !== null) {
+    ITEI_CATEGORIES.forEach((c, idx) => {
+      categories[c.id].sharePermille = permilleShares[idx];
+    });
+  }
+
+  assertWorkdayConservation({
+    reports: bundle.reports,
+    discardedSpanIds: activeDiscardedSet,
+    arbitrations: disambiguation.arbitrations,
+    selectedOptions,
+    projects: allProjects,
+    categories,
+    totalAnnualCentiDays,
+    allocatedCentiDaysBySpanId,
+    cellAdjustmentsByCellKey,
+    entitySpans: activeClusters.map((c) => ({
+      entityId: c.projectId,
+      spans: c.actualSpans,
+    })),
+  });
 
   const ipRecords = bundle.reports.flatMap((r) => r.ipRows);
   const projectSheetRecords = bundle.reports.flatMap((r) => r.projectRows);
@@ -1386,7 +1642,10 @@ export function reconcileAnnualLedger(params: {
     meta,
     coveredMonths: [...bundle.coveredMonths].sort((a, b) => a - b),
     missingMonths: [...bundle.missingMonths].sort((a, b) => a - b),
-    totalAnnualDays,
+    totalAnnualDays: centiDaysToDays(totalAnnualCentiDays),
+    totalAnnualCentiDays,
+    allocatedCentiDaysBySpanId,
+    ...(bundle.sourceSpanIndex ? { sourceSpanIndex: bundle.sourceSpanIndex } : {}),
     categories,
     projects: allProjects,
     arbitrations: outputArbitrations,

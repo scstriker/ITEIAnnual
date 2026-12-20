@@ -1,9 +1,14 @@
 import ExcelJS from 'exceljs';
+import { computeSourceManifestHash } from './accountStore';
+import { centiDaysToDays, parseDecimalWorkdaysToCentiDays } from './workdays';
 import {
   ITEI_CATEGORIES,
   ITEI_CATEGORY_MAP,
+  SUMMARY_YEARS,
+  type CentiDays,
   type IngestionAnomaly,
   type IngestionBundle,
+  type IsolatedUploadRecord,
   type ITEICategoryId,
   type MonthlyFileInput,
   type MonthlyReportParsed,
@@ -11,7 +16,14 @@ import {
   type RawWorkItem,
   type SheetIpRow,
   type SheetProjectRow,
+  type SourceManifest,
+  type SourceMonthManifestEntry,
+  type SourceSpanId,
+  type SourceSpanIndex,
+  type SourceSpanRecord,
+  type SummaryYear,
   type YearInferenceSource,
+  type YearKey,
 } from './contract';
 
 const DEFAULT_TARGET_YEAR = 2026;
@@ -98,8 +110,21 @@ const NON_NAME_TOKENS = new Set([
   '修订版',
   '更新版',
   '最终版',
+  '终版',
+  '初版',
+  '新版',
+  '旧版',
+  '正式版',
+  '测试版',
+  '修改版',
+  '定稿',
   '初稿',
   '终稿',
+  '草稿',
+  '副本',
+  '备份',
+  '汇总',
+  '示例',
   '考评表',
   '月报',
   '模板',
@@ -108,15 +133,144 @@ const NON_NAME_TOKENS = new Set([
 const LINE_NUMBER_PREFIX_RE =
   /^\s*(?:[（(]\s*\d{1,2}\s*[)）]|[①②③④⑤⑥⑦⑧⑨⑩]|\d{1,2}\s*[.、)）](?!\d))\s*/;
 
-const ACTION_VERB_RE =
-  /(完成|开展|推进|编写|撰写|整理|参与|参加|协助|修改|开发|完善|梳理|跟进|准备|合并|讨论|调研|设计|测试|部署|修订|核实|补充|汇总|维护|优化|更新|实现|验收|交付|申报|评审|归档|巡检|培训|答辩|汇报|启动|组织|形成|协调|分析|处理|处置|申请|构建|搭建|支撑)/;
+const BUSINESS_VERB_RE =
+  /(完成|开展|推进|编写|撰写|整理|参与|参加|协助|修改|开发|完善|梳理|跟进|准备|合并|讨论|调研|设计|测试|部署|修订|核实|补充|汇总|维护|优化|更新|实现|验收|交付|申报|评审|归档|巡检|培训|答辩|汇报|启动|组织|形成|协调|分析|处理|处置|申请|构建|搭建|支撑|搜集|收集|查阅|检索|盘点|检查|核查|排查|自查|清查|采购|报销|接待|值班|保障|运维|管理|统计|填报|录入|校对|审核|审批|备案|登记|联络|对接|沟通|升级|定级|分级|评级|立项|结题|鉴定|标定|校准|调试|联调)/;
+
+const BUSINESS_HEAD_NOUN_RE =
+  /(资料|材料|文献|台账|报告|方案|草案|大纲|手册|指南|规范|标准|纪要|总结|计划|清单|目录|档案|合同|协议|专利|软著|论文|专著|白皮书|蓝皮书|会议|例会|年会|研讨会|论证会|评审会|工作|事务|事项|任务|业务|经费|预算|决算|资产|设备|仪器|平台|系统)$/;
+
+const COMPLETE_JI_SUFFIX_RE =
+  /(?:升级|定级|分级|评级|晋级|越级|降级|调级|能级|量级|密级|职级|品级|等级|层级)$/;
+
+const MAX_CATEGORY_CELL_CENTI_DAYS = 31 * 100;
+const MAX_MONTHLY_TOTAL_CENTI_DAYS = 31 * 100 * 8;
+const DEFAULT_MAX_UPLOAD_FILE_BYTES = 20 * 1024 * 1024;
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
 }
 
-function roundDays(n: number): number {
-  return Math.round(n * 100) / 100;
+function isConfirmedMonth(month: number): boolean {
+  return Number.isInteger(month) && month >= 1 && month <= 12;
+}
+
+function monthTagPrefix(month: number): string {
+  return isConfirmedMonth(month) ? `M${pad2(month)}` : 'UNASSIGNED';
+}
+
+function monthHumanLabel(month: number): string {
+  return isConfirmedMonth(month) ? `${month}月` : '待指派月报';
+}
+
+/**
+ * Build deterministic immutable `SourceSpanId` within an annual session from
+ * `(fileHash, sheetName, confirmedMonth, section, cellRef, categoryId, itemIndex)`.
+ */
+export function buildSourceSpanId(params: {
+  fileHash: string;
+  sheetName: string;
+  confirmedMonth: number;
+  section: 'actual' | 'plan';
+  cellRef: string;
+  categoryId: ITEICategoryId;
+  itemIndex: number;
+}): SourceSpanId {
+  const hash12 = (params.fileHash || 'nohash').slice(0, 12);
+  const prefix = monthTagPrefix(params.confirmedMonth);
+  const encodedSheet = encodeURIComponent(params.sheetName);
+  return `${prefix}#h_${hash12}#s_${encodedSheet}#${params.section}.${params.cellRef}.cat${params.categoryId}.i${params.itemIndex}`;
+}
+
+function centiToDays(centi: CentiDays): number {
+  return centiDaysToDays(centi);
+}
+
+/**
+ * Unified decimal -> non-negative integer `CentiDays` boundary converter delegating directly to
+ * `workdays.ts` (`parseDecimalWorkdaysToCentiDays`) so string and IEEE-754 numeric cells share
+ * identical half-up rounding and range validation.
+ */
+function parseNonNegativeDecimalToCentiDays(
+  rawInput: string | number,
+  maxCentiDays?: CentiDays
+): {
+  centiDays: CentiDays | null;
+  isInvalid: boolean;
+  rawDisplay: string;
+} {
+  const options =
+    maxCentiDays !== undefined ? { maxDays: centiDaysToDays(maxCentiDays) } : undefined;
+
+  if (typeof rawInput === 'number') {
+    const parsed = parseDecimalWorkdaysToCentiDays(rawInput, options);
+    if (parsed.kind === 'blank') {
+      return { centiDays: null, isInvalid: false, rawDisplay: '' };
+    }
+    if (parsed.kind === 'invalid') {
+      return { centiDays: null, isInvalid: true, rawDisplay: parsed.rawText || String(rawInput) };
+    }
+    return { centiDays: parsed.centiDays, isInvalid: false, rawDisplay: parsed.rawText };
+  }
+
+  const rawDisplay = rawInput.replace(/\u3000/g, ' ').trim();
+  const stripped = rawDisplay
+    .replace(/[\s,，]/g, '')
+    .replace(/(?:天|工作日|日|d|days?)$/i, '')
+    .replace(/^[—–－\u2212]/, '-')
+    .trim();
+  if (!stripped) {
+    return { centiDays: null, isInvalid: false, rawDisplay: '' };
+  }
+  const parsed = parseDecimalWorkdaysToCentiDays(stripped, options);
+  if (parsed.kind === 'blank') {
+    return { centiDays: null, isInvalid: false, rawDisplay: '' };
+  }
+  if (parsed.kind === 'invalid') {
+    return { centiDays: null, isInvalid: true, rawDisplay };
+  }
+  return { centiDays: parsed.centiDays, isInvalid: false, rawDisplay };
+}
+
+function parseWorkdayCellToCentiDays(
+  cell: ExcelJS.Cell | undefined,
+  maxCentiDays: CentiDays
+): {
+  centiDays: CentiDays | null;
+  isInvalid: boolean;
+  rawDisplay: string;
+} {
+  if (!cell || cell.value === null || cell.value === undefined) {
+    return { centiDays: null, isInvalid: false, rawDisplay: '' };
+  }
+  const val = cell.value;
+  if (typeof val === 'number') {
+    return parseNonNegativeDecimalToCentiDays(val, maxCentiDays);
+  }
+  if (typeof val === 'object') {
+    const obj = val as unknown as Record<string, unknown>;
+    if ('formula' in obj || 'sharedFormula' in obj) {
+      if (obj.result === undefined || obj.result === null) {
+        return { centiDays: null, isInvalid: false, rawDisplay: '' };
+      }
+      if (typeof obj.result === 'number') {
+        return parseNonNegativeDecimalToCentiDays(obj.result, maxCentiDays);
+      }
+      if (typeof obj.result === 'object' && 'error' in (obj.result as Record<string, unknown>)) {
+        return {
+          centiDays: null,
+          isInvalid: true,
+          rawDisplay: String((obj.result as { error?: unknown }).error ?? '#ERROR'),
+        };
+      }
+      return parseNonNegativeDecimalToCentiDays(String(obj.result), maxCentiDays);
+    }
+    if ('error' in obj) {
+      return { centiDays: null, isInvalid: true, rawDisplay: String(obj.error ?? '#ERROR') };
+    }
+  }
+
+  const text = extractCellValText(val);
+  return parseNonNegativeDecimalToCentiDays(text, maxCentiDays);
 }
 
 function escapeRegExp(str: string): string {
@@ -207,6 +361,153 @@ interface ParsedPeriod {
   matchedPeriodText: string;
 }
 
+interface PeriodEvidenceMatch {
+  kind: 'range' | 'single' | 'year_only';
+  year: number | null;
+  month: number | null;
+  matchedPeriodText: string;
+  cellRef: string;
+}
+
+function extractPeriodMatchesFromCell(raw: string, cellRef: string): PeriodEvidenceMatch[] {
+  const normalized = raw.replace(/\u3000/g, ' ').trim();
+  if (!normalized) return [];
+
+  const matches: PeriodEvidenceMatch[] = [];
+  let remaining = normalized;
+
+  const maskMatched = (start: number, length: number): void => {
+    remaining = `${remaining.slice(0, start)}${' '.repeat(length)}${remaining.slice(start + length)}`;
+  };
+
+  // 1a. Full 2-year Chinese date/month range: "2025年12月26日-2026年1月25日", "2025 年 12 月至 2026 年 1 月"
+  const cnFullRangeRe =
+    /(20\d{2})\s*年\s*(1[0-2]|0?[1-9])\s*月(?:\s*\d{1,2}\s*日?)?\s*(?:[-~—–至到]+|\.{2,})\s*(20\d{2})\s*年\s*(1[0-2]|0?[1-9])\s*月(?:\s*\d{1,2}\s*日?)?/g;
+  for (const m of Array.from(remaining.matchAll(cnFullRangeRe))) {
+    if (m.index !== undefined) {
+      matches.push({
+        kind: 'range',
+        year: Number(m[3]),
+        month: Number(m[4]),
+        matchedPeriodText: m[0].trim(),
+        cellRef,
+      });
+      maskMatched(m.index, m[0].length);
+    }
+  }
+
+  // 1b. Full 2-year numeric date/month range: "2025-12-26..2026-01-25", "2025.12.26-2026.01.25"
+  const numFullRangeRe =
+    /(?<!\d)(20\d{2})\s*([./-])\s*(1[0-2]|0?[1-9])(?:\s*\2\s*(?:3[01]|[12]\d|0?[1-9])(?!\d))?\s*(?:[-~—–至到]+|\.{2,})\s*(20\d{2})\s*([./-])\s*(1[0-2]|0?[1-9])(?:\s*\5\s*(?:3[01]|[12]\d|0?[1-9])(?!\d))?(?!\d)/g;
+  for (const m of Array.from(remaining.matchAll(numFullRangeRe))) {
+    if (m.index !== undefined) {
+      matches.push({
+        kind: 'range',
+        year: Number(m[4]),
+        month: Number(m[6]),
+        matchedPeriodText: m[0].trim(),
+        cellRef,
+      });
+      maskMatched(m.index, m[0].length);
+    }
+  }
+
+  // 2a. Same-year Chinese date/month range: "2026年6月26日-7月25日", "2026年6月至7月"
+  const cnShortRangeRe =
+    /(20\d{2})\s*年\s*(1[0-2]|0?[1-9])\s*月(?:\s*\d{1,2}\s*日?)?\s*(?:[-~—–至到]+|\.{2,})\s*(1[0-2]|0?[1-9])\s*月(?:\s*\d{1,2}\s*日?)?/g;
+  for (const m of Array.from(remaining.matchAll(cnShortRangeRe))) {
+    if (m.index !== undefined) {
+      matches.push({
+        kind: 'range',
+        year: Number(m[1]),
+        month: Number(m[3]),
+        matchedPeriodText: m[0].trim(),
+        cellRef,
+      });
+      maskMatched(m.index, m[0].length);
+    }
+  }
+
+  // 2b. Yearless Chinese date/month range: "6月26日-7月25日"
+  const cnYearlessRangeRe =
+    /(?<!\d)(1[0-2]|0?[1-9])\s*月(?:\s*\d{1,2}\s*日?)?\s*(?:[-~—–至到]+|\.{2,})\s*(1[0-2]|0?[1-9])\s*月(?:\s*\d{1,2}\s*日?)?/g;
+  for (const m of Array.from(remaining.matchAll(cnYearlessRangeRe))) {
+    if (m.index !== undefined) {
+      matches.push({
+        kind: 'range',
+        year: null,
+        month: Number(m[2]),
+        matchedPeriodText: m[0].trim(),
+        cellRef,
+      });
+      maskMatched(m.index, m[0].length);
+    }
+  }
+
+  // 3a. Single Chinese year & month: "2026年7月"
+  const singleYmRe = /(?<!\d)(20\d{2})\s*年\s*(1[0-2]|0?[1-9])\s*月(?:\s*\d{1,2}\s*日)?/g;
+  for (const m of Array.from(remaining.matchAll(singleYmRe))) {
+    if (m.index !== undefined) {
+      matches.push({
+        kind: 'single',
+        year: Number(m[1]),
+        month: Number(m[2]),
+        matchedPeriodText: m[0].trim(),
+        cellRef,
+      });
+      maskMatched(m.index, m[0].length);
+    }
+  }
+
+  // 3b. Single numeric year & month: "2026-07" / "2026.7" / "2026/07/25"
+  const numericYmRe =
+    /(?<!\d)(20\d{2})\s*([./-])\s*(1[0-2]|0?[1-9])(?:\s*\2\s*(?:3[01]|[12]\d|0?[1-9]))?(?!\d)/g;
+  for (const m of Array.from(remaining.matchAll(numericYmRe))) {
+    if (m.index !== undefined) {
+      matches.push({
+        kind: 'single',
+        year: Number(m[1]),
+        month: Number(m[3]),
+        matchedPeriodText: m[0].trim(),
+        cellRef,
+      });
+      maskMatched(m.index, m[0].length);
+    }
+  }
+
+  // 3c. Explicit month-only in header/label: "7月考评", "考评月份：7月"
+  const monthOnlyRe = /(?<!\d)(1[0-2]|0?[1-9])\s*月/g;
+  for (const m of Array.from(remaining.matchAll(monthOnlyRe))) {
+    if (m.index !== undefined) {
+      matches.push({
+        kind: 'single',
+        year: null,
+        month: Number(m[1]),
+        matchedPeriodText: m[0].trim(),
+        cellRef,
+      });
+      maskMatched(m.index, m[0].length);
+    }
+  }
+
+  // 4. Standalone year only: "2025年" / "2025年度"
+  const yearOnlyRe = /(?<!\d)(20\d{2})\s*年(?:度)?/g;
+  for (const m of Array.from(remaining.matchAll(yearOnlyRe))) {
+    if (m.index !== undefined) {
+      matches.push({
+        kind: 'year_only',
+        year: Number(m[1]),
+        month: null,
+        matchedPeriodText: m[0].trim(),
+        cellRef,
+      });
+      maskMatched(m.index, m[0].length);
+    }
+  }
+
+  return matches;
+}
+
 /**
  * Parse reporting period string such as:
  * - "2025年12月26日-2026年1月25日" -> { year: 2026, month: 1 }
@@ -215,76 +516,26 @@ interface ParsedPeriod {
  * - "2026年7月" -> { year: 2026, month: 7 }
  */
 function parsePeriodFromText(raw: string): ParsedPeriod {
-  const normalized = raw.replace(/\u3000/g, ' ').trim();
-  if (!normalized) {
+  const matches = extractPeriodMatchesFromCell(raw, 'A1');
+  if (matches.length === 0) {
     return { year: null, month: null, matchedPeriodText: '' };
   }
-
-  // 1. Full date range with start year and end year
-  const fullRangeRe =
-    /(20\d{2})\s*[年./-]\s*(1[0-2]|0?[1-9])\s*(?:月\s*\d{1,2}\s*日?)?\s*[-~—–至到]+\s*(20\d{2})\s*[年./-]\s*(1[0-2]|0?[1-9])\s*(?:月(?:\s*\d{1,2}\s*日?)?)?/;
-  const mFull = normalized.match(fullRangeRe);
-  if (mFull) {
-    return {
-      year: Number(mFull[3]),
-      month: Number(mFull[4]),
-      matchedPeriodText: mFull[0].trim(),
-    };
-  }
-
-  // 2. Date range with single leading year: "2026年6月26日-7月25日"
-  const shortRangeRe =
-    /(20\d{2})\s*年\s*(1[0-2]|0?[1-9])\s*月(?:\s*\d{1,2}\s*日?)?\s*[-~—–至到]+\s*(1[0-2]|0?[1-9])\s*月(?:\s*\d{1,2}\s*日?)?/;
-  const mShort = normalized.match(shortRangeRe);
-  if (mShort) {
-    return {
-      year: Number(mShort[1]),
-      month: Number(mShort[3]),
-      matchedPeriodText: mShort[0].trim(),
-    };
-  }
-
-  // 3. Single year & month: "2026年7月"
-  const singleYmRe = /(20\d{2})\s*年\s*(1[0-2]|0?[1-9])\s*月(?:\s*\d{1,2}\s*日)?/;
-  const mSingle = normalized.match(singleYmRe);
-  if (mSingle) {
-    return {
-      year: Number(mSingle[1]),
-      month: Number(mSingle[2]),
-      matchedPeriodText: mSingle[0].trim(),
-    };
-  }
-
-  // 3b. Numeric year & month: "2026-07" / "2026.7" / "2026/07"
-  const numericYmRe = /(20\d{2})\s*[./-]\s*(1[0-2]|0?[1-9])(?=\D|$)/;
-  const mNumeric = normalized.match(numericYmRe);
-  if (mNumeric) {
-    return {
-      year: Number(mNumeric[1]),
-      month: Number(mNumeric[2]),
-      matchedPeriodText: mNumeric[0].trim(),
-    };
-  }
-
-  // 4. Standalone year only (e.g. stale "2025年" header)
-  const yearOnlyRe = /(20\d{2})\s*年/;
-  const mYear = normalized.match(yearOnlyRe);
-  if (mYear) {
-    return {
-      year: Number(mYear[1]),
-      month: null,
-      matchedPeriodText: mYear[0].trim(),
-    };
-  }
-
-  return { year: null, month: null, matchedPeriodText: '' };
+  const best =
+    matches.find((m) => m.kind === 'range') ??
+    matches.find((m) => m.kind === 'single') ??
+    matches[0];
+  return {
+    year: best.year,
+    month: best.month,
+    matchedPeriodText: best.matchedPeriodText,
+  };
 }
 
 function parseMonthYearFromFilename(filename: string): { year: number | null; month: number | null } {
   const base = filename.split(/[\\/]/).pop() ?? filename;
   const stem = base.replace(/\.xlsx?$/i, '');
 
-  const yearMatch = stem.match(/(20\d{2})/);
+  const yearMatch = stem.match(/(?<!\d)(20\d{2})(?!\d)/);
   const year = yearMatch ? Number(yearMatch[1]) : null;
 
   // Pattern 1: explicit "7月" / "-07月" / "10月"
@@ -300,7 +551,7 @@ function parseMonthYearFromFilename(filename: string): { year: number | null; mo
   }
 
   // Pattern 3: "2026-07" / "2026_07"
-  const ymDash = stem.match(/20\d{2}[-_.](1[0-2]|0[1-9])(?=\D|$)/);
+  const ymDash = stem.match(/(?<!\d)20\d{2}[-_.](1[0-2]|0[1-9])(?=\D|$)/);
   if (ymDash) {
     return { year, month: Number(ymDash[1]) };
   }
@@ -441,7 +692,11 @@ export function parseStrictBatchFilename(filename: string): StrictBatchFilenameM
   if (isPlaceholderEmployeeName(employeeName)) return null;
   if (NON_NAME_TOKENS.has(employeeName)) return null;
   if (GENERIC_SHEET_NAMES.has(employeeName.toLowerCase())) return null;
-  if (/(?:部门|中心|考评|工作|总结|情况|知识|产权|月报|模板|修订|项目|副本)/.test(employeeName)) {
+  if (
+    /(?:部门|中心|考评|考核|工作|总结|情况|知识|产权|月报|周报|年报|模板|修订|项目|副本|终版|初版|新版|旧版|正式版|测试版|修改版|最终版|定稿|初稿|终稿|草稿|汇总|报表|表格|附件|备份|示例|待指派|未命名|在线|录入|导出|导入|记录|存档|归档|改名|重传)/.test(
+      employeeName
+    )
+  ) {
     return null;
   }
   if (!/^[\u4e00-\u9fa5A-Za-z][\u4e00-\u9fa5A-Za-z·]{1,19}$/.test(employeeName)) {
@@ -452,7 +707,7 @@ export function parseStrictBatchFilename(filename: string): StrictBatchFilenameM
 }
 
 /**
- * Format a normalized display name (`姓名-X月`, without `.xlsx` suffix).
+ * Format a normalized display name (`姓名-X月` for 1..12, `姓名-待指派` for 0, without `.xlsx` suffix).
  */
 export function formatNormalizedReportDisplayName(
   employeeName: string | null | undefined,
@@ -460,6 +715,9 @@ export function formatNormalizedReportDisplayName(
 ): string {
   const cleaned = normalizeEmployeeName(employeeName);
   const resolvedName = isPlaceholderEmployeeName(cleaned) ? '未填姓名' : cleaned;
+  if (!isConfirmedMonth(month)) {
+    return `${resolvedName}-待指派`;
+  }
   return `${resolvedName}-${month}月`;
 }
 
@@ -468,7 +726,11 @@ function isPlausibleChineseName(candidate: string): boolean {
   if (!cleaned) return false;
   if (NON_NAME_TOKENS.has(cleaned)) return false;
   if (GENERIC_SHEET_NAMES.has(cleaned.toLowerCase())) return false;
-  if (/(?:部门|中心|考评|工作|总结|情况|知识|产权|月报|模板|修订|项目)/.test(cleaned)) {
+  if (
+    /(?:部门|中心|考评|考核|工作|总结|情况|知识|产权|月报|周报|年报|模板|修订|项目|副本|终版|初版|新版|旧版|正式版|测试版|修改版|最终版|定稿|初稿|终稿|草稿|汇总|报表|表格|附件|备份|示例|待指派|未命名|在线|录入|导出|导入|记录|存档|归档|改名|重传|样本|一月|二月|三月|四月|五月|六月|七月|八月|九月|十月)/.test(
+      cleaned
+    )
+  ) {
     return false;
   }
   return /^[\u4e00-\u9fa5]{2,4}$/.test(cleaned);
@@ -479,32 +741,116 @@ function extractNameFromCellText(raw: string): string | null {
   if (!normalized) return null;
   const m = normalized.match(/姓\s*名\s*[：:]\s*([^\n\r]+)/);
   if (m) {
-    const candidate = m[1].replace(/[\u3000\s]+/g, '').trim();
-    return candidate.length > 0 ? candidate : null;
+    const afterColon = m[1]
+      .replace(/\s+(?:部\s*门|考\s*评|考\s*核|周\s*期|时\s*间|日\s*期|岗\s*位|职\s*务|20\d{2}).*$/, '')
+      .trim();
+    const firstToken = /^[\u4e00-\u9fa5]/.test(afterColon)
+      ? afterColon.split(/[\s，,；;|/]+/)[0] ?? ''
+      : afterColon.split(/(?:\s{2,}|[，,；;|/])+/)[0] ?? '';
+    const candidate = firstToken.replace(/[\u3000\s]+/g, '').trim();
+    return candidate.length > 0 && !isPlaceholderEmployeeName(candidate) ? candidate : null;
   }
   return null;
 }
 
+function extractExplicitDepartmentFromCellText(raw: string): string | undefined {
+  const normalized = raw.replace(/\u3000/g, ' ').trim();
+  if (!normalized) return undefined;
+  const explicitMatch = normalized.match(/部\s*门\s*[：:]\s*([^\s\n\r，,；;|/]+)/);
+  if (explicitMatch) {
+    const dept = explicitMatch[1].trim();
+    if (dept && !/^20\d{2}/.test(dept) && !/^(?:姓\s*名|考\s*评|考\s*核)/.test(dept)) {
+      return dept;
+    }
+  }
+  return undefined;
+}
+
+function extractTitlePrefixDepartment(raw: string): string | undefined {
+  const normalized = raw.replace(/\u3000/g, ' ').trim();
+  if (!normalized) return undefined;
+  for (const line of normalized.split('\n')) {
+    const titlePrefix = line
+      .trim()
+      .replace(/^20\d{2}\s*年(?:度)?\s*/, '')
+      .match(/^([\u4e00-\u9fa5A-Za-z0-9]{2,24}?)(?:员工)?月(?:度)?工作考评表/);
+    if (titlePrefix && titlePrefix[1]) {
+      const candidate = titlePrefix[1].trim();
+      if (candidate && candidate !== '员工') {
+        return candidate;
+      }
+    }
+  }
+  return undefined;
+}
+
+function collectCredibleFileEmployeeNames(
+  headerDirectNames: string[],
+  workbook: ExcelJS.Workbook,
+  filename: string
+): string[] {
+  const distinct: string[] = [];
+  const addCandidate = (raw: string | null | undefined, requirePlausibleCn: boolean): void => {
+    const cleaned = normalizeEmployeeName(raw);
+    if (!cleaned || isPlaceholderEmployeeName(cleaned)) return;
+    if (requirePlausibleCn && !isPlausibleChineseName(cleaned)) return;
+    if (!distinct.includes(cleaned)) {
+      distinct.push(cleaned);
+    }
+  };
+
+  for (const hn of headerDirectNames) {
+    addCandidate(hn, false);
+  }
+
+  const sheet1Name = (workbook.worksheets[0]?.name ?? '').trim();
+  if (sheet1Name && !GENERIC_SHEET_NAMES.has(sheet1Name.toLowerCase())) {
+    const cleanedTab = sheet1Name.split(/[-_]/)[0].trim();
+    addCandidate(cleanedTab, true);
+  }
+
+  for (const ws of workbook.worksheets.slice(1)) {
+    const fromA1 = extractNameFromCellText(getCellText(ws.getCell('A1')));
+    if (fromA1) {
+      addCandidate(fromA1, false);
+    }
+    const prefix = ws.name.split(/[-_]/)[0]?.trim() ?? '';
+    addCandidate(prefix, true);
+  }
+
+  const strictFilenameMatch = parseStrictBatchFilename(filename);
+  if (strictFilenameMatch?.employeeName) {
+    addCandidate(strictFilenameMatch.employeeName, true);
+  }
+
+  return distinct;
+}
+
 function extractNameFallback(workbook: ExcelJS.Workbook, filename: string): string {
-  // 1. Sheet 1 tab name (if not generic like "Sheet1" or "模板")
+  // 1. Sheet 1 tab name (only if plausible employee name, never month labels like "7月考评")
   const sheet1Name = (workbook.worksheets[0]?.name ?? '').trim();
   if (sheet1Name && !GENERIC_SHEET_NAMES.has(sheet1Name.toLowerCase())) {
     const cleanedTab = sheet1Name.split(/[-_]/)[0].trim();
     if (isPlausibleChineseName(cleanedTab)) {
       return cleanedTab;
     }
-    if (!/^sheet\s*\d*$/i.test(sheet1Name) && cleanedTab.length >= 2 && cleanedTab.length <= 8) {
-      return cleanedTab;
-    }
   }
 
-  // 1b. Strict batch filename pattern (e.g. "2026年陈实-7月.xlsx", "2026-陈实-7月.xlsx", "陈实-07.xlsx")
+  // 2. Secondary sheets A1 or tab name prefix (e.g. "张某-项目情况表")
+  for (const ws of workbook.worksheets.slice(1)) {
+    const fromA1 = extractNameFromCellText(getCellText(ws.getCell('A1')));
+    if (fromA1) return fromA1;
+    const prefix = ws.name.split(/[-_]/)[0]?.trim() ?? '';
+    if (isPlausibleChineseName(prefix)) return prefix;
+  }
+
+  // 3a. Strict batch filename pattern (e.g. "2026年张某-7月.xlsx", "2026-张某-7月.xlsx", "张某-07.xlsx")
   const strictBatch = parseStrictBatchFilename(filename);
   if (strictBatch?.employeeName) {
     return strictBatch.employeeName;
   }
 
-  // 2. Filename pattern e.g. "传感与仪器中心-陈实-1月.xlsx", "2026_陈实_07.xlsx", or "2026年陈实7月考评表.xlsx"
+  // 3b. Filename pattern e.g. "传感与仪器中心-张某-1月.xlsx", "2026_张某_07.xlsx", or "2026年张某7月考评表.xlsx"
   const base = (filename.split(/[\\/]/).pop() ?? filename).replace(/\.xlsx?$/i, '');
   const hyphenMatches = base.matchAll(
     /(?:^|[-－—_\s]|20\d{2}年)([\u4e00-\u9fa5]{2,4})(?=[-－—_.\s\d]|月|$)/g
@@ -519,39 +865,56 @@ function extractNameFallback(workbook: ExcelJS.Workbook, filename: string): stri
     return leadingCn[1];
   }
 
-  // 3. Secondary sheets A1 or tab name prefix (e.g. "陈实-项目情况表")
-  for (const ws of workbook.worksheets.slice(1)) {
-    const fromA1 = extractNameFromCellText(getCellText(ws.getCell('A1')));
-    if (fromA1) return fromA1;
-    const prefix = ws.name.split(/[-_]/)[0]?.trim() ?? '';
-    if (isPlausibleChineseName(prefix)) return prefix;
-  }
-
   return '未知姓名';
 }
 
+function parseTrustedTabPeriod(tabName: string): { year: number | null; month: number | null } {
+  const trimmed = tabName.replace(/\u3000/g, ' ').trim();
+  if (!trimmed) return { year: null, month: null };
+  if (GENERIC_SHEET_NAMES.has(trimmed.toLowerCase())) return { year: null, month: null };
+  if (/^(?:sheet|工作表)\s*\d*$/i.test(trimmed)) return { year: null, month: null };
+
+  const periodMatches = extractPeriodMatchesFromCell(trimmed, 'TAB');
+  if (periodMatches.length > 0) {
+    const best =
+      periodMatches.find((m) => m.kind === 'range') ??
+      periodMatches.find((m) => m.kind === 'single') ??
+      periodMatches[0];
+    return { year: best.year, month: best.month };
+  }
+
+  const enMonth = trimmed.match(/(?:monthly|month)[-_]?(1[0-2]|0[1-9]|[1-9])(?=\D|$)/i);
+  const yearMatch = trimmed.match(/(?<!\d)(20\d{2})(?!\d)/);
+  return {
+    year: yearMatch ? Number(yearMatch[1]) : null,
+    month: enMonth ? Number(enMonth[1]) : null,
+  };
+}
+
 /**
- * Strip the built-in template category title header at the top of B3:B10 / B13:B20
- * (e.g. "1.\t纵向项目执行\n", "6.实验室和平台运维\n", "8.\t其他\n").
+ * Compute the UTF-16 end offset of the built-in template category title header
+ * at the top of B3:B10 / B13:B20 (e.g. "1.\t纵向项目执行\n", "6.实验室和平台运维\n").
  */
-function stripCategoryHeader(rawCellText: string, categoryId: ITEICategoryId): string {
-  if (!rawCellText) return '';
+function findCategoryHeaderEndOffset(rawCellText: string, categoryId: ITEICategoryId): number {
+  if (!rawCellText) return 0;
   const catDef = ITEI_CATEGORY_MAP[categoryId];
   const specificHeaderRe = new RegExp(
     `^\\s*(?:[（(]?\\s*${categoryId}\\s*[)）]?\\s*[.、:：\\t ]*)?${escapeRegExp(catDef.name)}[：:\\t ]*(?:\\n|$)`
   );
-  if (specificHeaderRe.test(rawCellText)) {
-    return rawCellText.replace(specificHeaderRe, '');
+  const specificMatch = rawCellText.match(specificHeaderRe);
+  if (specificMatch) {
+    return specificMatch[0].length;
   }
   for (const cat of ITEI_CATEGORIES) {
     const anyHeaderRe = new RegExp(
       `^\\s*(?:[（(]?\\s*[1-8]\\s*[)）]?\\s*[.、:：\\t ]*)${escapeRegExp(cat.name)}[：:\\t ]*(?:\\n|$)`
     );
-    if (anyHeaderRe.test(rawCellText)) {
-      return rawCellText.replace(anyHeaderRe, '');
+    const anyMatch = rawCellText.match(anyHeaderRe);
+    if (anyMatch) {
+      return anyMatch[0].length;
     }
   }
-  return rawCellText;
+  return 0;
 }
 
 function hasTrailingWorkdayMarker(line: string): boolean {
@@ -567,96 +930,220 @@ function hasTrailingWorkdayMarker(line: string): boolean {
   return Number.isFinite(val) && val >= 0 && val <= 31;
 }
 
+interface LocatedRawSegment {
+  rawStart: number;
+  rawEnd: number;
+  rawText: string;
+}
+
+function isSpaceChar(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\u3000';
+}
+
+function trimSliceBounds(
+  text: string,
+  start: number,
+  end: number
+): { start: number; end: number } | null {
+  let s = start;
+  let e = end;
+  while (s < e && isSpaceChar(text[s])) s += 1;
+  while (e > s && isSpaceChar(text[e - 1])) e -= 1;
+  return s < e ? { start: s, end: e } : null;
+}
+
 /**
- * Split cell B body text into raw item segments:
- * - Splits cleanly on numbered items (1)/(2), （1）/（2）, 1./2. at line starts (or inline after ；/。)
+ * Split uncleaned LF-normalized cell B string into located raw item segments with exact
+ * half-open UTF-16 ranges `[rawStart, rawEnd)` into `rawCellText`:
+ * - Skips template category header without mutating `rawCellText`
+ * - Splits cleanly on numbered items (1)/(2), （1）/（2）, 1./2. at line starts (or inline after ；/。/-X)
  * - Preserves multi-line single numbered items (e.g. M02 B5 7-line single "(1)" block)
- * - Splits unnumbered lines when each line is a distinct item while keeping open colon lists together
+ * - Preserves distinct monotonically advancing `[rawStart, rawEnd)` for duplicate identical items
  */
-function splitCellIntoRawSegments(bodyText: string): string[] {
-  const trimmed = bodyText.replace(/\u3000/g, ' ').trim();
-  if (!trimmed) return [];
+function splitCellIntoLocatedSegments(
+  rawCellText: string,
+  categoryId: ITEICategoryId
+): LocatedRawSegment[] {
+  const bodyOffset = findCategoryHeaderEndOffset(rawCellText, categoryId);
+  const bodyBounds = trimSliceBounds(rawCellText, bodyOffset, rawCellText.length);
+  if (!bodyBounds) return [];
 
-  const normalized = trimmed
-    .replace(/([;；。])\s*(?=(?:[（(]\s*\d{1,2}\s*[)）]|[①②③④⑤⑥⑦⑧⑨⑩]))/g, '$1\n')
-    .replace(
-      /(-\s*\d+(?:\.\d+)?\s*(?:天|工作日)?)\s+(?=(?:[（(]\s*\d{1,2}\s*[)）]|[①②③④⑤⑥⑦⑧⑨⑩]))/g,
-      '$1\n'
-    );
+  // 1. Collect physical non-empty lines with exact [start, end) in rawCellText
+  const physicalLines: Array<{ start: number; end: number }> = [];
+  let cursor = bodyBounds.start;
+  while (cursor < bodyBounds.end) {
+    const nlIdx = rawCellText.indexOf('\n', cursor);
+    const rawLineEnd = nlIdx === -1 || nlIdx > bodyBounds.end ? bodyBounds.end : nlIdx;
+    const trimmed = trimSliceBounds(rawCellText, cursor, rawLineEnd);
+    if (trimmed) {
+      physicalLines.push(trimmed);
+    }
+    if (nlIdx === -1 || nlIdx >= bodyBounds.end) break;
+    cursor = nlIdx + 1;
+  }
 
-  const nonEmptyLines = normalized
-    .split('\n')
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0);
+  if (physicalLines.length === 0) return [];
 
-  if (nonEmptyLines.length === 0) return [];
+  // 2. Sub-split inline numbered items within each physical line while preserving exact offsets
+  const inlineAfterPunctRe =
+    /([;；。])[\s\u3000]*(?=(?:[（(][\s\u3000]*\d{1,2}[\s\u3000]*[)）]|[①②③④⑤⑥⑦⑧⑨⑩]))/g;
+  const inlineAfterDaysRe =
+    /([-\u2212—–－][\s\u3000]*\d+(?:\.\d+)?[\s\u3000]*(?:天|工作日)?)[\s\u3000]+(?=(?:[（(][\s\u3000]*\d{1,2}[\s\u3000]*[)）]|[①②③④⑤⑥⑦⑧⑨⑩]))/g;
 
-  const hasNumberedLine = nonEmptyLines.some((l) => LINE_NUMBER_PREFIX_RE.test(l));
-
-  if (hasNumberedLine) {
-    const segments: string[] = [];
-    for (const line of nonEmptyLines) {
-      if (LINE_NUMBER_PREFIX_RE.test(line) || segments.length === 0) {
-        segments.push(line);
-      } else {
-        segments[segments.length - 1] = `${segments[segments.length - 1]}\n${line}`;
+  const pieces: Array<{ start: number; end: number; normalizedText: string }> = [];
+  for (const pl of physicalLines) {
+    const slice = rawCellText.slice(pl.start, pl.end);
+    const cuts = new Set<number>([0, slice.length]);
+    for (const m of Array.from(slice.matchAll(inlineAfterPunctRe))) {
+      if (m.index !== undefined) {
+        cuts.add(m.index + m[1].length);
       }
     }
-    return segments;
-  }
-
-  if (nonEmptyLines.length === 1) {
-    const single = nonEmptyLines[0];
-    const semiParts = single
-      .split(/[；;]/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (
-      semiParts.length > 1 &&
-      semiParts.every((p) => /^[【\[]/.test(p) || hasTrailingWorkdayMarker(p))
-    ) {
-      return semiParts;
+    for (const m of Array.from(slice.matchAll(inlineAfterDaysRe))) {
+      if (m.index !== undefined) {
+        cuts.add(m.index + m[1].length);
+      }
     }
-    return [single];
+    const sortedCuts = Array.from(cuts).sort((a, b) => a - b);
+    for (let i = 0; i < sortedCuts.length - 1; i += 1) {
+      const pieceBounds = trimSliceBounds(
+        rawCellText,
+        pl.start + sortedCuts[i],
+        pl.start + sortedCuts[i + 1]
+      );
+      if (pieceBounds) {
+        pieces.push({
+          start: pieceBounds.start,
+          end: pieceBounds.end,
+          normalizedText: rawCellText
+            .slice(pieceBounds.start, pieceBounds.end)
+            .replace(/\u3000/g, ' '),
+        });
+      }
+    }
   }
 
-  const segments: string[] = [];
-  let inOpenColonBlock = false;
+  if (pieces.length === 0) return [];
 
-  for (const line of nonEmptyLines) {
-    const startsExplicitItem = /^(?:[【\[]|[-•·*]\s+)/.test(line);
-    if (segments.length === 0 || startsExplicitItem || !inOpenColonBlock) {
-      segments.push(line);
-      inOpenColonBlock = /[：:]$/.test(line) && !hasTrailingWorkdayMarker(line);
+  const hasNumberedLine = pieces.some((p) => LINE_NUMBER_PREFIX_RE.test(p.normalizedText));
+
+  if (hasNumberedLine) {
+    const groups: Array<{ start: number; end: number }> = [];
+    for (const p of pieces) {
+      if (LINE_NUMBER_PREFIX_RE.test(p.normalizedText) || groups.length === 0) {
+        groups.push({ start: p.start, end: p.end });
+      } else {
+        groups[groups.length - 1].end = p.end;
+      }
+    }
+    return groups.map((g) => ({
+      rawStart: g.start,
+      rawEnd: g.end,
+      rawText: rawCellText.slice(g.start, g.end),
+    }));
+  }
+
+  if (pieces.length === 1) {
+    const p0 = pieces[0];
+    const semiCandidates: Array<{ start: number; end: number; normalizedText: string }> = [];
+    let segStart = p0.start;
+    for (let idx = p0.start; idx < p0.end; idx += 1) {
+      const ch = rawCellText[idx];
+      if (ch === '；' || ch === ';') {
+        const b = trimSliceBounds(rawCellText, segStart, idx);
+        if (b) {
+          semiCandidates.push({
+            start: b.start,
+            end: b.end,
+            normalizedText: rawCellText.slice(b.start, b.end).replace(/\u3000/g, ' '),
+          });
+        }
+        segStart = idx + 1;
+      }
+    }
+    const tailBounds = trimSliceBounds(rawCellText, segStart, p0.end);
+    if (tailBounds) {
+      semiCandidates.push({
+        start: tailBounds.start,
+        end: tailBounds.end,
+        normalizedText: rawCellText
+          .slice(tailBounds.start, tailBounds.end)
+          .replace(/\u3000/g, ' '),
+      });
+    }
+
+    if (
+      semiCandidates.length > 1 &&
+      semiCandidates.every(
+        (cand) => /^[【\[]/.test(cand.normalizedText) || hasTrailingWorkdayMarker(cand.normalizedText)
+      )
+    ) {
+      return semiCandidates.map((cand) => ({
+        rawStart: cand.start,
+        rawEnd: cand.end,
+        rawText: rawCellText.slice(cand.start, cand.end),
+      }));
+    }
+
+    return [
+      {
+        rawStart: p0.start,
+        rawEnd: p0.end,
+        rawText: rawCellText.slice(p0.start, p0.end),
+      },
+    ];
+  }
+
+  const groups: Array<{ start: number; end: number }> = [];
+  let inOpenColonBlock = false;
+  for (const p of pieces) {
+    const startsExplicitItem = /^(?:[【\[]|[-•·*]\s+)/.test(p.normalizedText);
+    if (groups.length === 0 || startsExplicitItem || !inOpenColonBlock) {
+      groups.push({ start: p.start, end: p.end });
+      inOpenColonBlock = /[：:]$/.test(p.normalizedText) && !hasTrailingWorkdayMarker(p.normalizedText);
     } else {
-      segments[segments.length - 1] = `${segments[segments.length - 1]}\n${line}`;
-      if (hasTrailingWorkdayMarker(line) || /[。；;]$/.test(line)) {
+      groups[groups.length - 1].end = p.end;
+      if (hasTrailingWorkdayMarker(p.normalizedText) || /[。；;]$/.test(p.normalizedText)) {
         inOpenColonBlock = false;
       }
     }
   }
 
-  return segments;
+  return groups.map((g) => ({
+    rawStart: g.start,
+    rawEnd: g.end,
+    rawText: rawCellText.slice(g.start, g.end),
+  }));
 }
 
 /**
- * Strip leading item numbering and extract trailing workdays (- 3, -3.5, —2, - 2天, （3天）).
+ * Strip leading item numbering and extract trailing workdays (- 3, -3.5, —2, - 2天, （3天）)
+ * using exact decimal-to-CentiDays integer conversion.
  */
 function parseWorkdaysAndCleanText(rawSegment: string): {
   cleanedText: string;
+  itemizedCentiDays: CentiDays | null;
   itemizedDays: number | null;
+  rawItemizedText: string | null;
+  invalidItemizedText?: string;
 } {
   let work = rawSegment.replace(LINE_NUMBER_PREFIX_RE, '').trim();
-  let itemizedDays: number | null = null;
+  let itemizedCentiDays: CentiDays | null = null;
+  let rawItemizedText: string | null = null;
+  let invalidItemizedText: string | undefined;
 
-  // 1. Check trailing parenthesized days: "（3天）", "(2.5天)"
+  // 1. Check trailing parenthesized days: "（3天）", "(2.5天)", "（-2天）"
   const parenMatch = work.match(
-    /\s*[（(]\s*(\d+(?:\.\d+)?)\s*(?:天|工作日|日|d|days?)\s*[)）]\s*[;；,\s]*$/i
+    /\s*[（(]\s*([-－\u2212]?\s*\d+(?:\.\d+)?)\s*(?:天|工作日|日|d|days?)\s*[)）]\s*[;；,\s]*$/i
   );
   if (parenMatch && parenMatch.index !== undefined) {
-    const val = Number(parenMatch[1]);
-    if (Number.isFinite(val) && val >= 0 && val <= 31) {
-      itemizedDays = val;
+    const parsed = parseNonNegativeDecimalToCentiDays(parenMatch[1]);
+    if (!parsed.isInvalid && parsed.centiDays !== null && parsed.centiDays <= MAX_CATEGORY_CELL_CENTI_DAYS) {
+      itemizedCentiDays = parsed.centiDays;
+      rawItemizedText = parenMatch[0].trim();
+      work = work.slice(0, parenMatch.index);
+    } else {
+      invalidItemizedText = parenMatch[0].trim();
       work = work.slice(0, parenMatch.index);
     }
   } else {
@@ -668,12 +1155,25 @@ function parseWorkdaysAndCleanText(rawSegment: string): {
       const fullMatch = dashMatch[0];
       const dashOffsetInMatch = fullMatch.indexOf(dashMatch[1]);
       const absDashIndex = dashMatch.index + dashOffsetInMatch;
+      const beforeDashSlice = work.slice(0, absDashIndex);
       const charBeforeDash = absDashIndex > 0 ? work[absDashIndex - 1] : '';
+      const hasDoubleNegativeSign = /[-—–－\u2212]\s*$/.test(beforeDashSlice);
       const hasUnit = Boolean(dashMatch[3]);
-      if (!/\d/.test(charBeforeDash) || hasUnit) {
-        const val = Number(dashMatch[2]);
-        if (Number.isFinite(val) && val >= 0 && val <= 31) {
-          itemizedDays = val;
+      if (hasDoubleNegativeSign) {
+        invalidItemizedText = `-${fullMatch.trim()}`;
+        work = beforeDashSlice.replace(/[-—–－\u2212]\s*$/, '');
+      } else if (!/\d/.test(charBeforeDash) || hasUnit) {
+        const parsed = parseNonNegativeDecimalToCentiDays(dashMatch[2]);
+        if (
+          !parsed.isInvalid &&
+          parsed.centiDays !== null &&
+          parsed.centiDays <= MAX_CATEGORY_CELL_CENTI_DAYS
+        ) {
+          itemizedCentiDays = parsed.centiDays;
+          rawItemizedText = fullMatch.trim();
+          work = work.slice(0, dashMatch.index);
+        } else if (hasUnit) {
+          invalidItemizedText = fullMatch.trim();
           work = work.slice(0, dashMatch.index);
         }
       }
@@ -681,7 +1181,14 @@ function parseWorkdaysAndCleanText(rawSegment: string): {
   }
 
   const cleanedText = work.replace(/[;；\s]+$/g, '').trim();
-  return { cleanedText, itemizedDays };
+  const itemizedDays = itemizedCentiDays !== null ? centiToDays(itemizedCentiDays) : null;
+  return {
+    cleanedText,
+    itemizedCentiDays,
+    itemizedDays,
+    rawItemizedText,
+    ...(invalidItemizedText ? { invalidItemizedText } : {}),
+  };
 }
 
 /**
@@ -734,19 +1241,67 @@ function extractTitleHint(cleanedText: string): string | undefined {
   return undefined;
 }
 
+function countCharMatches(str: string, re: RegExp): number {
+  const m = str.match(re);
+  return m ? m.length : 0;
+}
+
+function hasExplicitTruncationSign(compact: string): boolean {
+  if (compact.length === 1) return true;
+  if (countCharMatches(compact, /[（(]/g) > countCharMatches(compact, /[）)]/g)) return true;
+  if (countCharMatches(compact, /【/g) > countCharMatches(compact, /】/g)) return true;
+  if (countCharMatches(compact, /\[/g) > countCharMatches(compact, /\]/g)) return true;
+  if (countCharMatches(compact, /《/g) > countCharMatches(compact, /》/g)) return true;
+  if (countCharMatches(compact, /“/g) > countCharMatches(compact, /”/g)) return true;
+  if (/(?:[：:、，,/—–\-~…]|\.{2,})$/.test(compact)) return true;
+  if (
+    compact.length <= 10 &&
+    /(?:的|地|得|及|与|和|或|对|于|向|按|由|为|在|从|关于|针对|面向|围绕|以及|及其|基于|依托)$/.test(
+      compact
+    )
+  ) {
+    return true;
+  }
+  if (compact.length <= 6 && /级$/.test(compact) && !COMPLETE_JI_SUFFIX_RE.test(compact)) {
+    return true;
+  }
+  return false;
+}
+
+function isCompleteBusinessPhrase(compact: string): boolean {
+  if (compact.length > 6) return true;
+  if (/[。；;\uff01!?？]/.test(compact)) return true;
+  if (BUSINESS_VERB_RE.test(compact)) return true;
+  if (compact.length >= 4 && BUSINESS_HEAD_NOUN_RE.test(compact)) return true;
+  return false;
+}
+
 /**
- * Detect truncated fragment items such as M07 B7 "(1) 原子级".
+ * Detect genuine truncated fragment items such as M07 B7 "(1) 原子级" while preserving
+ * standalone complete business phrases ("资料搜集", "文献查阅", "会议材料", "日常巡检", etc.).
  */
 function detectTruncatedFragment(
   cleanedText: string,
-  itemizedDays: number | null,
-  categoryCellDays: number
+  itemizedCentiDays: CentiDays | null,
+  categoryCellCentiDays: CentiDays
 ): boolean {
   const compact = cleanedText.replace(/\s+/g, '');
-  if (compact.length === 0 || compact.length > 6) return false;
-  if (/[。；;！!.]/.test(compact)) return false;
-  if (ACTION_VERB_RE.test(compact)) return false;
-  return categoryCellDays === 0 || itemizedDays === null;
+  if (compact.length === 0) return false;
+  if (itemizedCentiDays !== null && itemizedCentiDays > 0) return false;
+
+  if (hasExplicitTruncationSign(compact)) {
+    return categoryCellCentiDays === 0 || itemizedCentiDays === null;
+  }
+
+  if (categoryCellCentiDays > 0) {
+    return false;
+  }
+
+  if (isCompleteBusinessPhrase(compact)) {
+    return false;
+  }
+
+  return itemizedCentiDays === null;
 }
 
 /**
@@ -771,12 +1326,12 @@ function parseSheet2Projects(
   const s2Period = parsePeriodFromText(r1Combined);
   if (s2Period.year !== null && s2Period.year < reportYear) {
     anomalies.push({
-      id: `M${pad2(month)}-STALE_SHEET2_DATE-Sheet2!B1`,
+      id: `${monthTagPrefix(month)}-STALE_SHEET2_DATE-Sheet2!B1`,
       type: 'STALE_SHEET2_DATE',
       severity: 'info',
       month,
       cellRef: 'Sheet2!B1',
-      message: `${month}月附表“${sheet2.name}”首行残留上年度日期（${s2Period.matchedPeriodText}）`,
+      message: `${monthHumanLabel(month)}附表“${sheet2.name}”首行残留上年度日期（${s2Period.matchedPeriodText}）`,
     });
   }
 
@@ -815,12 +1370,12 @@ function parseSheet2Projects(
       ) {
         brokenBannerReported = true;
         anomalies.push({
-          id: `M${pad2(month)}-BROKEN_SHEET2_BANNER-Sheet2!A${r}`,
+          id: `${monthTagPrefix(month)}-BROKEN_SHEET2_BANNER-Sheet2!A${r}`,
           type: 'BROKEN_SHEET2_BANNER',
           severity: 'warning',
           month,
           cellRef: `Sheet2!A${r}`,
-          message: `${month}月附表“${sheet2.name}”第${r}行“${colA || colBCompact}”横幅错位覆盖表头，已按动态锚点容错解析`,
+          message: `${monthHumanLabel(month)}附表“${sheet2.name}”第${r}行“${colA || colBCompact}”横幅错位覆盖表头，已按动态锚点容错解析`,
         });
       }
       continue;
@@ -913,6 +1468,33 @@ function parseSheet3Ip(sheet3: ExcelJS.Worksheet | undefined, month: number): Sh
   return rows;
 }
 
+function buildSlotDiscrepancyNote(params: {
+  boundMonth: number;
+  inferredSheetMonth: number | null;
+  inferredFilenameMonth: number | null;
+  rawPeriodText?: string;
+}): string | undefined {
+  const { boundMonth, inferredSheetMonth, inferredFilenameMonth, rawPeriodText } = params;
+  const sheetDiffers = inferredSheetMonth !== null && inferredSheetMonth !== boundMonth;
+  const filenameDiffers = inferredFilenameMonth !== null && inferredFilenameMonth !== boundMonth;
+  if (!sheetDiffers && !filenameDiffers) {
+    return undefined;
+  }
+
+  const originParts: string[] = [];
+  if (sheetDiffers) {
+    const cleanPeriod = (rawPeriodText ?? '').replace(/\s+/g, ' ').trim();
+    if (cleanPeriod && cleanPeriod !== `${inferredSheetMonth}月`) {
+      originParts.push(`原表周期为“${cleanPeriod}”（${inferredSheetMonth}月）`);
+    } else {
+      originParts.push(`原表周期为${inferredSheetMonth}月`);
+    }
+  }
+  if (filenameDiffers) {
+    originParts.push(`文件名为${inferredFilenameMonth}月`);
+  }
+  return `${originParts.join('、')}，实际绑定为${boundMonth}月（原因：人工指定 ${boundMonth} 月）`;
+}
 function toArrayBuffer(buffer: ArrayBuffer | Uint8Array): ArrayBuffer {
   if (buffer instanceof Uint8Array) {
     return buffer.buffer.slice(
@@ -936,17 +1518,99 @@ export async function parseMonthlyWorkbook(
 
   const sheet1 = workbook.worksheets[0];
   if (!sheet1) {
-    throw new Error(`Workbook "${input.filename}" contains no worksheets.`);
+    throw new Error(`错误：工作簿“${input.filename}”不包含任何工作表`);
   }
 
   const anomalies: IngestionAnomaly[] = [];
+  const rawCellsByRef: Record<string, string> = {};
+  const HEADER_COLS = ['A', 'B', 'C', 'D', 'E'] as const;
+  const BODY_COLS = ['A', 'B', 'C'] as const;
 
-  // 1. Detect month (slot > sheet_period > filename > fallback) and yearHint independently (sheet_period > filename > fallback)
-  const a1Raw =
-    getCellText(sheet1.getCell('A1')) ||
-    getCellText(sheet1.getCell('B1')) ||
-    getCellText(sheet1.getCell('C1'));
-  const periodParsed = parsePeriodFromText(a1Raw);
+  for (let r = 1; r <= 2; r += 1) {
+    for (const col of HEADER_COLS) {
+      const ref = `${col}${r}`;
+      rawCellsByRef[ref] = getCellText(sheet1.getCell(ref));
+    }
+  }
+  for (let r = 3; r <= 11; r += 1) {
+    for (const col of BODY_COLS) {
+      const ref = `${col}${r}`;
+      rawCellsByRef[ref] = getCellText(sheet1.getCell(ref));
+    }
+  }
+  for (let r = 13; r <= 20; r += 1) {
+    for (const col of BODY_COLS) {
+      const ref = `${col}${r}`;
+      rawCellsByRef[ref] = getCellText(sheet1.getCell(ref));
+    }
+  }
+
+  // 1. Scan full A1:E2 without short-circuiting on first non-empty cell
+  const headerMatches: PeriodEvidenceMatch[] = [];
+  const headerDirectNames: string[] = [];
+  let explicitDepartment: string | undefined;
+  let titlePrefixDepartment: string | undefined;
+  let primaryHeaderText = '';
+  const seenMasterAddresses = new Set<string>();
+
+  for (let r = 1; r <= 2; r += 1) {
+    for (let cIdx = 0; cIdx < HEADER_COLS.length; cIdx += 1) {
+      const ref = `${HEADER_COLS[cIdx]}${r}`;
+      const cell = sheet1.getCell(ref);
+      const masterAddr = (cell as unknown as { master?: { address?: string } }).master?.address ?? ref;
+      if (seenMasterAddresses.has(masterAddr)) continue;
+      seenMasterAddresses.add(masterAddr);
+
+      const cellText = getCellText(cell);
+      if (!cellText.trim()) continue;
+      if (!primaryHeaderText && r === 1) {
+        primaryHeaderText = cellText.replace(/\u3000/g, ' ').trim();
+      }
+      headerMatches.push(...extractPeriodMatchesFromCell(cellText, ref));
+      const directNameInCell = extractNameFromCellText(cellText);
+      if (directNameInCell && !headerDirectNames.includes(directNameInCell)) {
+        headerDirectNames.push(directNameInCell);
+      }
+      if (!explicitDepartment) {
+        explicitDepartment = extractExplicitDepartmentFromCellText(cellText);
+      }
+      if (!titlePrefixDepartment) {
+        titlePrefixDepartment = extractTitlePrefixDepartment(cellText);
+      }
+    }
+  }
+  const detectedDepartment = explicitDepartment ?? titlePrefixDepartment;
+
+  const headerMonthMatches = headerMatches.filter((m) => m.month !== null);
+  const headerYearMatches = headerMatches.filter((m) => m.year !== null);
+  const distinctHeaderMonths = new Set(headerMonthMatches.map((m) => m.month!));
+  const distinctHeaderYears = Array.from(new Set(headerYearMatches.map((m) => m.year!))).sort(
+    (a, b) => a - b
+  );
+  const hasConflictingHeaderYears = distinctHeaderYears.length >= 2;
+  const hasConflictingSheetPeriod =
+    distinctHeaderMonths.size >= 2 || hasConflictingHeaderYears;
+
+  const bestHeaderPeriod = hasConflictingSheetPeriod
+    ? null
+    : (headerMonthMatches.find((m) => m.kind === 'range') ??
+      headerMonthMatches.find((m) => m.kind === 'single') ??
+      headerMatches.find((m) => m.kind === 'year_only') ??
+      null);
+
+  // Auxiliary trusted worksheet tab labels (months can assist month inference; auxiliary years remain non-blocking hints per §4.1)
+  let auxMonth: number | null = null;
+  let auxYear: number | null = null;
+  for (const ws of workbook.worksheets) {
+    const tabPeriod = parseTrustedTabPeriod(ws.name);
+    if (auxMonth === null && tabPeriod.month !== null) {
+      auxMonth = tabPeriod.month;
+    }
+    if (auxYear === null && tabPeriod.year !== null) {
+      auxYear = tabPeriod.year;
+    }
+  }
+
   const fnParsed = parseMonthYearFromFilename(input.filename);
 
   const hasValidTargetMonth =
@@ -955,26 +1619,19 @@ export async function parseMonthlyWorkbook(
     input.targetMonth >= 1 &&
     input.targetMonth <= 12;
 
-  let month: number;
-  let monthSource: MonthInferenceSource;
-  if (hasValidTargetMonth) {
-    month = input.targetMonth!;
-    monthSource = 'slot';
-  } else if (periodParsed.month !== null) {
-    month = periodParsed.month;
-    monthSource = 'sheet_period';
-  } else if (fnParsed.month !== null) {
-    month = fnParsed.month;
-    monthSource = 'filename';
-  } else {
-    month = 1;
-    monthSource = 'fallback';
-  }
-
   let yearHint: number;
   let yearSource: YearInferenceSource;
-  if (periodParsed.year !== null) {
-    yearHint = periodParsed.year;
+  const headerYearMatch = hasConflictingHeaderYears
+    ? null
+    : (headerMonthMatches.find((m) => m.kind === 'range' && m.year !== null) ??
+      headerMonthMatches.find((m) => m.kind === 'single' && m.year !== null) ??
+      headerMatches.find((m) => m.year !== null) ??
+      null);
+  if (hasConflictingHeaderYears) {
+    yearHint = distinctHeaderYears[0];
+    yearSource = 'sheet_period';
+  } else if (headerYearMatch && headerYearMatch.year !== null) {
+    yearHint = headerYearMatch.year;
     yearSource = 'sheet_period';
   } else if (fnParsed.year !== null) {
     yearHint = fnParsed.year;
@@ -984,71 +1641,276 @@ export async function parseMonthlyWorkbook(
     yearSource = 'fallback';
   }
 
+  // Secondary sheet header period fallback (only when non-stale and unambiguous)
+  if (auxMonth === null && workbook.worksheets.length > 1) {
+    const secWs =
+      workbook.worksheets.find((ws, idx) => idx > 0 && ws.name.includes('项目')) ??
+      workbook.worksheets[1];
+    if (secWs) {
+      const secMatches: PeriodEvidenceMatch[] = [];
+      const secSeen = new Set<string>();
+      for (let cIdx = 0; cIdx < HEADER_COLS.length; cIdx += 1) {
+        const ref = `${HEADER_COLS[cIdx]}1`;
+        const cell = secWs.getCell(ref);
+        const masterAddr =
+          (cell as unknown as { master?: { address?: string } }).master?.address ?? ref;
+        if (secSeen.has(masterAddr)) continue;
+        secSeen.add(masterAddr);
+        secMatches.push(...extractPeriodMatchesFromCell(getCellText(cell), ref));
+      }
+      const secMonthMatches = secMatches.filter(
+        (m) => m.month !== null && (m.year === null || m.year >= yearHint)
+      );
+      const secDistinctMonths = new Set(secMonthMatches.map((m) => m.month!));
+      if (secDistinctMonths.size === 1) {
+        auxMonth = Array.from(secDistinctMonths)[0];
+      }
+    }
+  }
+
+  const inferredSheetMonth: number | null = hasConflictingSheetPeriod
+    ? null
+    : ((bestHeaderPeriod?.month ?? null) ?? auxMonth);
+  const inferredFilenameMonth: number | null = fnParsed.month;
+
+  let month: number;
+  let monthSource: MonthInferenceSource;
+  let isMonthUnassigned = false;
+  if (hasValidTargetMonth) {
+    month = input.targetMonth!;
+    monthSource = 'slot';
+    isMonthUnassigned = false;
+  } else if (hasConflictingSheetPeriod) {
+    month = 0;
+    monthSource = 'unassigned';
+    isMonthUnassigned = true;
+  } else if (bestHeaderPeriod && bestHeaderPeriod.month !== null) {
+    month = bestHeaderPeriod.month;
+    monthSource = 'sheet_period';
+    isMonthUnassigned = false;
+  } else if (auxMonth !== null) {
+    month = auxMonth;
+    monthSource = 'sheet_aux';
+    isMonthUnassigned = false;
+  } else if (fnParsed.month !== null) {
+    month = fnParsed.month;
+    monthSource = 'filename';
+    isMonthUnassigned = false;
+  } else {
+    month = 0;
+    monthSource = 'unassigned';
+    isMonthUnassigned = true;
+  }
+
   const hasExplicitYear = yearSource !== 'fallback';
   const periodText =
-    periodParsed.matchedPeriodText ||
-    a1Raw.replace(/\u3000/g, ' ').trim() ||
-    (hasExplicitYear ? `${yearHint}年${month}月` : `${month}月`);
+    (bestHeaderPeriod?.matchedPeriodText ?? '') ||
+    primaryHeaderText ||
+    (isConfirmedMonth(month)
+      ? hasExplicitYear
+        ? `${yearHint}年${month}月`
+        : `${month}月`
+      : hasExplicitYear
+        ? `${yearHint}年（月份待指派）`
+        : '月份待指派');
 
-  // 2. Detect employeeName from A2 with Sheet1 tab & filename fallback
-  const a2Raw = getCellText(sheet1.getCell('A2'));
-  const directName = extractNameFromCellText(a2Raw);
+  let slotDiscrepancyNote: string | undefined;
+  if (hasValidTargetMonth) {
+    if (hasConflictingSheetPeriod) {
+      const conflictDesc = headerMonthMatches.map((m) => m.matchedPeriodText).join(' / ');
+      const fnSuffix =
+        inferredFilenameMonth !== null && inferredFilenameMonth !== month
+          ? `、文件名为${inferredFilenameMonth}月`
+          : '';
+      slotDiscrepancyNote = `原表周期存在冲突（${conflictDesc}）${fnSuffix}，实际绑定为${month}月（原因：人工指定 ${month} 月）`;
+    } else {
+      slotDiscrepancyNote = buildSlotDiscrepancyNote({
+        boundMonth: month,
+        inferredSheetMonth,
+        inferredFilenameMonth,
+        rawPeriodText: bestHeaderPeriod?.matchedPeriodText || primaryHeaderText,
+      });
+    }
+    if (slotDiscrepancyNote) {
+      anomalies.push({
+        id: `${monthTagPrefix(month)}-MONTH_SLOT_DISCREPANCY-A1`,
+        type: 'MONTH_SLOT_DISCREPANCY',
+        severity: 'info',
+        month,
+        cellRef: 'A1',
+        message: slotDiscrepancyNote,
+      });
+    }
+  } else if (hasConflictingSheetPeriod) {
+    const conflictDesc = headerMonthMatches.map((m) => `${m.cellRef}:${m.matchedPeriodText}`).join('、');
+    anomalies.push({
+      id: 'UNASSIGNED-CONFLICTING_SHEET_PERIOD-A1',
+      type: 'CONFLICTING_SHEET_PERIOD',
+      severity: 'warning',
+      month: 0,
+      cellRef: 'A1',
+      message: `待指派月报“${input.filename}”表头存在互相冲突的考评周期（${conflictDesc}），请人工指派所属月份`,
+    });
+  } else if (isMonthUnassigned) {
+    anomalies.push({
+      id: 'UNASSIGNED-UNASSIGNED_MONTH-A1',
+      type: 'UNASSIGNED_MONTH',
+      severity: 'warning',
+      month: 0,
+      cellRef: 'A1',
+      message: `待指派月报“${input.filename}”无法从表头或文件名判定唯一月份，请人工指派所属月份`,
+    });
+  }
+
+  if (hasConflictingHeaderYears) {
+    const yearsDesc = distinctHeaderYears.map((y) => `${y}年`).join('、');
+    anomalies.push({
+      id: `${monthTagPrefix(month)}-CONFLICTING_HEADER_YEARS-A1`,
+      type: 'CONFLICTING_SHEET_PERIOD',
+      severity: 'error',
+      month,
+      cellRef: 'A1',
+      message: `错误：文件“${input.filename}”主表表头存在互相冲突的显式年度（${yearsDesc}），请核实年度后重新导入`,
+    });
+  } else if (auxYear !== null && auxYear !== yearHint) {
+    anomalies.push({
+      id: `${monthTagPrefix(month)}-AUX_SHEET_RESIDUAL_YEAR-TAB`,
+      type: 'MONTH_SLOT_DISCREPANCY',
+      severity: 'info',
+      month,
+      cellRef: 'A1',
+      message: `辅助工作表标签含残留年度 ${auxYear} 年提示，仅作参考，不覆盖当前年度口径`,
+    });
+  }
+
+  // 2. Detect employeeName across A1:E2 with Sheet1 tab & filename fallback, checking internal contradictions
+  const credibleNamesInFile = collectCredibleFileEmployeeNames(
+    headerDirectNames,
+    workbook,
+    input.filename
+  );
+  const directName = headerDirectNames[0] ?? null;
   let employeeName: string;
   if (directName) {
     employeeName = directName;
   } else {
     employeeName = extractNameFallback(workbook, input.filename);
+    if (credibleNamesInFile.length <= 1) {
+      anomalies.push({
+        id: `${monthTagPrefix(month)}-MISSING_EMPLOYEE_NAME-A2`,
+        type: 'MISSING_EMPLOYEE_NAME',
+        severity: 'info',
+        month,
+        cellRef: 'A2',
+        message: `${monthHumanLabel(month)} Sheet1!A2 未填写姓名，已自动回退识别为“${employeeName}”`,
+      });
+    }
+  }
+  if (credibleNamesInFile.length >= 2) {
     anomalies.push({
-      id: `M${pad2(month)}-MISSING_EMPLOYEE_NAME-A2`,
+      id: `${monthTagPrefix(month)}-CONFLICTING_EMPLOYEE_NAME-A2`,
       type: 'MISSING_EMPLOYEE_NAME',
-      severity: 'info',
+      severity: 'error',
       month,
       cellRef: 'A2',
-      message: `${month}月 Sheet1!A2 未填写姓名，已自动回退识别为“${employeeName}”`,
+      message: `错误：文件“${input.filename}”内检测到互相矛盾的人员姓名（${credibleNamesInFile.join('、')}），请核实归属后分开处理`,
     });
   }
 
   // 3. Parse R3:R10 (actual) across the 8 fixed ITEI_CATEGORIES
   const categoryActualDays = {} as Record<ITEICategoryId, number>;
   const categoryItemizedSumDays = {} as Record<ITEICategoryId, number | null>;
+  const categoryActualCentiDays = {} as Record<ITEICategoryId, CentiDays>;
+  const categoryItemizedSumCentiDays = {} as Record<ITEICategoryId, CentiDays | null>;
   const actualItems: RawWorkItem[] = [];
 
   for (const cat of ITEI_CATEGORIES) {
     const rowIdx = 2 + cat.id; // R3..R10
     const bRef = `B${rowIdx}`;
     const cRef = `C${rowIdx}`;
-    const rawB = getCellText(sheet1.getCell(bRef));
-    const cellDays = roundDays(getCellOptionalNumber(sheet1.getCell(cRef)) ?? 0);
+    const relatedPlanCellRef = `B${12 + cat.id}`;
+    const rawB = rawCellsByRef[bRef] ?? getCellText(sheet1.getCell(bRef));
+    const cParsed = parseWorkdayCellToCentiDays(
+      sheet1.getCell(cRef),
+      MAX_CATEGORY_CELL_CENTI_DAYS
+    );
+    if (cParsed.isInvalid) {
+      anomalies.push({
+        id: `${monthTagPrefix(month)}-INVALID_WORKDAY_VALUE-${cRef}`,
+        type: 'INVALID_WORKDAY_VALUE',
+        severity: 'error',
+        month,
+        categoryId: cat.id,
+        cellRef: cRef,
+        message: `错误：${monthHumanLabel(month)} ${cRef}（${cat.name}）工时数值“${cParsed.rawDisplay}”无效（须为 0 至 31 之间的非负数字）`,
+      });
+    }
+    const cellCentiDays: CentiDays = cParsed.centiDays ?? 0;
+    const cellDays = centiToDays(cellCentiDays);
+    categoryActualCentiDays[cat.id] = cellCentiDays;
     categoryActualDays[cat.id] = cellDays;
 
-    const strippedB = stripCategoryHeader(rawB, cat.id);
-    const segments = splitCellIntoRawSegments(strippedB);
+    const segments = splitCellIntoLocatedSegments(rawB, cat.id);
 
     if (segments.length === 0) {
+      categoryItemizedSumCentiDays[cat.id] = null;
       categoryItemizedSumDays[cat.id] = null;
-      if (cellDays > 0) {
+      if (cellCentiDays > 0) {
         anomalies.push({
-          id: `M${pad2(month)}-PHANTOM_HOURS-${bRef}`,
+          id: `${monthTagPrefix(month)}-PHANTOM_HOURS-${bRef}`,
           type: 'PHANTOM_HOURS',
           severity: 'warning',
           month,
           categoryId: cat.id,
           cellRef: bRef,
-          message: `${month}月 ${bRef}（${cat.name}）无工作内容文本，但 ${cRef} 填报了 ${cellDays} 天工时`,
+          message: `${monthHumanLabel(month)} ${bRef}（${cat.name}）无工作内容文本，但 ${cRef} 填报了 ${cellDays} 天工时`,
           cellDays,
           itemizedSumDays: 0,
           recommendedDays: cellDays,
+          cellCentiDays,
+          itemizedSumCentiDays: 0,
+          recommendedCentiDays: cellCentiDays,
         });
       }
       continue;
     }
 
     const catParsedItems: RawWorkItem[] = [];
-    segments.forEach((rawSeg, idx) => {
-      const spanId = `M${pad2(month)}#actual.cat${cat.id}.i${idx}`;
-      const { cleanedText, itemizedDays } = parseWorkdaysAndCleanText(rawSeg);
+    segments.forEach((seg, idx) => {
+      const spanId = buildSourceSpanId({
+        fileHash,
+        sheetName: sheet1.name,
+        confirmedMonth: month,
+        section: 'actual',
+        cellRef: bRef,
+        categoryId: cat.id,
+        itemIndex: idx,
+      });
+      const {
+        cleanedText,
+        itemizedCentiDays,
+        itemizedDays,
+        rawItemizedText,
+        invalidItemizedText,
+      } = parseWorkdaysAndCleanText(seg.rawText.replace(/\u3000/g, ' '));
+      if (invalidItemizedText) {
+        anomalies.push({
+          id: `${monthTagPrefix(month)}-INVALID_WORKDAY_VALUE-${bRef}-i${idx}`,
+          type: 'INVALID_WORKDAY_VALUE',
+          severity: 'error',
+          month,
+          categoryId: cat.id,
+          cellRef: bRef,
+          spanId,
+          message: `错误：${monthHumanLabel(month)} ${bRef}（${cat.name}）分项工时标记“${invalidItemizedText}”无效`,
+        });
+      }
       const extractedTitleHint = extractTitleHint(cleanedText);
-      const isTruncatedFragment = detectTruncatedFragment(cleanedText, itemizedDays, cellDays);
+      const isTruncatedFragment = detectTruncatedFragment(
+        cleanedText,
+        itemizedCentiDays,
+        cellCentiDays
+      );
 
       const item: RawWorkItem = {
         spanId,
@@ -1058,79 +1920,115 @@ export async function parseMonthlyWorkbook(
         section: 'actual',
         categoryId: cat.id,
         itemIndex: idx,
-        rawText: rawSeg,
+        rawText: seg.rawText,
         cleanedText,
         ...(extractedTitleHint ? { extractedTitleHint } : {}),
         itemizedDays,
         categoryCellDays: cellDays,
         isTruncatedFragment,
+        fileHash,
+        rawCellText: rawB,
+        rawStart: seg.rawStart,
+        rawEnd: seg.rawEnd,
+        rawItemizedText,
+        itemizedCentiDays,
+        categoryCellCentiDays: cellCentiDays,
+        relatedPlanCellRef,
       };
       catParsedItems.push(item);
       actualItems.push(item);
 
       if (isTruncatedFragment) {
         anomalies.push({
-          id: `M${pad2(month)}-TRUNCATED_FRAGMENT-${bRef}-i${idx}`,
+          id: `${monthTagPrefix(month)}-TRUNCATED_FRAGMENT-${bRef}-i${idx}`,
           type: 'TRUNCATED_FRAGMENT',
           severity: 'warning',
           month,
           categoryId: cat.id,
           cellRef: bRef,
           spanId,
-          message: `${month}月 ${bRef}（${cat.name}）检测到未写完的残缺片段：“${rawSeg}”`,
+          message: `${monthHumanLabel(month)} ${bRef}（${cat.name}）检测到未写完的残缺片段：“${seg.rawText}”`,
           cellDays,
+          cellCentiDays,
         });
       }
     });
 
-    const itemsWithDays = catParsedItems.filter((it) => it.itemizedDays !== null);
-    if (itemsWithDays.length > 0) {
-      const itemizedSum = roundDays(
-        itemsWithDays.reduce((sum, it) => sum + (it.itemizedDays ?? 0), 0)
+    const itemsWithCentiDays = catParsedItems.filter(
+      (it) => it.itemizedCentiDays !== null && it.itemizedCentiDays !== undefined
+    );
+    if (itemsWithCentiDays.length > 0) {
+      const itemizedSumCenti = itemsWithCentiDays.reduce(
+        (sum, it) => sum + (it.itemizedCentiDays ?? 0),
+        0
       );
+      const itemizedSum = centiToDays(itemizedSumCenti);
+      categoryItemizedSumCentiDays[cat.id] = itemizedSumCenti;
       categoryItemizedSumDays[cat.id] = itemizedSum;
 
-      if (Math.abs(itemizedSum - cellDays) > 0.01) {
+      if (!cParsed.isInvalid && itemizedSumCenti !== cellCentiDays) {
+        const recommendedCenti = Math.max(itemizedSumCenti, cellCentiDays);
         anomalies.push({
-          id: `M${pad2(month)}-HOURS_MISMATCH-${bRef}`,
+          id: `${monthTagPrefix(month)}-HOURS_MISMATCH-${bRef}`,
           type: 'HOURS_MISMATCH',
           severity: 'warning',
           month,
           categoryId: cat.id,
           cellRef: bRef,
-          message: `${month}月 ${bRef}（${cat.name}）分项工时之和（${itemizedSum}天）与 ${cRef} 小计（${cellDays}天）不一致`,
+          message: `${monthHumanLabel(month)} ${bRef}（${cat.name}）分项工时之和（${itemizedSum}天）与 ${cRef} 小计（${cellDays}天）不一致`,
           cellDays,
           itemizedSumDays: itemizedSum,
-          recommendedDays: Math.max(itemizedSum, cellDays),
+          recommendedDays: centiToDays(recommendedCenti),
+          cellCentiDays,
+          itemizedSumCentiDays: itemizedSumCenti,
+          recommendedCentiDays: recommendedCenti,
         });
       }
     } else {
+      categoryItemizedSumCentiDays[cat.id] = null;
       categoryItemizedSumDays[cat.id] = null;
     }
   }
 
-  // 4. Verify C11 total vs sum(C3:C10)
-  const computedCategorySumDays = roundDays(
-    ITEI_CATEGORIES.reduce((acc, cat) => acc + categoryActualDays[cat.id], 0)
+  // 4. Verify C11 total vs sum(C3:C10) using exact CentiDays !==
+  const computedCategorySumCentiDays = ITEI_CATEGORIES.reduce(
+    (acc, cat) => acc + categoryActualCentiDays[cat.id],
+    0
   );
+  const computedCategorySumDays = centiToDays(computedCategorySumCentiDays);
   const c11Cell = sheet1.getCell('C11');
   const hasFormulaOnTotal = isFormulaCell(c11Cell);
-  const c11Val = getCellOptionalNumber(c11Cell);
-  const reportedTotalDays = roundDays(
-    c11Val === null && hasFormulaOnTotal ? computedCategorySumDays : (c11Val ?? 0)
-  );
-
-  if (Math.abs(reportedTotalDays - computedCategorySumDays) > 0.01) {
+  const c11Parsed = parseWorkdayCellToCentiDays(c11Cell, MAX_MONTHLY_TOTAL_CENTI_DAYS);
+  if (c11Parsed.isInvalid) {
     anomalies.push({
-      id: `M${pad2(month)}-FORMULA_HARDCODE_DIFF-C11`,
+      id: `${monthTagPrefix(month)}-INVALID_WORKDAY_VALUE-C11`,
+      type: 'INVALID_WORKDAY_VALUE',
+      severity: 'error',
+      month,
+      cellRef: 'C11',
+      message: `错误：${monthHumanLabel(month)} C11 合计工时数值“${c11Parsed.rawDisplay}”无效`,
+    });
+  }
+  const reportedTotalCentiDays: CentiDays =
+    c11Parsed.centiDays === null && !c11Parsed.isInvalid && hasFormulaOnTotal
+      ? computedCategorySumCentiDays
+      : (c11Parsed.centiDays ?? 0);
+  const reportedTotalDays = centiToDays(reportedTotalCentiDays);
+
+  if (!c11Parsed.isInvalid && reportedTotalCentiDays !== computedCategorySumCentiDays) {
+    anomalies.push({
+      id: `${monthTagPrefix(month)}-FORMULA_HARDCODE_DIFF-C11`,
       type: 'FORMULA_HARDCODE_DIFF',
       severity: 'warning',
       month,
       cellRef: 'C11',
-      message: `${month}月 C11 合计值（${reportedTotalDays}天）与 C3:C10 分类累加和（${computedCategorySumDays}天）不一致`,
+      message: `${monthHumanLabel(month)} C11 合计值（${reportedTotalDays}天）与 C3:C10 分类累加和（${computedCategorySumDays}天）不一致`,
       cellDays: reportedTotalDays,
       itemizedSumDays: computedCategorySumDays,
       recommendedDays: computedCategorySumDays,
+      cellCentiDays: reportedTotalCentiDays,
+      itemizedSumCentiDays: computedCategorySumCentiDays,
+      recommendedCentiDays: computedCategorySumCentiDays,
     });
   }
 
@@ -1140,15 +2038,28 @@ export async function parseMonthlyWorkbook(
     const rowIdx = 12 + cat.id; // R13..R20
     const bRef = `B${rowIdx}`;
     const cRef = `C${rowIdx}`;
-    const rawB = getCellText(sheet1.getCell(bRef));
-    const planCellDays = roundDays(getCellOptionalNumber(sheet1.getCell(cRef)) ?? 0);
+    const rawB = rawCellsByRef[bRef] ?? getCellText(sheet1.getCell(bRef));
+    const planCParsed = parseWorkdayCellToCentiDays(
+      sheet1.getCell(cRef),
+      MAX_CATEGORY_CELL_CENTI_DAYS
+    );
+    const planCellCentiDays = planCParsed.centiDays ?? 0;
+    const planCellDays = centiToDays(planCellCentiDays);
 
-    const strippedB = stripCategoryHeader(rawB, cat.id);
-    const segments = splitCellIntoRawSegments(strippedB);
+    const segments = splitCellIntoLocatedSegments(rawB, cat.id);
 
-    segments.forEach((rawSeg, idx) => {
-      const spanId = `M${pad2(month)}#plan.cat${cat.id}.i${idx}`;
-      const { cleanedText, itemizedDays } = parseWorkdaysAndCleanText(rawSeg);
+    segments.forEach((seg, idx) => {
+      const spanId = buildSourceSpanId({
+        fileHash,
+        sheetName: sheet1.name,
+        confirmedMonth: month,
+        section: 'plan',
+        cellRef: bRef,
+        categoryId: cat.id,
+        itemIndex: idx,
+      });
+      const { cleanedText, itemizedCentiDays, itemizedDays, rawItemizedText } =
+        parseWorkdaysAndCleanText(seg.rawText.replace(/\u3000/g, ' '));
       const extractedTitleHint = extractTitleHint(cleanedText);
 
       const item: RawWorkItem = {
@@ -1159,12 +2070,19 @@ export async function parseMonthlyWorkbook(
         section: 'plan',
         categoryId: cat.id,
         itemIndex: idx,
-        rawText: rawSeg,
+        rawText: seg.rawText,
         cleanedText,
         ...(extractedTitleHint ? { extractedTitleHint } : {}),
         itemizedDays,
         categoryCellDays: planCellDays,
         isTruncatedFragment: false,
+        fileHash,
+        rawCellText: rawB,
+        rawStart: seg.rawStart,
+        rawEnd: seg.rawEnd,
+        rawItemizedText,
+        itemizedCentiDays,
+        categoryCellCentiDays: planCellCentiDays,
       };
       planItems.push(item);
     });
@@ -1189,15 +2107,26 @@ export async function parseMonthlyWorkbook(
     yearHint,
     filename: input.filename,
     employeeName,
+    ...(detectedDepartment ? { department: detectedDepartment } : {}),
     periodText,
     monthSource,
     yearSource,
+    isMonthUnassigned,
+    inferredSheetMonth,
+    inferredFilenameMonth,
+    ...(slotDiscrepancyNote ? { slotDiscrepancyNote } : {}),
     fileHash,
+    sheetName: sheet1.name,
     displayName: formatNormalizedReportDisplayName(employeeName, month),
+    rawCellsByRef,
     categoryActualDays,
     categoryItemizedSumDays,
+    categoryActualCentiDays,
+    categoryItemizedSumCentiDays,
     reportedTotalDays,
     computedCategorySumDays,
+    reportedTotalCentiDays,
+    computedCategorySumCentiDays,
     hasFormulaOnTotal,
     actualItems,
     planItems,
@@ -1253,8 +2182,17 @@ export function rebindParsedReportMonth(
   nextYearHint: number,
   nextSource: MonthInferenceSource = 'slot'
 ): MonthlyReportParsed {
+  const nextIsUnassigned = !isConfirmedMonth(nextMonth);
   const nextDisplayName = formatNormalizedReportDisplayName(report.employeeName, nextMonth);
+  const hasStaleUnassignedState =
+    Boolean(report.isMonthUnassigned) !== nextIsUnassigned ||
+    (!nextIsUnassigned &&
+      report.anomalies.some(
+        (a) => a.type === 'UNASSIGNED_MONTH' || a.type === 'CONFLICTING_SHEET_PERIOD'
+      ));
+
   if (
+    !hasStaleUnassignedState &&
     report.month === nextMonth &&
     report.yearHint === nextYearHint &&
     report.monthSource === nextSource &&
@@ -1263,29 +2201,113 @@ export function rebindParsedReportMonth(
     return report;
   }
 
-  const oldPrefix = `M${pad2(report.month)}`;
-  const newPrefix = `M${pad2(nextMonth)}`;
-  const oldLeadRe = new RegExp(`^${report.month}月`);
+  const oldPrefix = monthTagPrefix(report.month);
+  const newPrefix = monthTagPrefix(nextMonth);
+  const oldLeadRe = new RegExp(`^(?:待指派月报|${report.month}月)`);
 
-  const replacePrefix = (val: string): string =>
-    val.startsWith(oldPrefix) ? `${newPrefix}${val.slice(oldPrefix.length)}` : val;
+  const replacePrefix = (val: string): string => {
+    if (val.startsWith(oldPrefix)) {
+      return `${newPrefix}${val.slice(oldPrefix.length)}`;
+    }
+    return val.replace(/^(?:UNASSIGNED|M\d{2})(?=[#-])/, newPrefix);
+  };
+
+  const spanIdMap = new Map<string, string>();
+  const nextActualItems = report.actualItems.map((it) => {
+    const nextSpanId = buildSourceSpanId({
+      fileHash: it.fileHash ?? report.fileHash ?? '',
+      sheetName: it.sheetName || report.sheetName || 'Sheet1',
+      confirmedMonth: nextMonth,
+      section: 'actual',
+      cellRef: it.cellRef,
+      categoryId: it.categoryId,
+      itemIndex: it.itemIndex,
+    });
+    spanIdMap.set(it.spanId, nextSpanId);
+    return {
+      ...it,
+      month: nextMonth,
+      spanId: nextSpanId,
+    };
+  });
+
+  const nextPlanItems = report.planItems.map((it) => {
+    const nextSpanId = buildSourceSpanId({
+      fileHash: it.fileHash ?? report.fileHash ?? '',
+      sheetName: it.sheetName || report.sheetName || 'Sheet1',
+      confirmedMonth: nextMonth,
+      section: 'plan',
+      cellRef: it.cellRef,
+      categoryId: it.categoryId,
+      itemIndex: it.itemIndex,
+    });
+    spanIdMap.set(it.spanId, nextSpanId);
+    return {
+      ...it,
+      month: nextMonth,
+      spanId: nextSpanId,
+    };
+  });
+
+  const hadConflictingSheetPeriod = report.anomalies.some(
+    (a) => a.type === 'CONFLICTING_SHEET_PERIOD'
+  );
+  const filteredAnomalies = report.anomalies
+    .filter(
+      (a) =>
+        a.type !== 'UNASSIGNED_MONTH' &&
+        a.type !== 'CONFLICTING_SHEET_PERIOD' &&
+        a.type !== 'MONTH_SLOT_DISCREPANCY'
+    )
+    .map((anom) => ({
+      ...anom,
+      ...(anom.month === report.month ? { month: nextMonth } : {}),
+      id: replacePrefix(anom.id),
+      ...(anom.spanId
+        ? { spanId: spanIdMap.get(anom.spanId) ?? replacePrefix(anom.spanId) }
+        : {}),
+      message: anom.message.replace(oldLeadRe, monthHumanLabel(nextMonth)),
+    }));
+
+  const nextSlotDiscrepancyNote =
+    !nextIsUnassigned && nextSource === 'slot'
+      ? hadConflictingSheetPeriod
+        ? `原表周期存在冲突${
+            report.inferredFilenameMonth !== undefined &&
+            report.inferredFilenameMonth !== null &&
+            report.inferredFilenameMonth !== nextMonth
+              ? `、文件名为${report.inferredFilenameMonth}月`
+              : ''
+          }，实际绑定为${nextMonth}月（原因：人工指定 ${nextMonth} 月）`
+        : buildSlotDiscrepancyNote({
+            boundMonth: nextMonth,
+            inferredSheetMonth: report.inferredSheetMonth ?? null,
+            inferredFilenameMonth: report.inferredFilenameMonth ?? null,
+            rawPeriodText: report.periodText,
+          })
+      : undefined;
+
+  if (nextSlotDiscrepancyNote) {
+    filteredAnomalies.push({
+      id: `${newPrefix}-MONTH_SLOT_DISCREPANCY-A1`,
+      type: 'MONTH_SLOT_DISCREPANCY',
+      severity: 'info',
+      month: nextMonth,
+      cellRef: 'A1',
+      message: nextSlotDiscrepancyNote,
+    });
+  }
 
   return {
     ...report,
     month: nextMonth,
     yearHint: nextYearHint,
     monthSource: nextSource,
+    isMonthUnassigned: nextIsUnassigned,
+    slotDiscrepancyNote: nextSlotDiscrepancyNote,
     displayName: nextDisplayName,
-    actualItems: report.actualItems.map((it) => ({
-      ...it,
-      month: nextMonth,
-      spanId: replacePrefix(it.spanId),
-    })),
-    planItems: report.planItems.map((it) => ({
-      ...it,
-      month: nextMonth,
-      spanId: replacePrefix(it.spanId),
-    })),
+    actualItems: nextActualItems,
+    planItems: nextPlanItems,
     projectRows: report.projectRows.map((row) => ({
       ...row,
       month: nextMonth,
@@ -1294,13 +2316,7 @@ export function rebindParsedReportMonth(
       ...row,
       month: nextMonth,
     })),
-    anomalies: report.anomalies.map((anom) => ({
-      ...anom,
-      ...(anom.month === report.month ? { month: nextMonth } : {}),
-      id: replacePrefix(anom.id),
-      ...(anom.spanId ? { spanId: replacePrefix(anom.spanId) } : {}),
-      message: anom.message.replace(oldLeadRe, `${nextMonth}月`),
-    })),
+    anomalies: filteredAnomalies,
   };
 }
 
@@ -1382,6 +2398,7 @@ export function partitionReportsByEmployeeYear(
       employeeName: string;
       year: number;
       byMonth: Map<number, MonthlyReportParsed>;
+      unassigned: MonthlyReportParsed[];
     }
   >();
 
@@ -1414,6 +2431,7 @@ export function partitionReportsByEmployeeYear(
         employeeName,
         year,
         byMonth: new Map<number, MonthlyReportParsed>(),
+        unassigned: [],
       };
       buckets.set(key, bucket);
     }
@@ -1429,15 +2447,172 @@ export function partitionReportsByEmployeeYear(
       yearHint: year,
       anomalies: [...r.anomalies],
     };
-    bucket.byMonth.set(cloned.month, cloned);
+    if (cloned.isMonthUnassigned || !isConfirmedMonth(cloned.month)) {
+      bucket.unassigned.push(cloned);
+    } else {
+      bucket.byMonth.set(cloned.month, cloned);
+    }
   });
 
   return Array.from(buckets.values()).map((bucket) => ({
     key: bucket.key,
     employeeName: bucket.employeeName,
     year: bucket.year,
-    reports: Array.from(bucket.byMonth.values()).sort((a, b) => a.month - b.month),
+    reports: [
+      ...Array.from(bucket.byMonth.values()).sort((a, b) => a.month - b.month),
+      ...bucket.unassigned,
+    ],
   }));
+}
+
+function toSummaryYear(year: number): SummaryYear {
+  if ((SUMMARY_YEARS as readonly number[]).includes(year)) {
+    return year as SummaryYear;
+  }
+  return DEFAULT_TARGET_YEAR as SummaryYear;
+}
+
+/**
+ * Build immutable `SourceSpanIndex` over parsed monthly reports.
+ */
+export function buildSourceSpanIndex(reports: MonthlyReportParsed[]): SourceSpanIndex {
+  const spansById: Record<SourceSpanId, SourceSpanRecord> = {};
+  const orderedActualSpanIds: SourceSpanId[] = [];
+  const orderedPlanSpanIds: SourceSpanId[] = [];
+
+  const sortedReports = [...reports].sort((a, b) => {
+    const aAssigned = !a.isMonthUnassigned && isConfirmedMonth(a.month);
+    const bAssigned = !b.isMonthUnassigned && isConfirmedMonth(b.month);
+    if (aAssigned && bAssigned) return a.month - b.month;
+    if (aAssigned) return -1;
+    if (bAssigned) return 1;
+    return 0;
+  });
+
+  const registerItem = (report: MonthlyReportParsed, item: RawWorkItem): void => {
+    const cColCellRef =
+      item.section === 'actual' ? `C${2 + item.categoryId}` : `C${12 + item.categoryId}`;
+    const rawCellText = item.rawCellText ?? report.rawCellsByRef?.[item.cellRef] ?? item.rawText;
+    const rawStart = item.rawStart ?? 0;
+    const rawEnd = item.rawEnd ?? rawCellText.length;
+    const bookCellCentiDays =
+      item.categoryCellCentiDays ??
+      report.categoryActualCentiDays?.[item.categoryId] ??
+      Math.round((item.categoryCellDays ?? 0) * 100);
+    const itemizedCentiDays =
+      item.itemizedCentiDays !== undefined
+        ? item.itemizedCentiDays
+        : item.itemizedDays !== null
+          ? Math.round(item.itemizedDays * 100)
+          : null;
+    const rawBookCellText =
+      report.rawCellsByRef?.[cColCellRef] ?? String(item.categoryCellDays ?? 0);
+
+    const rec: SourceSpanRecord = {
+      spanId: item.spanId,
+      fileHash: item.fileHash ?? report.fileHash ?? '',
+      filename: report.filename,
+      sheetName: item.sheetName || report.sheetName || 'Sheet1',
+      confirmedMonth: report.isMonthUnassigned ? 0 : report.month,
+      monthSource: report.monthSource ?? (isConfirmedMonth(report.month) ? 'sheet_period' : 'unassigned'),
+      section: item.section,
+      originalCategoryId: item.categoryId,
+      cellRef: item.cellRef,
+      cColCellRef,
+      ...(item.section === 'actual'
+        ? { relatedPlanCellRef: item.relatedPlanCellRef ?? `B${12 + item.categoryId}` }
+        : {}),
+      itemIndex: item.itemIndex,
+      rawCellText,
+      rawStart,
+      rawEnd,
+      rawText: item.rawText,
+      cleanedText: item.cleanedText,
+      ...(item.extractedTitleHint ? { extractedTitleHint: item.extractedTitleHint } : {}),
+      rawBookCellText,
+      bookCellCentiDays,
+      itemizedCentiDays,
+      isTruncatedFragment: item.isTruncatedFragment,
+    };
+
+    spansById[item.spanId] = rec;
+    if (item.section === 'actual') {
+      orderedActualSpanIds.push(item.spanId);
+    } else {
+      orderedPlanSpanIds.push(item.spanId);
+    }
+  };
+
+  for (const report of sortedReports) {
+    for (const item of report.actualItems) {
+      registerItem(report, item);
+    }
+    for (const item of report.planItems) {
+      registerItem(report, item);
+    }
+  }
+
+  return {
+    spansById,
+    orderedActualSpanIds,
+    orderedPlanSpanIds,
+  };
+}
+
+/**
+ * Build deterministic `SourceManifest` for confirmed `1..12` monthly reports.
+ */
+export function buildSourceManifest(
+  reports: MonthlyReportParsed[],
+  year: number
+): SourceManifest {
+  const summaryYear = toSummaryYear(year);
+  const yearKey: YearKey = `year:${summaryYear}`;
+  const entriesByMonth: Partial<Record<number, SourceMonthManifestEntry>> = {};
+  let sourceEmployeeName = '';
+
+  const confirmedReports = reports
+    .filter((r) => !r.isMonthUnassigned && isConfirmedMonth(r.month))
+    .sort((a, b) => a.month - b.month);
+
+  for (const r of confirmedReports) {
+    const cleanedName = normalizeEmployeeName(r.employeeName);
+    if (!sourceEmployeeName && !isPlaceholderEmployeeName(cleanedName)) {
+      sourceEmployeeName = cleanedName;
+    }
+    entriesByMonth[r.month] = {
+      month: r.month,
+      filename: r.filename,
+      fileHash: r.fileHash ?? '',
+      ...(r.sheetName ? { sheetName: r.sheetName } : {}),
+      confirmedMonth: r.month,
+      monthSource: r.monthSource ?? 'sheet_period',
+      sourceEmployeeName: !isPlaceholderEmployeeName(cleanedName)
+        ? cleanedName
+        : (sourceEmployeeName || '未知姓名'),
+      ...(r.department ? { sourceDepartment: r.department } : {}),
+      sourceYear: r.yearHint || summaryYear,
+      ...(r.yearSource ? { yearSource: r.yearSource } : {}),
+      rawPeriodText: r.periodText,
+      ...(r.rawCellsByRef?.['A2'] !== undefined
+        ? { rawEmployeeCellText: r.rawCellsByRef['A2'] }
+        : {}),
+      ...(r.inferredSheetMonth !== undefined ? { inferredSheetMonth: r.inferredSheetMonth } : {}),
+      ...(r.inferredFilenameMonth !== undefined
+        ? { inferredFilenameMonth: r.inferredFilenameMonth }
+        : {}),
+      ...(r.slotDiscrepancyNote ? { slotDiscrepancyNote: r.slotDiscrepancyNote } : {}),
+      ...(r.rawCellsByRef ? { rawCellsByRef: { ...r.rawCellsByRef } } : {}),
+    };
+  }
+
+  return {
+    year: summaryYear,
+    yearKey,
+    sourceEmployeeName: sourceEmployeeName || '未知姓名',
+    entriesByMonth,
+    manifestHash: computeSourceManifestHash(entriesByMonth),
+  };
 }
 
 /**
@@ -1464,6 +2639,26 @@ export function assembleIngestionBundleFromReports(
     const preDedupRealNames = new Set<string>();
     const preDedupExplicitYears = new Set<number>();
     for (const r of inputReports) {
+      const invalidWorkday = r.anomalies.find((a) => a.type === 'INVALID_WORKDAY_VALUE');
+      if (invalidWorkday) {
+        throw new Error(
+          invalidWorkday.message.startsWith('错误：')
+            ? invalidWorkday.message
+            : `错误：${invalidWorkday.message}`
+        );
+      }
+      const conflictingHeaderYears = r.anomalies.find(
+        (a) => a.severity === 'error' && a.id.includes('CONFLICTING_HEADER_YEARS')
+      );
+      if (conflictingHeaderYears) {
+        throw new Error(conflictingHeaderYears.message);
+      }
+      const internalEmpConflict = r.anomalies.find(
+        (a) => a.severity === 'error' && a.id.includes('CONFLICTING_EMPLOYEE_NAME')
+      );
+      if (internalEmpConflict) {
+        throw new Error(internalEmpConflict.message);
+      }
       const cleanedName = normalizeEmployeeName(r.employeeName);
       if (!isPlaceholderEmployeeName(cleanedName)) {
         preDedupRealNames.add(cleanedName);
@@ -1474,7 +2669,7 @@ export function assembleIngestionBundleFromReports(
     }
     if (preDedupRealNames.size >= 2) {
       throw new Error(
-        `检测到不同人员的月报混入（${Array.from(preDedupRealNames).join('、')}），请按人员分开处理以保证内容隔离`
+        `错误：检测到不同人员的月报混入（${Array.from(preDedupRealNames).join('、')}），请按人员分开处理以保证内容隔离`
       );
     }
     if (preDedupExplicitYears.size >= 2) {
@@ -1482,7 +2677,7 @@ export function assembleIngestionBundleFromReports(
         .sort((a, b) => a - b)
         .map((y) => `${y}年`)
         .join('、');
-      throw new Error(`检测到不同年度的月报混入（${yearsText}），请按年度分开处理`);
+      throw new Error(`错误：检测到不同年度的月报混入（${yearsText}），请按年度分开处理`);
     }
     if (
       normalizedTargetYear !== undefined &&
@@ -1491,12 +2686,13 @@ export function assembleIngestionBundleFromReports(
     ) {
       const actualYear = Array.from(preDedupExplicitYears)[0];
       throw new Error(
-        `检测到月报所属年度（${actualYear}年）与目标年度（${normalizedTargetYear}年）不一致，请按年度分开处理`
+        `错误：检测到月报所属年度（${actualYear}年）与目标年度（${normalizedTargetYear}年）不一致，请按年度分开处理`
       );
     }
   }
 
   const byMonth = new Map<number, MonthlyReportParsed>();
+  const unassignedReports: MonthlyReportParsed[] = [];
   const duplicateAnomalies: IngestionAnomaly[] = [...(options?.initialAnomalies ?? [])];
 
   for (const rep of inputReports) {
@@ -1504,6 +2700,10 @@ export function assembleIngestionBundleFromReports(
       ...rep,
       anomalies: [...rep.anomalies],
     };
+    if (cloned.isMonthUnassigned || !isConfirmedMonth(cloned.month)) {
+      unassignedReports.push(cloned);
+      continue;
+    }
     const existing = byMonth.get(cloned.month);
     if (existing) {
       duplicateAnomalies.push({
@@ -1518,13 +2718,15 @@ export function assembleIngestionBundleFromReports(
   }
 
   const reports = Array.from(byMonth.values()).sort((a, b) => a.month - b.month);
+  const allCandidateReports = [...reports, ...unassignedReports];
 
   const distinctRealNames = new Set<string>();
   const nameCounts = new Map<string, number>();
   const distinctExplicitYears = new Set<number>();
   const explicitYearCounts = new Map<number, number>();
+  let resolvedDepartment: string | undefined;
 
-  for (const r of reports) {
+  for (const r of allCandidateReports) {
     const cleanedName = normalizeEmployeeName(r.employeeName);
     if (!isPlaceholderEmployeeName(cleanedName)) {
       distinctRealNames.add(cleanedName);
@@ -1534,12 +2736,15 @@ export function assembleIngestionBundleFromReports(
       distinctExplicitYears.add(r.yearHint);
       explicitYearCounts.set(r.yearHint, (explicitYearCounts.get(r.yearHint) ?? 0) + 1);
     }
+    if (!resolvedDepartment && r.department) {
+      resolvedDepartment = r.department;
+    }
   }
 
   if (strictIsolation) {
     if (distinctRealNames.size >= 2) {
       throw new Error(
-        `检测到不同人员的月报混入（${Array.from(distinctRealNames).join('、')}），请按人员分开处理以保证内容隔离`
+        `错误：检测到不同人员的月报混入（${Array.from(distinctRealNames).join('、')}），请按人员分开处理以保证内容隔离`
       );
     }
     if (distinctExplicitYears.size >= 2) {
@@ -1547,7 +2752,7 @@ export function assembleIngestionBundleFromReports(
         .sort((a, b) => a - b)
         .map((y) => `${y}年`)
         .join('、');
-      throw new Error(`检测到不同年度的月报混入（${yearsText}），请按年度分开处理`);
+      throw new Error(`错误：检测到不同年度的月报混入（${yearsText}），请按年度分开处理`);
     }
     if (
       normalizedTargetYear !== undefined &&
@@ -1556,18 +2761,18 @@ export function assembleIngestionBundleFromReports(
     ) {
       const actualYear = Array.from(distinctExplicitYears)[0];
       throw new Error(
-        `检测到月报所属年度（${actualYear}年）与目标年度（${normalizedTargetYear}年）不一致，请按年度分开处理`
+        `错误：检测到月报所属年度（${actualYear}年）与目标年度（${normalizedTargetYear}年）不一致，请按年度分开处理`
       );
     }
   }
 
   let year = normalizedTargetYear ?? DEFAULT_TARGET_YEAR;
-  if (normalizedTargetYear === undefined && reports.length > 0) {
+  if (normalizedTargetYear === undefined && allCandidateReports.length > 0) {
     if (explicitYearCounts.size > 0) {
       year = Array.from(explicitYearCounts.entries()).sort((a, b) => b[1] - a[1])[0][0];
     } else {
       const yearCounts = new Map<number, number>();
-      for (const r of reports) {
+      for (const r of allCandidateReports) {
         yearCounts.set(r.yearHint, (yearCounts.get(r.yearHint) ?? 0) + 1);
       }
       year = Array.from(yearCounts.entries()).sort((a, b) => b[1] - a[1])[0][0];
@@ -1579,7 +2784,7 @@ export function assembleIngestionBundleFromReports(
       ? Array.from(nameCounts.entries()).sort((a, b) => b[1] - a[1])[0][0]
       : '未知姓名';
 
-  for (const r of reports) {
+  for (const r of allCandidateReports) {
     if (!isPlaceholderEmployeeName(employeeName) && isPlaceholderEmployeeName(r.employeeName)) {
       r.employeeName = employeeName;
     }
@@ -1602,6 +2807,21 @@ export function assembleIngestionBundleFromReports(
   for (const r of reports) {
     allAnomalies.push(...r.anomalies);
   }
+  unassignedReports.forEach((r, idx) => {
+    const hasUnassignedAnom = r.anomalies.some(
+      (a) => a.type === 'UNASSIGNED_MONTH' || a.type === 'CONFLICTING_SHEET_PERIOD'
+    );
+    if (!hasUnassignedAnom) {
+      allAnomalies.push({
+        id: `BUNDLE-UNASSIGNED_MONTH-${idx + 1}`,
+        type: 'UNASSIGNED_MONTH',
+        severity: 'warning',
+        month: 0,
+        message: `待指派月报“${r.filename}”尚未指定所属月份`,
+      });
+    }
+    allAnomalies.push(...r.anomalies);
+  });
 
   if (missingMonths.length > 0) {
     allAnomalies.push({
@@ -1612,12 +2832,19 @@ export function assembleIngestionBundleFromReports(
     });
   }
 
+  const sourceManifest = buildSourceManifest(reports, year);
+  const sourceSpanIndex = buildSourceSpanIndex(reports);
+
   return {
     year,
     employeeName,
+    ...(resolvedDepartment ? { department: resolvedDepartment } : {}),
     coveredMonths,
     missingMonths,
     reports,
+    unassignedReports,
+    sourceManifest,
+    sourceSpanIndex,
     allAnomalies,
   };
 }
@@ -1632,6 +2859,7 @@ export async function ingestMonthlyFiles(
   options?: IngestMonthlyOptions
 ): Promise<IngestionBundle> {
   const byMonth = new Map<number, MonthlyReportParsed>();
+  const unassignedList: MonthlyReportParsed[] = [];
   const duplicateAnomalies: IngestionAnomaly[] = [];
   const rawObservedReports: MonthlyReportParsed[] = [...(options?.seedReports ?? [])];
 
@@ -1643,6 +2871,10 @@ export async function ingestMonthlyFiles(
   const { uniqueReports: allObservedReports } = deduplicateReportsByFileHash(rawObservedReports);
 
   for (const parsed of allObservedReports) {
+    if (parsed.isMonthUnassigned || !isConfirmedMonth(parsed.month)) {
+      unassignedList.push(parsed);
+      continue;
+    }
     const existing = byMonth.get(parsed.month);
     if (existing) {
       duplicateAnomalies.push({
@@ -1664,9 +2896,259 @@ export async function ingestMonthlyFiles(
     });
   }
 
-  return assembleIngestionBundleFromReports(Array.from(byMonth.values()), {
+  return assembleIngestionBundleFromReports([...Array.from(byMonth.values()), ...unassignedList], {
     targetYear,
     strictIsolation: options?.strictIsolation,
     initialAnomalies: duplicateAnomalies,
   });
+}
+
+export interface MonthlyUploadMonthConflict {
+  month: number;
+  existingReport: MonthlyReportParsed;
+  incomingReport: MonthlyReportParsed;
+}
+
+export interface DuplicateUploadRecord {
+  filename: string;
+  fileHash: string;
+  matchedFilename: string;
+  matchedMonth?: number;
+}
+
+export interface MonthlyUploadBatchInspection {
+  selectedYear: number;
+  lockedEmployeeName: string | null;
+  acceptedReports: MonthlyReportParsed[];
+  unassignedReports: MonthlyReportParsed[];
+  monthConflicts: MonthlyUploadMonthConflict[];
+  isolatedFiles: IsolatedUploadRecord[];
+  duplicateFiles: DuplicateUploadRecord[];
+}
+
+/**
+ * Sequentially inspect an upload batch in exact selection order:
+ * - Enforces 20 MB per-file size limit (`oversized`)
+ * - Isolates `corrupted`, `invalid_workday`, `cross_employee` (including internal name contradictions), and `cross_year` files
+ * - Never emits duplicate-success notices for errored/isolated files
+ * - Deduplicates valid files by raw SHA-256 `fileHash`
+ * - Separates `unassignedReports` (`month === 0`) from confirmed `1..12` `acceptedReports` and same-month `monthConflicts`
+ */
+export async function inspectMonthlyUploadBatch(
+  inputs: Array<MonthlyFileInput & { byteSize?: number }>,
+  options: {
+    selectedYear: number;
+    existingReports?: MonthlyReportParsed[];
+    lockedEmployeeName?: string | null;
+    maxFileBytes?: number;
+  }
+): Promise<MonthlyUploadBatchInspection> {
+  const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_UPLOAD_FILE_BYTES;
+  const selectedYear = options.selectedYear;
+  const existingReports = options.existingReports ?? [];
+
+  const lockedFromOption = normalizeEmployeeName(options.lockedEmployeeName);
+  let activeLockedEmployee: string | null = !isPlaceholderEmployeeName(lockedFromOption)
+    ? lockedFromOption
+    : null;
+
+  const seenValidHashes = new Map<string, { filename: string; month?: number }>();
+  const activeReportsByMonth = new Map<number, MonthlyReportParsed>();
+
+  for (const existing of existingReports) {
+    const cleanedEmp = normalizeEmployeeName(existing.employeeName);
+    if (activeLockedEmployee === null && !isPlaceholderEmployeeName(cleanedEmp)) {
+      activeLockedEmployee = cleanedEmp;
+    }
+    const existingHash = typeof existing.fileHash === 'string' ? existing.fileHash.trim() : '';
+    if (existingHash && !seenValidHashes.has(existingHash)) {
+      seenValidHashes.set(existingHash, {
+        filename: existing.filename,
+        month: existing.month,
+      });
+    }
+    if (!existing.isMonthUnassigned && isConfirmedMonth(existing.month)) {
+      activeReportsByMonth.set(existing.month, existing);
+    }
+  }
+
+  const acceptedReports: MonthlyReportParsed[] = [];
+  const unassignedReports: MonthlyReportParsed[] = [];
+  const monthConflicts: MonthlyUploadMonthConflict[] = [];
+  const isolatedFiles: IsolatedUploadRecord[] = [];
+  const duplicateFiles: DuplicateUploadRecord[] = [];
+
+  for (const input of inputs) {
+    const byteSize =
+      typeof input.byteSize === 'number' ? input.byteSize : input.buffer.byteLength;
+    if (byteSize > maxFileBytes) {
+      isolatedFiles.push({
+        filename: input.filename,
+        reason: 'oversized',
+        message: `错误：文件“${input.filename}”体积超出 20 MB 上限`,
+      });
+      continue;
+    }
+
+    if (input.buffer.byteLength === 0) {
+      isolatedFiles.push({
+        filename: input.filename,
+        reason: 'corrupted',
+        message: `错误：文件“${input.filename}”为空或已损坏，无法读取`,
+      });
+      continue;
+    }
+
+    let parsed: MonthlyReportParsed;
+    try {
+      parsed = await parseMonthlyWorkbook(input);
+    } catch {
+      isolatedFiles.push({
+        filename: input.filename,
+        fileHash: computeFileBufferHash(input.buffer),
+        reason: 'corrupted',
+        message: `错误：文件“${input.filename}”已损坏或不是有效的 Excel 工作簿`,
+      });
+      continue;
+    }
+
+    const invalidWorkdayAnom = parsed.anomalies.find((a) => a.type === 'INVALID_WORKDAY_VALUE');
+    if (invalidWorkdayAnom) {
+      isolatedFiles.push({
+        filename: input.filename,
+        fileHash: parsed.fileHash,
+        reason: 'invalid_workday',
+        message: invalidWorkdayAnom.message.startsWith('错误：')
+          ? invalidWorkdayAnom.message
+          : `错误：${invalidWorkdayAnom.message}`,
+      });
+      continue;
+    }
+
+    const internalNameConflict = parsed.anomalies.find(
+      (a) => a.severity === 'error' && a.id.includes('CONFLICTING_EMPLOYEE_NAME')
+    );
+    if (internalNameConflict) {
+      isolatedFiles.push({
+        filename: input.filename,
+        fileHash: parsed.fileHash,
+        reason: 'cross_employee',
+        detectedEmployeeName: parsed.employeeName,
+        message: internalNameConflict.message,
+      });
+      continue;
+    }
+
+    const cleanedEmp = normalizeEmployeeName(parsed.employeeName);
+    const hasCredibleEmp = !isPlaceholderEmployeeName(cleanedEmp);
+
+    if (hasCredibleEmp && activeLockedEmployee !== null && cleanedEmp !== activeLockedEmployee) {
+      isolatedFiles.push({
+        filename: input.filename,
+        fileHash: parsed.fileHash,
+        reason: 'cross_employee',
+        detectedEmployeeName: cleanedEmp,
+        message: `错误：文件“${input.filename}”人员为“${cleanedEmp}”，与当前本年源人员“${activeLockedEmployee}”不一致`,
+      });
+      continue;
+    }
+
+    const conflictingHeaderYears = parsed.anomalies.find(
+      (a) => a.severity === 'error' && a.id.includes('CONFLICTING_HEADER_YEARS')
+    );
+    if (conflictingHeaderYears) {
+      isolatedFiles.push({
+        filename: input.filename,
+        fileHash: parsed.fileHash,
+        reason: 'cross_year',
+        detectedYear: parsed.yearHint,
+        ...(hasCredibleEmp ? { detectedEmployeeName: cleanedEmp } : {}),
+        message: conflictingHeaderYears.message,
+      });
+      continue;
+    }
+
+    if (hasExplicitReportYear(parsed) && parsed.yearHint !== selectedYear) {
+      isolatedFiles.push({
+        filename: input.filename,
+        fileHash: parsed.fileHash,
+        reason: 'cross_year',
+        detectedYear: parsed.yearHint,
+        ...(hasCredibleEmp ? { detectedEmployeeName: cleanedEmp } : {}),
+        message: `错误：文件“${input.filename}”所属年度为 ${parsed.yearHint} 年，与当前选定年度 ${selectedYear} 年不一致`,
+      });
+      continue;
+    }
+
+    if (activeLockedEmployee === null && hasCredibleEmp) {
+      activeLockedEmployee = cleanedEmp;
+    }
+
+    const hash = parsed.fileHash ?? computeFileBufferHash(input.buffer);
+    const seen = seenValidHashes.get(hash);
+    if (seen) {
+      duplicateFiles.push({
+        filename: input.filename,
+        fileHash: hash,
+        matchedFilename: seen.filename,
+        ...(seen.month !== undefined ? { matchedMonth: seen.month } : {}),
+      });
+      continue;
+    }
+
+    const effectiveEmp =
+      !hasCredibleEmp && activeLockedEmployee !== null ? activeLockedEmployee : parsed.employeeName;
+    const effectiveYear = hasExplicitReportYear(parsed) ? parsed.yearHint : selectedYear;
+    const normalizedReport: MonthlyReportParsed = {
+      ...parsed,
+      fileHash: hash,
+      employeeName: effectiveEmp,
+      yearHint: effectiveYear,
+      displayName: formatNormalizedReportDisplayName(effectiveEmp, parsed.month),
+    };
+
+    seenValidHashes.set(hash, {
+      filename: normalizedReport.filename,
+      month: normalizedReport.month,
+    });
+
+    if (normalizedReport.isMonthUnassigned || !isConfirmedMonth(normalizedReport.month)) {
+      unassignedReports.push(normalizedReport);
+    } else {
+      const existingMonthReport = activeReportsByMonth.get(normalizedReport.month);
+      if (existingMonthReport) {
+        monthConflicts.push({
+          month: normalizedReport.month,
+          existingReport: existingMonthReport,
+          incomingReport: normalizedReport,
+        });
+      } else {
+        activeReportsByMonth.set(normalizedReport.month, normalizedReport);
+        acceptedReports.push(normalizedReport);
+      }
+    }
+  }
+
+  // Retroactively backfill placeholder employee names on earlier accepted/unassigned files in the same batch
+  if (activeLockedEmployee !== null) {
+    const backfill = (r: MonthlyReportParsed): void => {
+      if (isPlaceholderEmployeeName(r.employeeName)) {
+        r.employeeName = activeLockedEmployee!;
+        r.displayName = formatNormalizedReportDisplayName(activeLockedEmployee!, r.month);
+      }
+    };
+    acceptedReports.forEach(backfill);
+    unassignedReports.forEach(backfill);
+    monthConflicts.forEach((c) => backfill(c.incomingReport));
+  }
+
+  return {
+    selectedYear,
+    lockedEmployeeName: activeLockedEmployee,
+    acceptedReports,
+    unassignedReports,
+    monthConflicts,
+    isolatedFiles,
+    duplicateFiles,
+  };
 }

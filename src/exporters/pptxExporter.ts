@@ -9,6 +9,11 @@ import {
   type ProjectPhase,
   type RevisionSegment,
 } from '../core/contract';
+import {
+  formatCentiDays,
+  resolveCentiDaysFromNumberOrCenti,
+  toCentiDays,
+} from '../core/workdays';
 import { loadIteiPptBackgrounds } from '../template/pptAssets';
 
 type PptxGenJSCtor = typeof PptxGenJSImport;
@@ -100,14 +105,31 @@ function sanitizeText(raw: string | undefined | null): string {
     .trim();
 }
 
-function formatDays(days: number): string {
-  const rounded = Number((Number.isFinite(days) ? days : 0).toFixed(1));
-  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+function formatDays(days: number, centiDays?: number): string {
+  const resolved = resolveCentiDaysFromNumberOrCenti(
+    centiDays,
+    Number.isFinite(days) && days >= 0 ? days : 0,
+  );
+  return formatCentiDays(resolved ?? 0);
 }
 
-function formatSharePct(partDays: number, totalDays: number): string {
-  if (!Number.isFinite(totalDays) || totalDays <= 0) return '0.0%';
-  return `${((partDays / totalDays) * 100).toFixed(1)}%`;
+function formatSharePct(
+  partDays: number,
+  totalDays: number,
+  sharePermille?: number,
+  totalCentiDays?: number,
+): string {
+  const resolvedTotalCenti =
+    resolveCentiDaysFromNumberOrCenti(
+      totalCentiDays,
+      Number.isFinite(totalDays) && totalDays >= 0 ? totalDays : 0,
+    ) ?? 0;
+  if (resolvedTotalCenti <= 0) return '—';
+  if (typeof sharePermille === 'number' && Number.isFinite(sharePermille)) {
+    return `${(sharePermille / 10).toFixed(1)}%`;
+  }
+  const partCenti = toCentiDays(Number.isFinite(partDays) && partDays >= 0 ? partDays : 0);
+  return `${((partCenti / resolvedTotalCenti) * 100).toFixed(1)}%`;
 }
 
 function formatCoveredMonths(coveredMonths: number[]): string {
@@ -794,7 +816,7 @@ function renderOverviewSlide(
         },
       },
       {
-        text: `${formatDays(days)}天`,
+        text: `${formatDays(days, cat?.reconciledCentiDays)}天`,
         options: {
           bold: isActive,
           color: textColor,
@@ -805,7 +827,12 @@ function renderOverviewSlide(
         },
       },
       {
-        text: formatSharePct(days, ledger.totalAnnualDays),
+        text: formatSharePct(
+          days,
+          ledger.totalAnnualDays,
+          cat?.sharePermille,
+          ledger.totalAnnualCentiDays,
+        ),
         options: {
           color: textColor,
           fill: { color: rowFill },
@@ -841,7 +868,7 @@ function renderOverviewSlide(
       },
     },
     {
-      text: `${formatDays(ledger.totalAnnualDays)}天`,
+      text: `${formatDays(ledger.totalAnnualDays, ledger.totalAnnualCentiDays)}天`,
       options: {
         bold: true,
         color: COLOR.NAVY,
@@ -852,7 +879,11 @@ function renderOverviewSlide(
       },
     },
     {
-      text: ledger.totalAnnualDays > 0 ? '100.0%' : '0.0%',
+      text:
+        (ledger.totalAnnualCentiDays ??
+          (ledger.totalAnnualDays > 0 ? toCentiDays(ledger.totalAnnualDays) : 0)) > 0
+          ? '100.0%'
+          : '—',
       options: {
         bold: true,
         color: COLOR.NAVY,
@@ -1103,7 +1134,12 @@ function renderCategoryExecutionSlide(
   );
 
   const cat = page.category;
-  const sharePct = formatSharePct(cat.reconciledDays, ledger.totalAnnualDays);
+  const sharePct = formatSharePct(
+    cat.reconciledDays,
+    ledger.totalAnnualDays,
+    cat.sharePermille,
+    ledger.totalAnnualCentiDays,
+  );
   const rawIntro = sanitizeText(ledger.document?.categoryExecutionIntro?.[page.categoryId]);
   const introLine = rawIntro
     ? trimClauseCleanly(rawIntro, 52)

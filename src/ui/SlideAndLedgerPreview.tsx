@@ -252,8 +252,10 @@ export function PptxDeckInlinePreview(props: { ledger: CanonicalAnnualLedger }):
           const cl = ledger.categories[c.id];
           const pct =
             ledger.totalAnnualDays > 0
-              ? `${((cl.reconciledDays / ledger.totalAnnualDays) * 100).toFixed(1)}%`
-              : '0.0%';
+              ? typeof cl.sharePermille === 'number'
+                ? `${(cl.sharePermille / 10).toFixed(1)}%`
+                : `${((cl.reconciledDays / ledger.totalAnnualDays) * 100).toFixed(1)}%`
+              : '—';
           return {
             col1: c.fullLabel,
             col2: `${cl.projects.length} 项`,

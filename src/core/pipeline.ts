@@ -76,6 +76,7 @@ export async function runAnnualSynthesisPipeline(
     department:
       options.metaOverrides?.department?.trim() ||
       priorBaseline?.department ||
+      bundle.department?.trim() ||
       '传感与仪器中心',
     jobTitle:
       options.metaOverrides?.jobTitle?.trim() ||

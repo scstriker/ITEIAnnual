@@ -11,6 +11,11 @@ import {
   type PriorDocxBaseline,
   type RawWorkItem,
 } from './contract';
+import {
+  centiDaysToDays,
+  formatCentiDays,
+  resolveCentiDaysFromNumberOrCenti,
+} from './workdays';
 
 // ============================================================================
 // 1. 领域词干族（Domain Stem Families）与显式代码规范定义
@@ -1243,22 +1248,52 @@ function buildAnomalyArbitrations(
         (i) => i.categoryId === categoryId && !discardedSet.has(i.spanId),
       ) ?? [];
 
-    const itemizedDays =
-      anom.itemizedSumDays ??
-      rep?.categoryItemizedSumDays[categoryId] ??
-      catItems.reduce((acc, i) => acc + (i.itemizedDays ?? 0), 0);
-    const cellDays =
-      anom.cellDays ?? rep?.categoryActualDays[categoryId] ?? catItems[0]?.categoryCellDays ?? 0;
+    const markedCatItems = catItems.filter(
+      (i) => resolveCentiDaysFromNumberOrCenti(i.itemizedCentiDays, i.itemizedDays) !== null,
+    );
+    if (rep && markedCatItems.length === 0) {
+      continue;
+    }
 
-    const recommendedOptionId = itemizedDays >= cellDays ? 'itemized' : 'cell';
+    const itemizedCenti =
+      rep !== undefined
+        ? markedCatItems.reduce(
+            (acc, i) =>
+              acc + (resolveCentiDaysFromNumberOrCenti(i.itemizedCentiDays, i.itemizedDays) ?? 0),
+            0,
+          )
+        : (resolveCentiDaysFromNumberOrCenti(anom.itemizedSumCentiDays, anom.itemizedSumDays) ?? 0);
+    const cellCenti =
+      resolveCentiDaysFromNumberOrCenti(
+        rep?.categoryActualCentiDays?.[categoryId],
+        rep?.categoryActualDays[categoryId],
+      ) ??
+      resolveCentiDaysFromNumberOrCenti(anom.cellCentiDays, anom.cellDays) ??
+      resolveCentiDaysFromNumberOrCenti(
+        catItems[0]?.categoryCellCentiDays,
+        catItems[0]?.categoryCellDays,
+      ) ??
+      0;
+
+    if (itemizedCenti === cellCenti) {
+      continue;
+    }
+
+    const itemizedDays = centiDaysToDays(itemizedCenti);
+    const cellDays = centiDaysToDays(cellCenti);
+    const itemizedFmt = formatCentiDays(itemizedCenti);
+    const cellFmt = formatCentiDays(cellCenti);
+    const maxFmt = formatCentiDays(Math.max(itemizedCenti, cellCenti));
+
+    const recommendedOptionId = itemizedCenti >= cellCenti ? 'itemized' : 'cell';
     const catName = ITEI_CATEGORY_MAP[categoryId].name;
     const cellRef = anom.cellRef ?? `B${2 + categoryId}`;
 
     arbitrations.push({
       id: `arb-hours-m${String(month).padStart(2, '0')}-cat${categoryId}`,
       kind: 'HOURS_CONFLICT',
-      title: `${month}月「${catName}」账实工时不一致（分项 ${itemizedDays} 天 vs C列 ${cellDays} 天）`,
-      summary: `${month}月 ${cellRef} 各子项工时合计 ${itemizedDays} 天，与 C 列填报小计 ${cellDays} 天不符，推荐取较大有效口径（${Math.max(itemizedDays, cellDays)} 天）避免漏记。`,
+      title: `${month}月「${catName}」账实工时不一致（分项 ${itemizedFmt} 天 vs C列 ${cellFmt} 天）`,
+      summary: `${month}月 ${cellRef} 各子项工时合计 ${itemizedFmt} 天，与 C 列填报小计 ${cellFmt} 天不符，推荐取较大有效口径（${maxFmt} 天）避免漏记。`,
       confidence: 0.92,
       month,
       categoryId,
@@ -1270,10 +1305,11 @@ function buildAnomalyArbitrations(
       options: [
         {
           optionId: 'itemized',
-          label: `按 B 列分项工时之和核定（${itemizedDays} 天）`,
-          description: `采用单元格内各子条目“- X”分项标记加总值 ${itemizedDays} 天`,
+          label: `按 B 列分项工时之和核定（${itemizedFmt} 天）`,
+          description: `采用单元格内各子条目“- X”分项标记加总值 ${itemizedFmt} 天`,
           payload: {
             mode: 'itemized',
+            centiDays: itemizedCenti,
             days: itemizedDays,
             resolvedDays: itemizedDays,
             month,
@@ -1282,10 +1318,11 @@ function buildAnomalyArbitrations(
         },
         {
           optionId: 'cell',
-          label: `按 C 列分类账面小计核定（${cellDays} 天）`,
-          description: `采用月报 C 列工作量单元格填报值 ${cellDays} 天`,
+          label: `按 C 列分类账面小计核定（${cellFmt} 天）`,
+          description: `采用月报 C 列工作量单元格填报值 ${cellFmt} 天`,
           payload: {
             mode: 'cell',
+            centiDays: cellCenti,
             days: cellDays,
             resolvedDays: cellDays,
             month,
@@ -1303,28 +1340,37 @@ function buildAnomalyArbitrations(
     const month = anom.month ?? 1;
     const categoryId = (anom.categoryId ?? 8) as ITEICategoryId;
     const rep = reportByMonth.get(month);
-    const cellDays = anom.cellDays ?? rep?.categoryActualDays[categoryId] ?? 0;
+    const cellCenti =
+      resolveCentiDaysFromNumberOrCenti(anom.cellCentiDays, anom.cellDays) ??
+      resolveCentiDaysFromNumberOrCenti(
+        rep?.categoryActualCentiDays?.[categoryId],
+        rep?.categoryActualDays[categoryId],
+      ) ??
+      0;
+    const cellDays = centiDaysToDays(cellCenti);
+    const cellFmt = formatCentiDays(cellCenti);
     const catName = ITEI_CATEGORY_MAP[categoryId].name;
     const cellRef = anom.cellRef ?? `B${2 + categoryId}`;
 
     arbitrations.push({
       id: `arb-phantom-m${String(month).padStart(2, '0')}-cat${categoryId}`,
       kind: 'PHANTOM_HOURS_CONFIRM',
-      title: `${month}月「${catName}」无文本账面工时确认（${cellDays} 天）`,
-      summary: `${month}月 ${cellRef} 未填写具体工作条目文本，但 C 列记录了 ${cellDays} 天工时。默认保留计入该类别调整工时以与原月报账面总和对齐，且不伪造正文项目。`,
+      title: `${month}月「${catName}」无文本账面工时确认（${cellFmt} 天）`,
+      summary: `${month}月 ${cellRef} 未填写具体工作条目文本，但 C 列记录了 ${cellFmt} 天工时。默认保留计入该类别调整工时以与原月报账面总和对齐，且不伪造正文项目。`,
       confidence: 0.9,
       month,
       categoryId,
       evidenceSpans: anom.spanId ? [anom.spanId] : [],
-      evidenceQuotes: [`[${month}月 ${cellRef}] B列空白无条目文本，C列填报 ${cellDays} 天`],
+      evidenceQuotes: [`[${month}月 ${cellRef}] B列空白无条目文本，C列填报 ${cellFmt} 天`],
       options: [
         {
           optionId: 'keep_in_category',
-          label: `保留计入「${catName}」类别总工时（${cellDays} 天，推荐）`,
+          label: `保留计入「${catName}」类别总工时（${cellFmt} 天，推荐）`,
           description: '作为类别内非项目工时计入总账，确保与原 Excel 合计一致且不在正文编造条目',
           payload: {
             action: 'keep_in_category',
             keep: true,
+            centiDays: cellCenti,
             days: cellDays,
             resolvedDays: cellDays,
             month,
