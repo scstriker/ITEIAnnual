@@ -214,126 +214,56 @@ function makeTestLedger(totalOverride?: number): CanonicalAnnualLedger {
   };
 }
 
-describe('AppHeader (ITEI Double-Row Workbar, Per-View Direct Export & Clean Branding)', () => {
-  it('renders official ITEI logo, double-row command bar without 返回月历 when frozen, LLM trigger, data-check toggle, and per-view direct export without engineering clutter', async () => {
-    const onTriggerLlm = vi.fn();
-    const onChangeView = vi.fn();
-    const onToggleCheck = vi.fn();
-    const fnXlsx = vi.fn(async () => {});
-    const fnClean = vi.fn(async () => {});
-    const fnPptx = vi.fn(async () => {});
-    const fnZip = vi.fn(async () => {});
+describe('AppHeader (ITEI Persistent Global Shell: Identity, Year, Save Status & Inline Reset)', () => {
+  it('renders official ITEI logo, title, track pill, summary, and inline 重新开始 confirmation without deleted clutter', () => {
+    const onReset = vi.fn();
 
-    const { rerender } = render(
+    render(
       <AppHeader
-        ledger={makeTestLedger()}
-        canvasView="word"
-        onChangeCanvasView={onChangeView}
-        dataCheckOpen={true}
-        pendingCheckCount={2}
-        onToggleDataCheck={onToggleCheck}
-        llmStatus="ready"
-        onTriggerLlmEnhance={onTriggerLlm}
-        onExportXlsx={fnXlsx}
-        onExportCleanDocx={fnClean}
-        onExportPptx={fnPptx}
-        onExportAllZip={fnZip}
-        busyExport={null}
+        sessionSummary="陈实 · 2026 年度（已传 10 个月，共 172 天）"
+        trackLabel="高级模式"
+        selectedYear={2026}
+        canResetYear={true}
+        onResetCurrentYear={onReset}
       />,
     );
 
     expect(screen.getByRole('banner')).toBeTruthy();
     expect(screen.getByAltText(/机械工业仪器仪表综合技术经济研究所/)).toBeTruthy();
     expect(screen.getByText('年度工作总结')).toBeTruthy();
+    expect(screen.getByText('高级模式')).toBeTruthy();
     expect(screen.getByText(/陈实 · 2026 年度（已传 10 个月，共 172 天）/)).toBeTruthy();
 
-    // Engineering clutter & mutable calendar return button are completely absent in frozen workbench
-    expect(screen.queryByRole('button', { name: /保存快照/ })).toBeNull();
-    expect(screen.queryByRole('button', { name: /深色/ })).toBeNull();
-    expect(screen.queryByText(/含修订批注/)).toBeNull();
-    expect(screen.queryByRole('button', { name: /返回月历/ })).toBeNull();
-
-    fireEvent.click(screen.getByRole('button', { name: /智能润色/ }));
-    expect(onTriggerLlm).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(screen.getByRole('button', { name: /收起数据核对/ }));
-    expect(onToggleCheck).toHaveBeenCalledTimes(1);
-
-    // Direct export in Word view -> 导出 Word + 打包全部
-    fireEvent.click(screen.getByRole('button', { name: '导出 Word' }));
-    fireEvent.click(screen.getByRole('button', { name: '打包全部' }));
-    expect(fnClean).toHaveBeenCalledTimes(1);
-    expect(fnZip).toHaveBeenCalledTimes(1);
-
-    // Direct export in Excel view -> 导出 Excel
-    rerender(
-      <AppHeader
-        ledger={makeTestLedger()}
-        canvasView="excel"
-        onChangeCanvasView={onChangeView}
-        dataCheckOpen={false}
-        pendingCheckCount={0}
-        onToggleDataCheck={onToggleCheck}
-        llmStatus="offline"
-        onExportXlsx={fnXlsx}
-        onExportCleanDocx={fnClean}
-        onExportPptx={fnPptx}
-        onExportAllZip={fnZip}
-        busyExport={null}
-      />,
-    );
-    fireEvent.click(screen.getByRole('button', { name: '导出 Excel' }));
-    expect(fnXlsx).toHaveBeenCalledTimes(1);
-
-    // Direct export in PPT view -> 导出 PPT & hides data check toggle
-    rerender(
-      <AppHeader
-        ledger={makeTestLedger()}
-        canvasView="pptx"
-        onChangeCanvasView={onChangeView}
-        dataCheckOpen={false}
-        pendingCheckCount={0}
-        onToggleDataCheck={onToggleCheck}
-        llmStatus="offline"
-        onExportXlsx={fnXlsx}
-        onExportCleanDocx={fnClean}
-        onExportPptx={fnPptx}
-        onExportAllZip={fnZip}
-        busyExport={null}
-      />,
-    );
+    // Deleted features & mutable calendar return button are absent
+    expect(screen.queryByRole('tab', { name: /Excel 台账/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /智能润色/ })).toBeNull();
     expect(screen.queryByRole('button', { name: /数据核对/ })).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: '导出 PPT' }));
-    expect(fnPptx).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', { name: /返回月历/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /保存快照/ })).toBeNull();
+
+    // Inline 重新开始 confirmation (zero native confirm)
+    fireEvent.click(screen.getByRole('button', { name: '重新开始' }));
+    expect(screen.getByRole('region', { name: '重新开始确认' })).toBeTruthy();
+    expect(onReset).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: '确认清空当前年度' }));
+    expect(onReset).toHaveBeenCalledTimes(1);
   });
 
-  it('renders authenticated ITEINav viewer badge (with username fallback), explicit 切换汇总年度 selector across landing & workbench, and removes multi-person switcher', () => {
+  it('renders authenticated ITEINav viewer badge (with username fallback), explicit 切换汇总年度 selector, and removes multi-person switcher', () => {
     const onSelectYear = vi.fn();
-    const noopAsync = vi.fn(async () => {});
 
     const { rerender } = render(
       <AppHeader
-        ledger={null}
-        canvasView="word"
-        llmStatus="offline"
-        onExportXlsx={noopAsync}
-        onExportCleanDocx={noopAsync}
-        onExportPptx={noopAsync}
-        onExportAllZip={noopAsync}
-        busyExport={null}
         viewer={{ authenticated: true, subject: 'user-42', username: 'chenshi_dev', role: 'member' }}
         selectedYear={2026}
         onSelectYear={onSelectYear}
       />,
     );
 
-    // Username fallback when viewer.name is absent
     expect(screen.getByLabelText('当前已登录账号').textContent).toBe('chenshi_dev');
-
-    // Multi-person partition switcher is completely removed
     expect(screen.queryByLabelText('切换人员与年度工作区')).toBeNull();
 
-    // Explicit year switcher works on landing (ledger=null) with 2024~2027 年度
     const yearSelect = screen.getByLabelText('切换汇总年度') as HTMLSelectElement;
     expect(Array.from(yearSelect.options).map((o) => o.textContent)).toEqual([
       '2024 年度',
@@ -345,17 +275,8 @@ describe('AppHeader (ITEI Double-Row Workbar, Per-View Direct Export & Clean Bra
     fireEvent.change(yearSelect, { target: { value: '2025' } });
     expect(onSelectYear).toHaveBeenCalledWith(2025);
 
-    // Rerender on workbench (ledger!=null) with real viewer.name -> prefers name over username & keeps year switcher
     rerender(
       <AppHeader
-        ledger={makeTestLedger()}
-        canvasView="word"
-        llmStatus="offline"
-        onExportXlsx={noopAsync}
-        onExportCleanDocx={noopAsync}
-        onExportPptx={noopAsync}
-        onExportAllZip={noopAsync}
-        busyExport={null}
         viewer={{
           authenticated: true,
           subject: 'lin@itei.cn',
@@ -366,130 +287,52 @@ describe('AppHeader (ITEI Double-Row Workbar, Per-View Direct Export & Clean Bra
         }}
         selectedYear={2025}
         onSelectYear={onSelectYear}
+        sessionSummary="林远航 · 2025 年度"
       />,
     );
     expect(screen.getByLabelText('当前已登录账号').textContent).toBe('林远航');
     expect(screen.queryByLabelText('切换人员与年度工作区')).toBeNull();
-    const workbenchYearSelect = screen.getByLabelText('切换汇总年度') as HTMLSelectElement;
-    expect(workbenchYearSelect.value).toBe('2025');
+    expect((screen.getByLabelText('切换汇总年度') as HTMLSelectElement).value).toBe('2025');
   });
 
-  it('[P2 #3] renders accurate workspace save status pill for idle, saving, saved, and retryable failed states', () => {
+  it('[P2 #3] renders accurate workspace save status pill for idle, saving, saved, and retryable failed states with 错误： prefix', () => {
     const onRetrySave = vi.fn();
-    const noopAsync = vi.fn(async () => {});
 
-    const { rerender } = render(
-      <AppHeader
-        ledger={makeTestLedger()}
-        canvasView="word"
-        llmStatus="offline"
-        onExportXlsx={noopAsync}
-        onExportCleanDocx={noopAsync}
-        onExportPptx={noopAsync}
-        onExportAllZip={noopAsync}
-        busyExport={null}
-      />,
-    );
-
-    // Default when saveStatus is omitted must be idle ('尚未保存'), NEVER falsely claiming '已自动保存'
+    const { rerender } = render(<AppHeader />);
     const defaultPill = screen.getByRole('status');
     expect(defaultPill.textContent).toBe('尚未保存');
     expect(defaultPill.className).toContain('is-idle');
 
-    // Explicit saving state
-    rerender(
-      <AppHeader
-        ledger={makeTestLedger()}
-        canvasView="word"
-        llmStatus="offline"
-        saveStatus="saving"
-        onRetrySave={onRetrySave}
-        onExportXlsx={noopAsync}
-        onExportCleanDocx={noopAsync}
-        onExportPptx={noopAsync}
-        onExportAllZip={noopAsync}
-        busyExport={null}
-      />,
-    );
+    rerender(<AppHeader saveStatus="saving" onRetrySave={onRetrySave} />);
     const savingPill = screen.getByRole('status');
     expect(savingPill.textContent).toBe('正在保存...');
     expect(savingPill.className).toContain('is-saving');
 
-    // Explicit saved state
-    rerender(
-      <AppHeader
-        ledger={makeTestLedger()}
-        canvasView="word"
-        llmStatus="offline"
-        saveStatus="saved"
-        onRetrySave={onRetrySave}
-        onExportXlsx={noopAsync}
-        onExportCleanDocx={noopAsync}
-        onExportPptx={noopAsync}
-        onExportAllZip={noopAsync}
-        busyExport={null}
-      />,
-    );
+    rerender(<AppHeader saveStatus="saved" onRetrySave={onRetrySave} />);
     const savedPill = screen.getByRole('status');
     expect(savedPill.textContent).toBe('已自动保存');
     expect(savedPill.className).toContain('is-saved');
 
-    // Failed state with retry callback renders a clickable button
-    rerender(
-      <AppHeader
-        ledger={makeTestLedger()}
-        canvasView="word"
-        llmStatus="offline"
-        saveStatus="failed"
-        onRetrySave={onRetrySave}
-        onExportXlsx={noopAsync}
-        onExportCleanDocx={noopAsync}
-        onExportPptx={noopAsync}
-        onExportAllZip={noopAsync}
-        busyExport={null}
-      />,
-    );
+    rerender(<AppHeader saveStatus="failed" onRetrySave={onRetrySave} />);
     const failedBtn = screen.getByRole('status');
     expect(failedBtn.tagName).toBe('BUTTON');
-    expect(failedBtn.textContent).toBe('本地保存失败');
+    expect(failedBtn.textContent).toBe('错误：本地保存失败');
     expect(failedBtn.className).toContain('is-failed');
     fireEvent.click(failedBtn);
     expect(onRetrySave).toHaveBeenCalledTimes(1);
 
-    // Failed state without retry callback renders non-button span
-    rerender(
-      <AppHeader
-        ledger={makeTestLedger()}
-        canvasView="word"
-        llmStatus="offline"
-        saveStatus="failed"
-        onExportXlsx={noopAsync}
-        onExportCleanDocx={noopAsync}
-        onExportPptx={noopAsync}
-        onExportAllZip={noopAsync}
-        busyExport={null}
-      />,
-    );
+    rerender(<AppHeader saveStatus="failed" />);
     const failedSpan = screen.getByRole('status');
     expect(failedSpan.tagName).toBe('SPAN');
-    expect(failedSpan.textContent).toBe('本地保存失败');
+    expect(failedSpan.textContent).toBe('错误：本地保存失败');
     expect(failedSpan.className).toContain('is-failed');
   });
 
   it('[Batch C2] renders 退出登录 button beside authenticated viewer badge, handles isLoggingOut state, and hides button when unauthenticated', () => {
     const onLogout = vi.fn();
-    const noopAsync = vi.fn(async () => {});
 
     const { rerender } = render(
       <AppHeader
-        ledger={null}
-        canvasView="word"
-        llmStatus="offline"
-        onExportXlsx={noopAsync}
-        onExportCleanDocx={noopAsync}
-        onExportPptx={noopAsync}
-        onExportAllZip={noopAsync}
-        busyExport={null}
         viewer={{
           authenticated: true,
           subject: 'chenshi@itei.cn',
@@ -510,17 +353,8 @@ describe('AppHeader (ITEI Double-Row Workbar, Per-View Direct Export & Clean Bra
     fireEvent.click(logoutBtn);
     expect(onLogout).toHaveBeenCalledTimes(1);
 
-    // Loading state disables button and updates label to 正在退出...
     rerender(
       <AppHeader
-        ledger={null}
-        canvasView="word"
-        llmStatus="offline"
-        onExportXlsx={noopAsync}
-        onExportCleanDocx={noopAsync}
-        onExportPptx={noopAsync}
-        onExportAllZip={noopAsync}
-        busyExport={null}
         viewer={{
           authenticated: true,
           subject: 'chenshi@itei.cn',
@@ -536,37 +370,10 @@ describe('AppHeader (ITEI Double-Row Workbar, Per-View Direct Export & Clean Bra
     fireEvent.click(busyLogoutBtn);
     expect(onLogout).toHaveBeenCalledTimes(1);
 
-    // Unauthenticated viewer hides logout button completely
-    rerender(
-      <AppHeader
-        ledger={null}
-        canvasView="word"
-        llmStatus="offline"
-        onExportXlsx={noopAsync}
-        onExportCleanDocx={noopAsync}
-        onExportPptx={noopAsync}
-        onExportAllZip={noopAsync}
-        busyExport={null}
-        viewer={{ authenticated: false }}
-        onLogout={onLogout}
-      />,
-    );
+    rerender(<AppHeader viewer={{ authenticated: false }} onLogout={onLogout} />);
     expect(screen.queryByRole('button', { name: /退出登录|正在退出/ })).toBeNull();
 
-    // Missing onLogout callback hides logout button even when authenticated
-    rerender(
-      <AppHeader
-        ledger={null}
-        canvasView="word"
-        llmStatus="offline"
-        onExportXlsx={noopAsync}
-        onExportCleanDocx={noopAsync}
-        onExportPptx={noopAsync}
-        onExportAllZip={noopAsync}
-        busyExport={null}
-        viewer={{ authenticated: true, subject: 'chenshi@itei.cn', name: '陈实' }}
-      />,
-    );
+    rerender(<AppHeader viewer={{ authenticated: true, subject: 'chenshi@itei.cn', name: '陈实' }} />);
     expect(screen.queryByRole('button', { name: /退出登录|正在退出/ })).toBeNull();
   });
 });
@@ -994,12 +801,21 @@ describe('WorkbenchSidebar & DataCheckPanel (Frozen Read-Only Left Rail + Right 
 describe('CSP & ITEI Design System Source Audit (NFR-002 & NFR-003)', () => {
   const uiFiles = [
     'src/App.tsx',
+    'src/state/workbenchHelpers.ts',
     'src/ui/AppHeader.tsx',
-    'src/ui/EmptyImportLanding.tsx',
-    'src/ui/WorkbenchSidebar.tsx',
-    'src/ui/AssessmentWordView.tsx',
-    'src/ui/SlideAndLedgerPreview.tsx',
+    'src/ui/LandingCalendarUpload.tsx',
+    'src/ui/quick/QuickModeWizardModal.tsx',
+    'src/ui/quick/QuickResultView.tsx',
+    'src/ui/advanced/AdvancedPipelineHeader.tsx',
+    'src/ui/advanced/ProjectReconcileMatrixView.tsx',
+    'src/ui/advanced/WordFinalizeSplitView.tsx',
+    'src/ui/advanced/MonthlyXlsxSliceInspector.tsx',
+    'src/ui/advanced/PptDeliverableView.tsx',
+    'src/ui/SlideDeckCanvas.tsx',
     'src/ui/labels.ts',
+    'src/styles/quickMode.css',
+    'src/styles/advancedMatrixPpt.css',
+    'src/styles/wordSplitInspector.css',
   ];
 
   it('enforces ZERO inline style= attributes, ZERO emojis, and ZERO fullwidth exclamation marks', () => {

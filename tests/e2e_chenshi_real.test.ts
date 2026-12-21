@@ -71,4 +71,57 @@ describe('End-to-End Real Chen Shi 2026 (M01..M10) Triple-Format Parity Gate', (
     expect(allSlidesXml).toContain(`${ledger.totalAnnualDays}`);
     expect(allSlidesXml).toContain('MDES');
   });
+
+  const realFixtureDir = path.resolve(__dirname, 'fixtures/chenshi_2026');
+  const hasAllTenFixtures = Array.from({ length: 10 }, (_, i) =>
+    fs.existsSync(path.join(realFixtureDir, `monthly_${String(i + 1).padStart(2, '0')}.xlsx`)),
+  ).every(Boolean);
+
+  it.skipIf(!hasAllTenFixtures)(
+    'dual-mode regression (no prior DOCX baseline): reconciles 10 real monthly workbooks (225 -> 233 days) into identical FinalizedDocument, SlideDeckCompiled, and 2-file-only ZIP',
+    async () => {
+    const { ingestMonthlyFiles } = await import('../src/core/ingest');
+    const { disambiguateProjects } = await import('../src/core/disambiguate');
+    const { createEntityPartitionFromDisambiguation } = await import('../src/core/entityPartition');
+    const { recomputeWorkbenchFromPartition } = await import('../src/core/pipeline');
+    const { buildSlideDeckFromDocument } = await import('../src/core/slideDeckModel');
+    const { exportDeliverableBundleZip } = await import('../src/exporters/zipExporter');
+    const { createDefaultPptDisplayOptions } = await import('../src/core/accountStore');
+
+    const files = Array.from({ length: 10 }, (_, i) => {
+      const fn = `monthly_${String(i + 1).padStart(2, '0')}.xlsx`;
+      return { filename: fn, buffer: new Uint8Array(fs.readFileSync(path.join(realFixtureDir, fn))) };
+    });
+
+    const bundle = await ingestMonthlyFiles(files);
+    const disambig = disambiguateProjects(bundle, null);
+    const partition = createEntityPartitionFromDisambiguation({ bundle, disambiguation: disambig });
+    const wb = recomputeWorkbenchFromPartition({
+      bundle,
+      disambiguation: disambig,
+      entityPartition: partition,
+      meta: { year: 2026, employeeName: bundle.employeeName, department: bundle.department ?? '', jobTitle: '工程师' },
+      synthesisOptions: { accountScope: 'e2e-dual', yearKey: 'year:2026', sessionEpoch: 1, documentRevision: 1 },
+    });
+
+    // H01 核心不变量：真实 10 份月报默认保高并保留空文工时 -> 233 天（23300 CentiDays）
+    expect(wb.finalizedDocument.totalAnnualCentiDays).toBe(23300);
+    expect(wb.finalizedDocument.coveredMonths).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    expect(wb.finalizedDocument.missingMonths).toEqual([11, 12]);
+
+    const deck = buildSlideDeckFromDocument(wb.finalizedDocument, createDefaultPptDisplayOptions());
+    expect(deck.totalSlides).toBeGreaterThanOrEqual(7);
+    const zipResult = await exportDeliverableBundleZip({ finalized: wb.finalizedDocument, slideDeck: deck });
+    const parsedZip = await JSZip.loadAsync(zipResult.zipBytes);
+    const entries = Object.keys(parsedZip.files).filter((k) => !parsedZip.files[k].dir);
+    expect(entries.length).toBe(2);
+    expect(entries.some((n) => n.endsWith('.docx'))).toBe(true);
+    expect(entries.some((n) => n.endsWith('.pptx'))).toBe(true);
+
+    // 确认无图表 XML 部件
+    const pptEntry = entries.find((n) => n.endsWith('.pptx'))!;
+    const pptZip = await JSZip.loadAsync(await parsedZip.file(pptEntry)!.async('uint8array'));
+    const chartFiles = Object.keys(pptZip.files).filter((k) => !pptZip.files[k].dir && /^ppt\/charts\//i.test(k));
+    expect(chartFiles).toEqual([]);
+  });
 });
