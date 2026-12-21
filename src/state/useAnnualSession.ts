@@ -1605,10 +1605,12 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
       confirmedArbitrations: s.confirmedArbitrations,
       userDisambigPatches: s.userDisambigPatches,
       cannotLinkPairs: s.cannotLinkPairs,
+      entityPartition: s.entityPartition,
       quickSelections: s.quickSelections,
       docFieldOverrides: s.docFieldOverrides,
       segmentOverrides: s.segmentOverrides,
       orphanedDrafts: s.orphanedDrafts,
+      finalizedDocument: s.finalizedDocument,
     });
   }, []);
 
@@ -1650,6 +1652,9 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
       sessionEpoch: epoch,
       statePatch: currentSnapshot,
     });
+    if (undoStackRef.current.length > MAX_MEMORY_HISTORY_STEPS) {
+      undoStackRef.current.shift();
+    }
     setHistoryVersionTick((t) => t + 1);
     return executeCasWrite({
       yearKey: yk,

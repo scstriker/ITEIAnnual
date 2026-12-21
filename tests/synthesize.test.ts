@@ -4,6 +4,7 @@ import { describe, it, expect } from 'vitest';
 import {
   ITEI_CATEGORIES,
   ITEI_CATEGORY_MAP,
+  NEXT_YEAR_MOTTOS,
   resolveActiveSegmentText,
   type CanonicalAnnualLedger,
   type CanonicalProject,
@@ -18,6 +19,12 @@ import {
   lintInstitutionalText,
   synthesizeAssessmentDocument,
   assembleCanonicalLedger,
+  computeSpanSignature,
+  normalizeOverrideLookupRole,
+  buildSegmentOverrideStorageKey,
+  computeOrphanedDraftReferences,
+  reconcileFlagshipSelections,
+  buildFinalizedDocument,
 } from '../src/core/synthesize';
 import { runAnnualSynthesisPipeline } from '../src/core/pipeline';
 
@@ -48,14 +55,19 @@ function makeProject(
   const defaultSpanId = `M${String(activeMonths[0] ?? 1).padStart(2, '0')}#actual.cat${overrides.categoryId}.i0`;
 
   const defaultMatrix: CanonicalProject['monthlyMatrix'] = {};
-  for (const m of activeMonths) {
+  for (let idx = 0; idx < activeMonths.length; idx += 1) {
+    const m = activeMonths[idx];
+    const isLast = idx === activeMonths.length - 1;
     const sid = `M${String(m).padStart(2, '0')}#actual.cat${overrides.categoryId}.i0`;
     defaultMatrix[m] = {
       month: m,
       active: true,
-      phase: m === activeMonths[0] ? startPhase : currentPhase,
+      phase: idx === 0 ? startPhase : currentPhase,
       allocatedDays: (overrides.totalDays ?? 5) / activeMonths.length,
-      summaryText: `${overrides.canonicalName}第${m}月推进工作`,
+      summaryText:
+        isLast && overrides.finalMilestoneSummary
+          ? overrides.finalMilestoneSummary
+          : `${overrides.canonicalName}第${m}月推进工作`,
       sourceSpanIds: [sid],
       originalCategoryId: overrides.categoryId,
     };
@@ -230,10 +242,14 @@ describe('AC-006: 0-Day Empty Category Rules & 陈实2025 Fidelity', () => {
 
     // Cat 8 is excluded from annual goals in《仪综所考核表》even when reconciledDays > 0
     expect(doc.categoryGoals[8]).toBe('');
-    // Cat 8 has 15 phantom/general days -> must still have a clean institutional segment in execution
+    // Cat 8 has 15 phantom/general adjustment days -> honestly states unitemized reconciled hours without fabricating projects
+    expect(doc.categoryExecutionIntro[8]).toContain('15');
     expect(doc.categorySegments[8].length).toBe(1);
+    expect(doc.categorySegments[8][0].role).toBe('category_adjustment');
+    expect(doc.categorySegments[8][0].spanSignature).toBe('cat_adj:8');
     expect(doc.categorySegments[8][0].insertedFinalText).not.toBe('无');
-    expect(doc.categorySegments[8][0].insertedFinalText).toContain('完成');
+    expect(doc.categorySegments[8][0].insertedFinalText).toContain('15');
+    expect(doc.categorySegments[8][0].insertedFinalText).toContain('未列明');
 
     // Global check: no field equals "无"
     const serialized = JSON.stringify(doc);
@@ -644,12 +660,23 @@ describe('AC-006: Semantic Revision Redline Pairs (<del>/<ins>), Provenance & Fi
     )!;
     expect(mdesSeg).toBeDefined();
 
-    // <del> early milestone & <ins> final statement
+    // <del> early milestone & <ins> full-preserve statement (preserving all 4 active months + ordered clauses)
     expect(mdesSeg.deletedEarlyText).toBeDefined();
     expect(mdesSeg.deletedEarlyText).toMatch(/早期阶段（5[—-]6月）/);
     expect(mdesSeg.deletedEarlyText).toContain('227项');
+    expect(mdesSeg.insertedFinalText).toContain('227项');
+    expect(mdesSeg.insertedFinalText).toContain('证据卡及数据原型设计');
+    expect(mdesSeg.insertedFinalText).toContain('整机HS编码分类');
     expect(mdesSeg.insertedFinalText).toContain('八类指标簇');
     expect(mdesSeg.insertedFinalText).not.toContain('- 5');
+    expect(mdesSeg.insertedFinalText).not.toContain('- 3');
+    expect(mdesSeg.clauses).toHaveLength(4);
+    expect(mdesSeg.clauses?.map((c) => c.sourceSpanIds[0])).toEqual([
+      'M05#actual.cat6.i1',
+      'M06#actual.cat5.i0',
+      'M09#actual.cat6.i0',
+      'M10#actual.cat6.i2',
+    ]);
 
     // Concise 1-sentence & raw chronological concat fallback
     expect(mdesSeg.conciseFinalText.length).toBeGreaterThan(10);
@@ -831,16 +858,13 @@ describe('AC-006: Real 2026 Chen Shi 10-Month Fixtures End-to-End Synthesis Veri
     const { ledger } = state;
     const { document: doc } = ledger;
 
-    // Total workdays strictly matches sum of 8 categories and appears in reportOverviewIntro
-    const catSum =
-      Math.round(
-        ITEI_CATEGORIES.reduce(
-          (acc, c) => acc + ledger.categories[c.id].reconciledDays,
-          0,
-        ) * 10,
-      ) / 10;
-    expect(ledger.totalAnnualDays).toBe(catSum);
-    expect(doc.reportOverviewIntro).toContain(String(catSum));
+    // Total workdays strictly matches sum of 8 categories in integer CentiDays and appears in reportOverviewIntro
+    const catCentiSum = ITEI_CATEGORIES.reduce(
+      (acc, c) => acc + (ledger.categories[c.id].reconciledCentiDays ?? 0),
+      0,
+    );
+    expect(ledger.totalAnnualCentiDays).toBe(catCentiSum);
+    expect(doc.reportOverviewIntro).toContain(String(ledger.totalAnnualDays));
 
     // Cat 2 & Cat 4 have 0 days in Chen Shi 2026 -> empty goals, undefined intro, [] segments, never "无"
     expect(ledger.categories[2].reconciledDays).toBe(0);
@@ -870,5 +894,1116 @@ describe('AC-006: Real 2026 Chen Shi 10-Month Fixtures End-to-End Synthesis Veri
       expect(seg.insertedFinalText).not.toMatch(/;;|；；|。。/);
       expect(seg.insertedFinalText).not.toMatch(/\p{Extended_Pictographic}/u);
     }
+  });
+});
+
+describe('Batch 3 §4.5: Exact spanSignature & Override Storage Key Helpers', () => {
+  it('deduplicates, lexicographically sorts, and length-prefixes spanIds unambiguously', () => {
+    expect(computeSpanSignature([])).toBe('');
+    expect(computeSpanSignature(['', 'M05#actual.cat6.i1', 'M05#actual.cat6.i1'])).toBe(
+      '18:M05#actual.cat6.i1',
+    );
+
+    const sigA = computeSpanSignature([
+      'M10#actual.cat6.i1',
+      'M05#actual.cat6.i0',
+      'M10#actual.cat6.i1',
+    ]);
+    const sigB = computeSpanSignature([
+      'M05#actual.cat6.i0',
+      'M10#actual.cat6.i1',
+    ]);
+    expect(sigA).toBe(sigB);
+    expect(sigA).toBe('18:M05#actual.cat6.i0|18:M10#actual.cat6.i1');
+
+    // Unambiguous even when spanIds contain "|" or ":" delimiters
+    const tricky1 = computeSpanSignature(['a|3:xyz']);
+    const tricky2 = computeSpanSignature(['a', 'xyz']);
+    expect(tricky1).not.toBe(tricky2);
+    expect(tricky1).toBe('7:a|3:xyz');
+    expect(tricky2).toBe('1:a|3:xyz');
+  });
+
+  it('normalizes span-backed entity roles (project / scattered_item) to identical storage key and scopes adjustment/intro by categoryId', () => {
+    expect(normalizeOverrideLookupRole('project')).toBe('project');
+    expect(normalizeOverrideLookupRole('scattered_item')).toBe('project');
+    expect(normalizeOverrideLookupRole('category_adjustment')).toBe('category_adjustment');
+    expect(normalizeOverrideLookupRole('category_intro')).toBe('category_intro');
+
+    const spanSig = computeSpanSignature(['M04#actual.cat6.i0']);
+    const keyAsProject = buildSegmentOverrideStorageKey({
+      accountScope: 'user-01',
+      yearKey: 'year:2026',
+      sessionEpoch: 2,
+      role: 'project',
+      spanSignature: spanSig,
+    });
+    const keyAsScattered = buildSegmentOverrideStorageKey({
+      accountScope: 'user-01',
+      yearKey: 'year:2026',
+      sessionEpoch: 2,
+      role: 'scattered_item',
+      spanSignature: spanSig,
+    });
+    expect(keyAsProject).toBe(
+      `user-01::year:2026::e2::project::${spanSig}`,
+    );
+    expect(keyAsScattered).toBe(keyAsProject);
+
+    const adjKey = buildSegmentOverrideStorageKey({
+      accountScope: 'user-01',
+      yearKey: 'year:2026',
+      sessionEpoch: 2,
+      role: 'category_adjustment',
+      spanSignature: '',
+      categoryId: 8,
+    });
+    expect(adjKey).toBe('user-01::year:2026::e2::category_adjustment::cat_adj:8');
+
+    const introKey = buildSegmentOverrideStorageKey({
+      accountScope: 'user-01',
+      yearKey: 'year:2026',
+      sessionEpoch: 2,
+      role: 'category_intro',
+      spanSignature: '',
+      categoryId: 3,
+    });
+    expect(introKey).toBe('user-01::year:2026::e2::category_intro::cat_intro:3');
+  });
+});
+
+describe('Batch 3 D01: Real M10 Same-Cell Multi-Item Clauses, Cross-Month Deduplication & Scattered Numbering', () => {
+  it('D01-a: produces distinct ClauseProvenance entries with non-identical [rawStart, rawEnd) ranges for real M10 TRL/MRL 2 items in B8', async () => {
+    const fixturesDir = path.resolve(__dirname, 'fixtures');
+    const m10Buf = new Uint8Array(
+      fs.readFileSync(path.join(fixturesDir, 'monthly_10.xlsx')),
+    );
+    const { ledger } = await runAnnualSynthesisPipeline({
+      monthlyFiles: [{ filename: 'monthly_10.xlsx', buffer: m10Buf }],
+      metaOverrides: { year: 2026 },
+    });
+
+    const spanIndex = ledger.sourceSpanIndex!;
+    expect(spanIndex).toBeDefined();
+
+    // Locate TRL/MRL segment(s) in Category 6
+    const cat6Segs = ledger.document.categorySegments[6];
+    const trlClauses = cat6Segs
+      .filter(
+        (s) =>
+          s.titlePrefix.includes('TRL') ||
+          s.insertedFinalText.includes('TRL') ||
+          s.clauses?.some((c) => c.clauseText.includes('TRL') || c.clauseText.includes('Demo')),
+      )
+      .flatMap((s) => s.clauses ?? []);
+
+    // Even if disambiguation keeps M10 TRL/MRL items merged in 1 project or split into 2 entities,
+    // all M10 B8 TRL/MRL clauses must have distinct non-overlapping [rawStart, rawEnd) anchors!
+    const m10B8Anchors = trlClauses
+      .flatMap((c) => c.anchors)
+      .filter((a) => spanIndex.spansById[a.spanId]?.cellRef === 'B8');
+    expect(m10B8Anchors.length).toBeGreaterThanOrEqual(2);
+
+    const [a0, a1] = m10B8Anchors;
+    expect(a0.spanId).not.toBe(a1.spanId);
+    expect(a0.rawStart).not.toBe(a1.rawStart);
+    expect(a0.rawEnd).not.toBe(a1.rawEnd);
+    expect(a0.rawEnd).toBeLessThanOrEqual(a1.rawStart);
+
+    const rawCell0 = spanIndex.spansById[a0.spanId].rawCellText;
+    const slice0 = rawCell0.slice(a0.rawStart, a0.rawEnd);
+    const slice1 = rawCell0.slice(a1.rawStart, a1.rawEnd);
+    expect(slice0.length).toBeGreaterThan(5);
+    expect(slice1.length).toBeGreaterThan(5);
+    expect(slice0).not.toBe(slice1);
+    expect(slice0.length).toBeLessThan(rawCell0.length);
+    expect(slice1.length).toBeLessThan(rawCell0.length);
+
+    // Plan spans never appear in any segment clauses
+    const allClauseSpans = ITEI_CATEGORIES.flatMap((c) =>
+      ledger.document.categorySegments[c.id].flatMap((s) =>
+        (s.clauses ?? []).flatMap((cl) => cl.sourceSpanIds),
+      ),
+    );
+    for (const sid of allClauseSpans) {
+      expect(spanIndex.spansById[sid]?.section).toBe('actual');
+    }
+  });
+
+  it('D01-b: merges adjacent-month identical sentences within the SAME project (preserving all sourceSpanIds & anchors) while keeping separate scattered entities distinct with （1）（2） numbering and excluding plan spans', () => {
+    const categories = makeEmptyCategories();
+
+    const sM3 = 'M03#h_aaa#s_Sheet1#actual.B3.cat1.i0';
+    const sM4 = 'M04#h_bbb#s_Sheet1#actual.B3.cat1.i0';
+    const sPlan = 'M04#h_bbb#s_Sheet1#plan.B13.cat1.i0';
+
+    const sameProj = makeProject({
+      projectId: 'p-repeat',
+      canonicalName: '高温压力传感器研制',
+      shortCode: '高温传感器',
+      categoryId: 1,
+      activeMonths: [3, 4],
+      totalDays: 7,
+      totalCentiDays: 700,
+      allSourceSpanIds: [sM3, sM4, sPlan],
+    });
+    categories[1].projects = [sameProj];
+    categories[1].reconciledDays = 7;
+    categories[1].reconciledCentiDays = 700;
+
+    // Two distinct scattered entities with identical cleaned text in Month 3 and Month 4
+    const scatSpan1 = 'M03#h_aaa#s_Sheet1#actual.B8.cat6.i0';
+    const scatSpan2 = 'M04#h_bbb#s_Sheet1#actual.B8.cat6.i0';
+    const scat1 = makeProject({
+      projectId: 'scat-1',
+      canonicalName: '资料搜集与文献归档',
+      categoryId: 6,
+      activeMonths: [3],
+      totalDays: 2,
+      totalCentiDays: 200,
+      allSourceSpanIds: [scatSpan1],
+    });
+    const scat2 = makeProject({
+      projectId: 'scat-2',
+      canonicalName: '资料搜集与文献归档',
+      categoryId: 6,
+      activeMonths: [4],
+      totalDays: 2,
+      totalCentiDays: 200,
+      allSourceSpanIds: [scatSpan2],
+    });
+    categories[6].projects = [scat1, scat2];
+    categories[6].reconciledDays = 4;
+    categories[6].reconciledCentiDays = 400;
+
+    const ledgerCore = makeBaseLedgerCore({
+      categories,
+      projects: [sameProj, scat1, scat2],
+    });
+    ledgerCore.sourceSpanIndex = {
+      orderedActualSpanIds: [sM3, scatSpan1, sM4, scatSpan2],
+      orderedPlanSpanIds: [sPlan],
+      spansById: {
+        [sM3]: {
+          spanId: sM3,
+          fileHash: 'aaa',
+          filename: 'm3.xlsx',
+          sheetName: 'Sheet1',
+          confirmedMonth: 3,
+          monthSource: 'sheet_period',
+          section: 'actual',
+          originalCategoryId: 1,
+          cellRef: 'B3',
+          cColCellRef: 'C3',
+          itemIndex: 0,
+          rawCellText: '1.纵向项目执行\n(1) 【高温传感器】完成高温老化标定试验 - 3',
+          rawStart: 9,
+          rawEnd: 34,
+          rawText: '(1) 【高温传感器】完成高温老化标定试验 - 3',
+          cleanedText: '【高温传感器】完成高温老化标定试验',
+          rawBookCellText: '3',
+          bookCellCentiDays: 300,
+          itemizedCentiDays: 300,
+          isTruncatedFragment: false,
+        },
+        [sM4]: {
+          spanId: sM4,
+          fileHash: 'bbb',
+          filename: 'm4.xlsx',
+          sheetName: 'Sheet1',
+          confirmedMonth: 4,
+          monthSource: 'sheet_period',
+          section: 'actual',
+          originalCategoryId: 1,
+          cellRef: 'B3',
+          cColCellRef: 'C3',
+          itemIndex: 0,
+          rawCellText: '1.纵向项目执行\n1. 【高温传感器】完成高温老化标定试验（4天）',
+          rawStart: 9,
+          rawEnd: 33,
+          rawText: '1. 【高温传感器】完成高温老化标定试验（4天）',
+          cleanedText: '【高温传感器】完成高温老化标定试验（4天）',
+          rawBookCellText: '4',
+          bookCellCentiDays: 400,
+          itemizedCentiDays: 400,
+          isTruncatedFragment: false,
+        },
+        [sPlan]: {
+          spanId: sPlan,
+          fileHash: 'bbb',
+          filename: 'm4.xlsx',
+          sheetName: 'Sheet1',
+          confirmedMonth: 4,
+          monthSource: 'sheet_period',
+          section: 'plan',
+          originalCategoryId: 1,
+          cellRef: 'B13',
+          cColCellRef: 'C13',
+          itemIndex: 0,
+          rawCellText: '1.纵向项目执行\n下月计划推进结题预验收',
+          rawStart: 9,
+          rawEnd: 20,
+          rawText: '下月计划推进结题预验收',
+          cleanedText: '下月计划推进结题预验收',
+          rawBookCellText: '',
+          bookCellCentiDays: 0,
+          itemizedCentiDays: null,
+          isTruncatedFragment: false,
+        },
+        [scatSpan1]: {
+          spanId: scatSpan1,
+          fileHash: 'aaa',
+          filename: 'm3.xlsx',
+          sheetName: 'Sheet1',
+          confirmedMonth: 3,
+          monthSource: 'sheet_period',
+          section: 'actual',
+          originalCategoryId: 6,
+          cellRef: 'B8',
+          cColCellRef: 'C8',
+          itemIndex: 0,
+          rawCellText: '6.实验室和平台运维\n(1) 资料搜集与文献归档 - 2',
+          rawStart: 11,
+          rawEnd: 28,
+          rawText: '(1) 资料搜集与文献归档 - 2',
+          cleanedText: '资料搜集与文献归档',
+          rawBookCellText: '2',
+          bookCellCentiDays: 200,
+          itemizedCentiDays: 200,
+          isTruncatedFragment: false,
+        },
+        [scatSpan2]: {
+          spanId: scatSpan2,
+          fileHash: 'bbb',
+          filename: 'm4.xlsx',
+          sheetName: 'Sheet1',
+          confirmedMonth: 4,
+          monthSource: 'sheet_period',
+          section: 'actual',
+          originalCategoryId: 6,
+          cellRef: 'B8',
+          cColCellRef: 'C8',
+          itemIndex: 0,
+          rawCellText: '6.实验室和平台运维\n(1) 资料搜集与文献归档 - 2',
+          rawStart: 11,
+          rawEnd: 28,
+          rawText: '(1) 资料搜集与文献归档 - 2',
+          cleanedText: '资料搜集与文献归档',
+          rawBookCellText: '2',
+          itemizedCentiDays: 200,
+          bookCellCentiDays: 200,
+          isTruncatedFragment: false,
+        },
+      },
+    };
+
+    const doc = synthesizeAssessmentDocument(ledgerCore, null, null, {
+      scatteredProjectIds: new Set(['scat-1', 'scat-2']),
+    });
+
+    // 1. Same confirmed project merges adjacent-month identical sentence ONCE with BOTH spans & anchors, excluding plan span
+    const projSeg = doc.categorySegments[1][0];
+    expect(projSeg.role).toBe('project');
+    expect(projSeg.spanSignature).toBe(computeSpanSignature([sM3, sM4]));
+    expect(projSeg.insertedFinalText).toBe('，完成高温老化标定试验。');
+    expect(projSeg.insertedFinalText).not.toContain('下月计划');
+    expect(projSeg.clauses).toHaveLength(1);
+    expect(projSeg.clauses![0].originKind).toBe('raw');
+    expect(projSeg.clauses![0].clauseText).toBe('完成高温老化标定试验');
+    expect(projSeg.clauses![0].sourceSpanIds).toEqual([sM3, sM4]);
+    expect(projSeg.clauses![0].anchors).toEqual([
+      { spanId: sM3, rawStart: 9, rawEnd: 34 },
+      { spanId: sM4, rawStart: 9, rawEnd: 33 },
+    ]);
+
+    // 2. Separate scattered entities NEVER deduplicate across entities; use （1）（2） without month diary tags
+    const cat6Segs = doc.categorySegments[6];
+    expect(cat6Segs).toHaveLength(2);
+    expect(cat6Segs[0].role).toBe('scattered_item');
+    expect(cat6Segs[0].listIndexLabel).toBe('（1）');
+    expect(cat6Segs[0].titlePrefix).toBe('');
+    expect(cat6Segs[0].insertedFinalText).toBe('资料搜集与文献归档。');
+    expect(cat6Segs[0].insertedFinalText).not.toMatch(/3月/);
+
+    expect(cat6Segs[1].role).toBe('scattered_item');
+    expect(cat6Segs[1].listIndexLabel).toBe('（2）');
+    expect(cat6Segs[1].titlePrefix).toBe('');
+    expect(cat6Segs[1].insertedFinalText).toBe('资料搜集与文献归档。');
+    expect(cat6Segs[1].insertedFinalText).not.toMatch(/4月/);
+  });
+});
+
+describe('Batch 3 D02–D04: Exact Override Recovery, Hours Conflict Warning, Orphaned References & Manual Provenance', () => {
+  it('D02: recovers custom override by exact spanSignature across rename, cross-category move & unrelated merges, warns inline on hours conflict, and honors explicit empty "" override', () => {
+    const spansA = ['M04#actual.cat6.i0', 'M08#actual.cat6.i0'];
+    const sigA = computeSpanSignature(spansA);
+    const keyA = buildSegmentOverrideStorageKey({
+      accountScope: 'acc-1',
+      yearKey: 'year:2026',
+      sessionEpoch: 3,
+      role: 'project',
+      spanSignature: sigA,
+    });
+
+    const customDraftA = '自主编写的系统全链路测试与交付总结（累计投入15天）。';
+    const segmentOverrides = {
+      [keyA]: {
+        storageKey: keyA,
+        accountScope: 'acc-1',
+        yearKey: 'year:2026' as const,
+        sessionEpoch: 3,
+        role: 'project' as const,
+        categoryId: 6 as ITEICategoryId,
+        spanSignature: sigA,
+        anchorSpanIds: spansA,
+        originalProjectName: '旧版试验平台',
+        months: [4, 8],
+        customText: customDraftA,
+        updatedAtRevision: 4,
+      },
+    };
+
+    // Unrelated B & C merged in Cat 5 with higher days (so A shifts to index 1 in Cat 5),
+    // while A is renamed, moved from Cat 6 -> Cat 5, and reconciled hours changed from 15 -> 12 days!
+    const categories = makeEmptyCategories();
+    const mergedBC = makeProject({
+      projectId: 'p-bc-merged',
+      canonicalName: '行业调研联合专项',
+      categoryId: 5,
+      activeMonths: [2, 6],
+      totalDays: 20,
+      totalCentiDays: 2000,
+      allSourceSpanIds: ['M02#actual.cat5.i0', 'M06#actual.cat5.i0'],
+    });
+    const movedRenamedA = makeProject({
+      projectId: 'p-new-entity-id-for-a',
+      canonicalName: '新命名平台支撑专项',
+      categoryId: 5,
+      observedCategories: [5, 6],
+      activeMonths: [4, 8],
+      totalDays: 12,
+      totalCentiDays: 1200,
+      allSourceSpanIds: [...spansA].reverse(),
+    });
+    categories[5].projects = [mergedBC, movedRenamedA];
+    categories[5].reconciledDays = 32;
+    categories[5].reconciledCentiDays = 3200;
+
+    const core = makeBaseLedgerCore({
+      categories,
+      projects: [mergedBC, movedRenamedA],
+    });
+
+    const doc = synthesizeAssessmentDocument(core, null, null, {
+      accountScope: 'acc-1',
+      yearKey: 'year:2026',
+      sessionEpoch: 3,
+      segmentOverrides,
+    });
+
+    const segBC = doc.categorySegments[5][0];
+    const segA = doc.categorySegments[5][1];
+
+    // Custom text appears ONLY on segA, never on segBC
+    expect(segBC.hasCustomOverride).toBeFalsy();
+    expect(resolveActiveSegmentText(segBC)).not.toContain('自主编写');
+
+    expect(segA.mode).toBe('custom');
+    expect(segA.hasCustomOverride).toBe(true);
+    expect(segA.customText).toBe(customDraftA);
+    expect(resolveActiveSegmentText(segA)).toBe(customDraftA);
+    // Title prefix refreshed independently to new canonicalName
+    expect(segA.titlePrefix).toBe('新命名平台支撑专项：');
+    // Inline hours conflict warning triggered (15天 in customText vs 12天 reconciled) without altering customText
+    expect(segA.hoursConflictWarning).toBeDefined();
+    expect(segA.hoursConflictWarning).toContain('15');
+    expect(segA.hoursConflictWarning).toContain('12');
+
+    // Cross-account / cross-year / stale-epoch isolation
+    const wrongEpochDoc = synthesizeAssessmentDocument(core, null, null, {
+      accountScope: 'acc-1',
+      yearKey: 'year:2026',
+      sessionEpoch: 4,
+      segmentOverrides,
+    });
+    expect(wrongEpochDoc.categorySegments[5][1].hasCustomOverride).toBeFalsy();
+
+    // Explicit empty string "" override is honored as active empty string, distinct from unset
+    const emptyOverrides = {
+      [keyA]: {
+        ...segmentOverrides[keyA],
+        customText: '',
+      },
+    };
+    const emptyDoc = synthesizeAssessmentDocument(core, null, null, {
+      accountScope: 'acc-1',
+      yearKey: 'year:2026',
+      sessionEpoch: 3,
+      segmentOverrides: emptyOverrides,
+    });
+    const emptySegA = emptyDoc.categorySegments[5][1];
+    expect(emptySegA.mode).toBe('custom');
+    expect(emptySegA.hasCustomOverride).toBe(true);
+    expect(emptySegA.customText).toBe('');
+    expect(resolveActiveSegmentText(emptySegA)).toBe('');
+    expect(emptySegA.clauses).toEqual([]);
+  });
+
+  it('D03 & D04: surfaces OrphanedDraftReference cards on merge without auto-concatenation, auto-restores both on exact split-back, tracks manual clause provenance without fake highlights, and permanently clears deleted overrides', () => {
+    const spanA = 'M03#actual.cat6.i0';
+    const spanB = 'M05#actual.cat6.i0';
+    const sigA = computeSpanSignature([spanA]);
+    const sigB = computeSpanSignature([spanB]);
+    const keyA = buildSegmentOverrideStorageKey({
+      accountScope: 'acc-1',
+      yearKey: 'year:2026',
+      sessionEpoch: 1,
+      role: 'project',
+      spanSignature: sigA,
+    });
+    const keyB = buildSegmentOverrideStorageKey({
+      accountScope: 'acc-1',
+      yearKey: 'year:2026',
+      sessionEpoch: 1,
+      role: 'project',
+      spanSignature: sigB,
+    });
+
+    const segmentOverrides: Record<string, any> = {
+      [keyA]: {
+        storageKey: keyA,
+        accountScope: 'acc-1',
+        yearKey: 'year:2026' as const,
+        sessionEpoch: 1,
+        role: 'project' as const,
+        categoryId: 6 as ITEICategoryId,
+        spanSignature: sigA,
+        anchorSpanIds: [spanA],
+        originalProjectName: '知识库模块A',
+        months: [3],
+        customText: '手改稿A：完成检索接口原型验证。',
+        updatedAtRevision: 2,
+      },
+      [keyB]: {
+        storageKey: keyB,
+        accountScope: 'acc-1',
+        yearKey: 'year:2026' as const,
+        sessionEpoch: 1,
+        role: 'project' as const,
+        categoryId: 6 as ITEICategoryId,
+        spanSignature: sigB,
+        anchorSpanIds: [spanB],
+        originalProjectName: '知识库模块B',
+        months: [5],
+        customText: '手改稿B：完成权限与审计模块联调。',
+        updatedAtRevision: 3,
+      },
+    };
+
+    // 1. Merge A + B into AB -> fresh auto draft on AB, 2 orphaned reference cards linked to AB
+    const catMerged = makeEmptyCategories();
+    const projAB = makeProject({
+      projectId: 'p-ab',
+      canonicalName: '知识库一体化平台',
+      categoryId: 6,
+      activeMonths: [3, 5],
+      totalDays: 10,
+      totalCentiDays: 1000,
+      monthlyMatrix: {
+        3: {
+          month: 3,
+          active: true,
+          phase: '原型研发',
+          allocatedDays: 4,
+          summaryText: '完成检索接口设计',
+          sourceSpanIds: [spanA],
+          originalCategoryId: 6,
+        },
+        5: {
+          month: 5,
+          active: true,
+          phase: '系统迭代',
+          allocatedDays: 6,
+          summaryText: '完成审计日志开发',
+          sourceSpanIds: [spanB],
+          originalCategoryId: 6,
+        },
+      },
+      allSourceSpanIds: [spanA, spanB],
+    });
+    catMerged[6].projects = [projAB];
+    catMerged[6].reconciledDays = 10;
+    catMerged[6].reconciledCentiDays = 1000;
+
+    const mergedDoc = synthesizeAssessmentDocument(
+      makeBaseLedgerCore({ categories: catMerged, projects: [projAB] }),
+      null,
+      null,
+      {
+        accountScope: 'acc-1',
+        yearKey: 'year:2026',
+        sessionEpoch: 1,
+        segmentOverrides,
+      },
+    );
+    const segAB = mergedDoc.categorySegments[6][0];
+    expect(segAB.hasCustomOverride).toBeFalsy();
+    expect(resolveActiveSegmentText(segAB)).not.toContain('手改稿A');
+    expect(resolveActiveSegmentText(segAB)).not.toContain('手改稿B');
+
+    const orphanedMerged = computeOrphanedDraftReferences({
+      accountScope: 'acc-1',
+      yearKey: 'year:2026',
+      sessionEpoch: 1,
+      activeSegments: mergedDoc.categorySegments[6],
+      segmentOverrides,
+    });
+    expect(orphanedMerged.orphanedDrafts).toHaveLength(2);
+    expect(orphanedMerged.orphanedBySegmentId[segAB.segmentId]).toHaveLength(2);
+    expect(
+      orphanedMerged.orphanedDrafts.map((o) => o.originalProjectName).sort(),
+    ).toEqual(['知识库模块A', '知识库模块B']);
+
+    // 2. Split AB back into exact original sets A and B -> both custom overrides automatically restore!
+    const catSplit = makeEmptyCategories();
+    const projA = makeProject({
+      projectId: 'p-a-restored',
+      canonicalName: '知识库模块A',
+      categoryId: 6,
+      activeMonths: [3],
+      totalDays: 4,
+      totalCentiDays: 400,
+      allSourceSpanIds: [spanA],
+    });
+    const projB = makeProject({
+      projectId: 'p-b-restored',
+      canonicalName: '知识库模块B',
+      categoryId: 6,
+      activeMonths: [5],
+      totalDays: 6,
+      totalCentiDays: 600,
+      allSourceSpanIds: [spanB],
+    });
+    catSplit[6].projects = [projA, projB];
+    catSplit[6].reconciledDays = 10;
+    catSplit[6].reconciledCentiDays = 1000;
+
+    const splitCore = makeBaseLedgerCore({
+      categories: catSplit,
+      projects: [projA, projB],
+    });
+    const splitDoc = synthesizeAssessmentDocument(splitCore, null, null, {
+      accountScope: 'acc-1',
+      yearKey: 'year:2026',
+      sessionEpoch: 1,
+      segmentOverrides,
+    });
+    expect(resolveActiveSegmentText(splitDoc.categorySegments[6][0])).toBe(
+      '手改稿A：完成检索接口原型验证。',
+    );
+    expect(resolveActiveSegmentText(splitDoc.categorySegments[6][1])).toBe(
+      '手改稿B：完成权限与审计模块联调。',
+    );
+    const orphanedAfterSplit = computeOrphanedDraftReferences({
+      accountScope: 'acc-1',
+      yearKey: 'year:2026',
+      sessionEpoch: 1,
+      activeSegments: splitDoc.categorySegments[6],
+      segmentOverrides,
+    });
+    expect(orphanedAfterSplit.orphanedDrafts).toHaveLength(0);
+
+    // 3. Custom clause provenance rules (§4.5 line 259): verbatim keeps anchors, rewrite gets segment spans + anchors:[], added sentence gets spans:[] + anchors:[]
+    const sigAB = computeSpanSignature([spanA, spanB]);
+    const keyAB = buildSegmentOverrideStorageKey({
+      accountScope: 'acc-1',
+      yearKey: 'year:2026',
+      sessionEpoch: 1,
+      role: 'project',
+      spanSignature: sigAB,
+    });
+    const adjKey8 = buildSegmentOverrideStorageKey({
+      accountScope: 'acc-1',
+      yearKey: 'year:2026',
+      sessionEpoch: 1,
+      role: 'category_adjustment',
+      spanSignature: 'cat_adj:8',
+      categoryId: 8,
+    });
+
+    catMerged[8].reconciledDays = 5;
+    catMerged[8].reconciledCentiDays = 500;
+    catMerged[8].nonProjectDaysAdjustment = 5;
+    catMerged[8].nonProjectAdjustmentCentiDays = 500;
+
+    const customClauseDoc = synthesizeAssessmentDocument(
+      makeBaseLedgerCore({ categories: catMerged, projects: [projAB] }),
+      null,
+      null,
+      {
+        accountScope: 'acc-1',
+        yearKey: 'year:2026',
+        sessionEpoch: 1,
+        segmentOverrides: {
+          [keyAB]: {
+            storageKey: keyAB,
+            accountScope: 'acc-1',
+            yearKey: 'year:2026',
+            sessionEpoch: 1,
+            role: 'project',
+            categoryId: 6,
+            spanSignature: sigAB,
+            anchorSpanIds: [spanA, spanB],
+            originalProjectName: '知识库一体化平台',
+            months: [3, 5],
+            // Verbatim clause 1 ("完成检索接口设计") + rewritten clause 2 + newly added extra sentence!
+            customText:
+              '完成检索接口设计；重构审计日志与权限核验闭环。人工补充新员工培训分享1场。',
+            updatedAtRevision: 5,
+          },
+          [adjKey8]: {
+            storageKey: adjKey8,
+            accountScope: 'acc-1',
+            yearKey: 'year:2026',
+            sessionEpoch: 1,
+            role: 'category_adjustment',
+            categoryId: 8,
+            spanSignature: 'cat_adj:8',
+            anchorSpanIds: [],
+            originalProjectName: '其他分类调整说明',
+            months: [9],
+            customText: '承担部门日常保密检查与公共资产盘点配合工作（5天）。',
+            updatedAtRevision: 5,
+          },
+        },
+      },
+    );
+
+    const editedSegAB = customClauseDoc.categorySegments[6][0];
+    expect(editedSegAB.clauses).toHaveLength(3);
+    // Clause 0 matched verbatim -> keeps original 'raw' originKind and exact anchor
+    expect(editedSegAB.clauses![0].originKind).toBe('raw');
+    expect(editedSegAB.clauses![0].sourceSpanIds).toEqual([spanA]);
+    expect(editedSegAB.clauses![0].anchors.length).toBe(1);
+    // Clause 1 is primary rewritten clause -> 'manual', segment sourceSpanIds, NO fabricated single-cell anchors
+    expect(editedSegAB.clauses![1].originKind).toBe('manual');
+    expect(editedSegAB.clauses![1].sourceSpanIds).toEqual([spanA, spanB]);
+    expect(editedSegAB.clauses![1].anchors).toEqual([]);
+    // Clause 2 is extra added sentence -> 'manual', empty sourceSpanIds, empty anchors ("人工补充，无直接来源")
+    expect(editedSegAB.clauses![2].originKind).toBe('manual');
+    expect(editedSegAB.clauses![2].sourceSpanIds).toEqual([]);
+    expect(editedSegAB.clauses![2].anchors).toEqual([]);
+
+    // Adjustment-only segment override in Cat 8
+    const editedAdj8 = customClauseDoc.categorySegments[8][0];
+    expect(editedAdj8.mode).toBe('custom');
+    expect(editedAdj8.hasCustomOverride).toBe(true);
+    expect(editedAdj8.hoursConflictWarning).toBeUndefined(); // 5天 === 5天 reconciled
+    expect(editedAdj8.clauses).toHaveLength(1);
+    expect(editedAdj8.clauses![0].originKind).toBe('manual');
+    expect(editedAdj8.clauses![0].sourceSpanIds).toEqual([]);
+    expect(editedAdj8.clauses![0].anchors).toEqual([]);
+
+    // 4. D04: Deleting override key ("恢复自动生成稿") permanently clears override and never rebounds
+    delete segmentOverrides[keyA];
+    const afterClearDoc = synthesizeAssessmentDocument(splitCore, null, null, {
+      accountScope: 'acc-1',
+      yearKey: 'year:2026',
+      sessionEpoch: 1,
+      segmentOverrides,
+    });
+    const clearedSegA = afterClearDoc.categorySegments[6][0];
+    expect(clearedSegA.hasCustomOverride).toBeFalsy();
+    expect(clearedSegA.customText).toBeUndefined();
+
+    // 5. [Review BLOCKER-6] Multi-sentence full-paragraph free rewrite (zero verbatim matches) keeps segmentSourceSpanIds on the whole rewrite without splitting on '。' to strip sentence 2+
+    const fullRewriteDoc = synthesizeAssessmentDocument(
+      makeBaseLedgerCore({ categories: catMerged, projects: [projAB] }),
+      null,
+      null,
+      {
+        accountScope: 'acc-1',
+        yearKey: 'year:2026',
+        sessionEpoch: 1,
+        segmentOverrides: {
+          [keyAB]: {
+            storageKey: keyAB,
+            accountScope: 'acc-1',
+            yearKey: 'year:2026',
+            sessionEpoch: 1,
+            role: 'project',
+            categoryId: 6,
+            spanSignature: sigAB,
+            anchorSpanIds: [spanA, spanB],
+            originalProjectName: '知识库一体化平台',
+            months: [3, 5],
+            customText:
+              '围绕科研知识库一体化平台建设，完成检索接口架构重构。实现权限核验与全链路审计日志闭环运行。',
+            updatedAtRevision: 6,
+          },
+        },
+      },
+    );
+    const fullRewriteSeg = fullRewriteDoc.categorySegments[6][0];
+    expect(fullRewriteSeg.clauses).toHaveLength(1);
+    expect(fullRewriteSeg.clauses![0].originKind).toBe('manual');
+    expect(fullRewriteSeg.clauses![0].sourceSpanIds).toEqual([spanA, spanB]);
+    expect(fullRewriteSeg.clauses![0].anchors).toEqual([]);
+    expect(resolveActiveSegmentText(clearedSegA)).toBe(
+      clearedSegA.insertedFinalText.trim(),
+    );
+    expect(resolveActiveSegmentText(clearedSegA)).not.toContain('手改稿A');
+  });
+});
+
+describe('Batch 3 §4.6 & §5.2: QuickPresetSelections, reconcileFlagshipSelections, docFieldOverrides & buildFinalizedDocument', () => {
+  function buildMultiCategoryCore() {
+    const categories = makeEmptyCategories();
+    const pLong = makeProject({
+      projectId: 'p-long-1',
+      canonicalName: '高精度光纤传感专项',
+      shortCode: '光纤传感',
+      categoryId: 1,
+      activeMonths: [2, 6, 10],
+      startPhase: '调研设计',
+      currentPhase: '验收交付',
+      totalDays: 30,
+      totalCentiDays: 3000,
+      monthlyMatrix: {
+        2: {
+          month: 2,
+          active: true,
+          phase: '调研设计',
+          allocatedDays: 8,
+          summaryText: '完成光纤传感总体方案论证与指标分解',
+          sourceSpanIds: ['M02#actual.cat1.i0'],
+          originalCategoryId: 1,
+        },
+        6: {
+          month: 6,
+          active: true,
+          phase: '原型研发',
+          allocatedDays: 10,
+          summaryText: '完成传感解调样机搭建与初步联调（完成度60%）',
+          sourceSpanIds: ['M06#actual.cat1.i0'],
+          originalCategoryId: 1,
+        },
+        10: {
+          month: 10,
+          active: true,
+          phase: '验收交付',
+          allocatedDays: 12,
+          summaryText: '完成第三方检测试验与课题结题验收材料交付（完成度100%）',
+          sourceSpanIds: ['M10#actual.cat1.i0'],
+          originalCategoryId: 1,
+        },
+      },
+      latestStateMetrics: [
+        {
+          key: '完成进度',
+          kind: 'LATEST_WINS',
+          valueText: '完成度100%',
+          numericValue: 100,
+          unit: '%',
+          sourceSpanId: 'M10#actual.cat1.i0',
+          month: 10,
+          supersededHistory: [
+            { month: 6, valueText: '完成度60%', sourceSpanId: 'M06#actual.cat1.i0' },
+          ],
+        },
+      ],
+      finalMilestoneSummary: '完成第三方检测试验与课题结题验收材料交付（完成度100%）',
+      allSourceSpanIds: ['M02#actual.cat1.i0', 'M06#actual.cat1.i0', 'M10#actual.cat1.i0'],
+    });
+    categories[1].projects = [pLong];
+    categories[1].reconciledDays = 30;
+    categories[1].reconciledCentiDays = 3000;
+
+    const pGov = makeProject({
+      projectId: 'p-gov-1',
+      canonicalName: '高端仪器产业链专题调研',
+      categoryId: 5,
+      activeMonths: [5],
+      totalDays: 12,
+      totalCentiDays: 1200,
+      finalMilestoneSummary: '完成高端仪器产业链专题调研报告并上报主管部门',
+      allSourceSpanIds: ['M05#actual.cat5.i0'],
+    });
+    categories[5].projects = [pGov];
+    categories[5].reconciledDays = 12;
+    categories[5].reconciledCentiDays = 1200;
+
+    const pPlat = makeProject({
+      projectId: 'p-plat-1',
+      canonicalName: '科研知识库检索平台',
+      categoryId: 6,
+      activeMonths: [4, 9],
+      totalDays: 18.25,
+      totalCentiDays: 1825,
+      finalMilestoneSummary: '完成科研知识库检索平台v2.0上线与权限治理',
+      allSourceSpanIds: ['M04#actual.cat6.i0', 'M09#actual.cat6.i0'],
+    });
+    categories[6].projects = [pPlat];
+    categories[6].reconciledDays = 18.25;
+    categories[6].reconciledCentiDays = 1825;
+
+    const pStd = makeProject({
+      projectId: 'p-std-1',
+      canonicalName: '智能传感器接口技术规范',
+      categoryId: 7,
+      activeMonths: [7],
+      totalDays: 6,
+      totalCentiDays: 600,
+      finalMilestoneSummary: '完成智能传感器接口技术规范国家标准征求意见稿编制',
+      allSourceSpanIds: ['M07#actual.cat7.i0'],
+    });
+    categories[7].projects = [pStd];
+    categories[7].reconciledDays = 6;
+    categories[7].reconciledCentiDays = 600;
+
+    const projects = [pLong, pGov, pPlat, pStd];
+    const core = makeBaseLedgerCore({
+      meta: {
+        employeeName: '林远航',
+        department: '传感与仪器中心',
+        jobTitle: '工程师',
+      },
+      categories,
+      projects,
+    });
+    core.totalAnnualCentiDays = 6625;
+    core.totalAnnualDays = 66.25;
+    return { core, pLong, pGov, pPlat, pStd };
+  }
+
+  it('applies QuickPresetSelections (jobTitleOverride, roleFocus, proseVerbosity, flagshipProjectIds, selfEvalTags, nextYearMotto) & reconcileFlagshipSelections', () => {
+    const { core, pLong, pGov, pPlat, pStd } = buildMultiCategoryCore();
+
+    // 1. reconcileFlagshipSelections validates existence and exact spanSignature invariance (P1-03)
+    const previousSigById: Record<string, string> = {
+      [pPlat.projectId]: computeSpanSignature(pPlat.allSourceSpanIds),
+      [pLong.projectId]: computeSpanSignature(['M02#actual.cat1.i0']), // mutated after merge!
+      'p-deleted': computeSpanSignature(['M01#actual.cat3.i0']),
+    };
+    const reconciledFlagships = reconcileFlagshipSelections(
+      [pPlat.projectId, pLong.projectId, 'p-deleted', pStd.projectId],
+      previousSigById,
+      [pLong, pGov, pPlat, pStd],
+    );
+    expect(reconciledFlagships.validProjectIds).toEqual([
+      pPlat.projectId,
+      pStd.projectId,
+    ]);
+    expect(reconciledFlagships.invalidatedProjectIds).toEqual([
+      pLong.projectId,
+      'p-deleted',
+    ]);
+
+    // 2. roleFocus reorders overview intro, goalsOverview, and pillars
+    const docSupportFocus = synthesizeAssessmentDocument(core, null, null, {
+      quickSelections: {
+        jobTitleOverride: '正高级工程师',
+        roleFocus: 'support_std',
+        proseVerbosity: 'phase_summary',
+        flagshipProjectIds: [pStd.projectId, pPlat.projectId],
+        selfEvalTags: ['quality_secrecy', 'deep_innovation'],
+        nextYearMotto: NEXT_YEAR_MOTTOS[1],
+      },
+    });
+
+    expect(docSupportFocus.jobTitle).toBe('正高级工程师');
+    expect(docSupportFocus.employeeName).toBe('林远航');
+
+    // Under support_std focus, policy support / standard themes precede longitudinal research
+    expect(
+      docSupportFocus.reportOverviewIntro.indexOf('行业政策与专项材料支撑'),
+    ).toBeLessThan(
+      docSupportFocus.reportOverviewIntro.indexOf('纵向科研项目攻关'),
+    );
+    expect(docSupportFocus.reportOverviewPillars).toMatch(
+      /^全年重点完成：1）(?:完成上级部门|开展技术标准)/,
+    );
+
+    const docPlatformFocus = synthesizeAssessmentDocument(core, null, null, {
+      quickSelections: {
+        roleFocus: 'platform_mgmt',
+        proseVerbosity: 'concise_exec',
+      },
+    });
+    expect(
+      docPlatformFocus.reportOverviewIntro.indexOf('数字化平台与工具链建设'),
+    ).toBeLessThan(
+      docPlatformFocus.reportOverviewIntro.indexOf('纵向科研项目攻关'),
+    );
+    expect(docPlatformFocus.reportOverviewPillars).toMatch(
+      /^全年重点完成：1）推进产业数据底座/,
+    );
+
+    // 3. proseVerbosity comparison: full_preserve vs phase_summary vs concise_exec
+    const docFull = synthesizeAssessmentDocument(core, null, null, {
+      quickSelections: { proseVerbosity: 'full_preserve' },
+    });
+    const segFull = docFull.categorySegments[1][0];
+    const segPhase = docSupportFocus.categorySegments[1][0];
+    const segConcise = docPlatformFocus.categorySegments[1][0];
+
+    expect(segFull.clauses).toHaveLength(3);
+    expect(segPhase.insertedFinalText).toContain('阶段');
+    expect(segPhase.insertedFinalText).toContain('完成度100%');
+    expect(segPhase.clauses!.every((c) => c.originKind === 'synthesized')).toBe(
+      true,
+    );
+    // All 3 spans are preserved across phase_summary and concise_exec clauses
+    expect(
+      new Set(segPhase.clauses!.flatMap((c) => c.sourceSpanIds)),
+    ).toEqual(new Set(pLong.allSourceSpanIds));
+    expect(
+      new Set(segConcise.clauses!.flatMap((c) => c.sourceSpanIds)),
+    ).toEqual(new Set(pLong.allSourceSpanIds));
+    expect(segConcise.insertedFinalText.length).toBeLessThan(
+      segFull.insertedFinalText.length,
+    );
+    expect(segConcise.insertedFinalText.endsWith('。')).toBe(true);
+
+    // 4. flagshipProjectIds drives support & tech achievements
+    expect(docSupportFocus.flagshipSupportAchievements).toContain(
+      '《智能传感器接口技术规范》',
+    );
+    expect(docSupportFocus.flagshipTechAchievements).toContain(
+      '科研知识库检索平台',
+    );
+
+    // 5. selfEvalTags & nextYearMotto drive selfEvaluation and effortDirections
+    expect(docSupportFocus.selfEvaluation).toContain('保密');
+    expect(docSupportFocus.selfEvaluation).toContain('创新');
+    expect(docSupportFocus.effortDirections).toContain(NEXT_YEAR_MOTTOS[1]);
+  });
+
+  it('applies docFieldOverrides and builds deeply frozen FinalizedDocument snapshot with exact CentiDays and active empty "" override preservation', () => {
+    const { core, pLong, pPlat } = buildMultiCategoryCore();
+    const sigLong = computeSpanSignature(pLong.allSourceSpanIds);
+    const sigPlat = computeSpanSignature(pPlat.allSourceSpanIds);
+
+    const keyLong = buildSegmentOverrideStorageKey({
+      accountScope: 'acc-9',
+      yearKey: 'year:2026',
+      sessionEpoch: 2,
+      role: 'project',
+      spanSignature: sigLong,
+    });
+    const keyPlat = buildSegmentOverrideStorageKey({
+      accountScope: 'acc-9',
+      yearKey: 'year:2026',
+      sessionEpoch: 2,
+      role: 'project',
+      spanSignature: sigPlat,
+    });
+
+    const synthOpts = {
+      accountScope: 'acc-9',
+      yearKey: 'year:2026' as const,
+      sessionEpoch: 2,
+      documentRevision: 7,
+      sourceManifestHash: 'manifest-sha256-xyz',
+      quickSelections: {
+        flagshipProjectIds: [pPlat.projectId, 'stale-nonexistent-id'],
+        nextYearMotto: NEXT_YEAR_MOTTOS[2],
+      },
+      docFieldOverrides: {
+        employeeName: '周明轩',
+        department: '智能传感研究室',
+        jobTitle: '高级工程师',
+        goalsOverview: '人工审定年度总目标。',
+        'categoryGoals:1': '人工审定纵向目标。',
+        'categoryIntro:1': '人工审定纵向导语（30天）。',
+        selfEvaluation: '人工审定自我评价。',
+        suggestions: '人工审定意见建议。',
+      },
+      segmentOverrides: {
+        [keyLong]: {
+          storageKey: keyLong,
+          accountScope: 'acc-9',
+          yearKey: 'year:2026' as const,
+          sessionEpoch: 2,
+          role: 'project' as const,
+          categoryId: 1 as ITEICategoryId,
+          spanSignature: sigLong,
+          anchorSpanIds: pLong.allSourceSpanIds,
+          originalProjectName: pLong.canonicalName,
+          months: [2, 6, 10],
+          customText: '手改纵向结题总结正文。',
+          updatedAtRevision: 6,
+        },
+        // Explicit empty string "" override on pPlat must NOT fall back to finalMilestoneSummary!
+        [keyPlat]: {
+          storageKey: keyPlat,
+          accountScope: 'acc-9',
+          yearKey: 'year:2026' as const,
+          sessionEpoch: 2,
+          role: 'project' as const,
+          categoryId: 6 as ITEICategoryId,
+          spanSignature: sigPlat,
+          anchorSpanIds: pPlat.allSourceSpanIds,
+          originalProjectName: pPlat.canonicalName,
+          months: [4, 9],
+          customText: '',
+          updatedAtRevision: 7,
+        },
+      },
+    };
+
+    const ledger = assembleCanonicalLedger(core, null, null, synthOpts);
+    const finalized = buildFinalizedDocument(ledger, synthOpts);
+
+    // Deep immutability check
+    expect(Object.isFrozen(finalized)).toBe(true);
+    expect(Object.isFrozen(finalized.orderedCategoryBlocks)).toBe(true);
+    expect(Object.isFrozen(finalized.categories[1])).toBe(true);
+    expect(Object.isFrozen(finalized.categories[1].segments)).toBe(true);
+    expect(Object.isFrozen(finalized.categories[1].segments[0])).toBe(true);
+    expect(Object.isFrozen(finalized.categories[1].segments[0].clauses)).toBe(true);
+
+    // Metadata & docFieldOverrides
+    expect(finalized.documentRevision).toBe(7);
+    expect(finalized.accountScope).toBe('acc-9');
+    expect(finalized.yearKey).toBe('year:2026');
+    expect(finalized.sessionEpoch).toBe(2);
+    expect(finalized.sourceManifestHash).toBe('manifest-sha256-xyz');
+    expect(finalized.employeeName).toBe('周明轩');
+    expect(finalized.department).toBe('智能传感研究室');
+    expect(finalized.jobTitle).toBe('高级工程师');
+    expect(finalized.goalsOverview).toBe('人工审定年度总目标。');
+    expect(finalized.categoryGoals[1]).toBe('人工审定纵向目标。');
+    expect(finalized.categoryExecutionIntro[1]).toBe('人工审定纵向导语（30天）。');
+    expect(finalized.selfEvaluation).toBe('人工审定自我评价。');
+    expect(finalized.suggestions).toBe('人工审定意见建议。');
+    expect(finalized.nextYearMotto).toBe(NEXT_YEAR_MOTTOS[2]);
+    expect(finalized.flagshipProjectIds).toEqual([pPlat.projectId]);
+
+    // Exact CentiDays conservation across snapshot
+    expect(finalized.totalAnnualCentiDays).toBe(6625);
+    expect(finalized.reportOverviewIntro).toContain('66.25');
+    expect(finalized.orderedCategoryBlocks.map((b) => b.categoryId)).toEqual([
+      1, 2, 3, 4, 5, 6, 7, 8,
+    ]);
+    const blockSum = finalized.orderedCategoryBlocks.reduce(
+      (acc, b) => acc + b.reconciledCentiDays,
+      0,
+    );
+    expect(blockSum).toBe(6625);
+
+    // Custom override resolved on Cat 1 segment
+    const snapCat1Seg = finalized.categories[1].segments[0];
+    expect(snapCat1Seg.isCustomOverridden).toBe(true);
+    expect(snapCat1Seg.resolvedBodyText).toBe('手改纵向结题总结正文。');
+    expect(snapCat1Seg.renderedFullText).toBe('【光纤传感】手改纵向结题总结正文。');
+    expect(snapCat1Seg.reconciledCentiDays).toBe(3000);
+
+    // Active empty "" override on Cat 6 segment stays "" (NEVER falls back to finalMilestoneSummary!)
+    const snapCat6Seg = finalized.categories[6].segments[0];
+    expect(snapCat6Seg.isCustomOverridden).toBe(true);
+    expect(snapCat6Seg.resolvedBodyText).toBe('');
+    expect(snapCat6Seg.renderedFullText).toBe('');
+    expect(snapCat6Seg.reconciledCentiDays).toBe(1825);
   });
 });

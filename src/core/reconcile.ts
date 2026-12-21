@@ -1414,6 +1414,14 @@ export function reconcileAnnualLedger(params: {
         .filter(Boolean)
         .join('；');
 
+      const originalCategoryBySpanId: Record<string, ITEICategoryId> = {};
+      for (const s of mSpans) {
+        originalCategoryBySpanId[s.spanId] = s.categoryId;
+      }
+      const originalCategoryIds = Array.from(
+        new Set(mSpans.map((s) => s.categoryId)),
+      ).sort((a, b) => a - b) as ITEICategoryId[];
+
       monthlyMatrix[month] = {
         month,
         active: true,
@@ -1422,7 +1430,11 @@ export function reconcileAnnualLedger(params: {
         allocatedCentiDays: monthCentiDays,
         summaryText,
         sourceSpanIds: mSpans.map((s) => s.spanId),
-        originalCategoryId: mSpans[0].categoryId,
+        ...(originalCategoryIds.length === 1
+          ? { originalCategoryId: originalCategoryIds[0] }
+          : {}),
+        originalCategoryIds,
+        originalCategoryBySpanId,
       };
 
       rawTrajectory.push({ month, phase: monthPhase });

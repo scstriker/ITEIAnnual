@@ -262,7 +262,7 @@ export interface PriorDocxBaseline {
   annualGoalsOverview: string;
   categoryGoals: Partial<Record<ITEICategoryId, string>>;
   knownProjectAliases: Array<{
-    canonicalCode: string; // 如 "22超声"、"光子CT（PCCT）专题报告"
+    canonicalCode: string; // 如 "25传感"、"高温压力传感器测评报告"
     categoryId: ITEICategoryId;
     snippet: string;
   }>;
@@ -329,7 +329,7 @@ export interface ArbitrationItem {
 export interface DisambiguatedCluster {
   projectId: string;
   canonicalName: string;
-  shortCode?: string; // 纵向课题简称（如“22超声”）或系统英文代号（如“MDES”）
+  shortCode?: string; // 纵向课题简称（如“25传感”）或系统英文代号（如“MDES”）
   aliases: string[];
   primaryCategoryId: ITEICategoryId;
   observedCategories: ITEICategoryId[];
@@ -361,10 +361,115 @@ export interface LlmDisambiguationPatch {
   }>;
 }
 
+export type IdentityScopeSuffix = '系统' | '平台' | '研究' | '标准';
+
+export interface IdentitySlots {
+  normalizedTitle: string; // 仅在名称副本上执行 NFKC、大小写、空格、连接符和括号规范化
+  strippedStem: string; // 去除已识别立项年份与辅助后缀（项目/课题/专项）的核心词干
+  scopeSuffix?: IdentityScopeSuffix; // 保留“系统/平台/研究/标准”业务范围后缀
+  projectYears: string[]; // 立项年份（如 ["23"]），须有标题位置或附表证据，排除量词/日期/代号尾数
+  topicNumbers: string[]; // 课题号/任务号（如 ["课题7"] vs ["课题8"]）
+  standardCodes: string[]; // 标准号或书名号标准标识（如 ["YY/T0310-2025", "STD:便携式一体化生命支持系统技术要求"]）
+  modelSpecs: string[]; // 型号/规格参数（如 ["120kv"] vs ["125kv"]）
+  phaseStages: string[]; // 期次/阶段标识（如 ["一期"] vs ["二期"]）
+  prototypeKind?: 'prototype' | 'subsystem';
+  prototypeStem?: string;
+  distinctiveEnglishCodes: string[]; // 有区分度的英文代号（排除 PPT/PDF/WORD/EXCEL/OA 等通用词）
+  isProperName: boolean; // 是否具备明确专名证据（无专名的日常散活每条独立保留）
+}
+
+export type ProperNameCandidateMatchKind =
+  | 'exact_normalized_proper_name'
+  | 'year_anchor_completion'
+  | 'domain_family_alias'
+  | 'plan_bridge'
+  | 'edit_distance_proper_name'
+  | 'english_code_alias';
+
+export interface ProperNameMergeCandidate {
+  candidateId: string;
+  entityIds: string[]; // 建议合并的初始实体 ID 列表（按确定性顺序排列）
+  memberSpanIds: SourceSpanId[]; // 去重排序后的实际来源 spanId 并集
+  planBridgeSpanIds: SourceSpanId[]; // 仅作跨月桥接佐证的计划区 spanId（不计工时）
+  leftLabel: string;
+  rightLabel: string;
+  recommendedCanonicalName: string;
+  recommendedShortCode?: string;
+  recommendedCategoryId: ITEICategoryId;
+  observedCategories: ITEICategoryId[];
+  confidence: number;
+  highConfidencePrecheck: boolean; // 仅唯一锚点、词干一致且零冲突时为 true（供快速模式第3步默认预勾选）
+  isAmbiguousCompetingAnchor: boolean; // 如无年份名称同时命中 23 与 24 两个互斥年份锚点
+  competingCandidateIds: string[]; // 互斥候选 ID（不可同时勾选或批量采纳）
+  matchKinds: ProperNameCandidateMatchKind[];
+  rationale: string;
+  conflictReasons: string[];
+  evidenceQuotes: string[];
+}
+
 export interface DisambiguationResult {
   clusters: DisambiguatedCluster[];
   discardedSpanIds: string[];
   arbitrations: ArbitrationItem[];
+  /** 未采纳疑似异写前的初始实体簇（仅明确相同且无冲突的专名归集，散活逐条独立） */
+  baseClusters?: DisambiguatedCluster[];
+  /** `detectNearDuplicateProperNames` 输出的候选合并关系 */
+  mergeCandidates?: ProperNameMergeCandidate[];
+  /** 按 spanId 索引的 IdentitySlots 诊断信息 */
+  identitySlotsBySpanId?: Record<SourceSpanId, IdentitySlots>;
+}
+
+// ============================================================================
+// 3b. 单权威实体分区与人工合拆归口契约 (src/core/entityPartition.ts)
+// ============================================================================
+
+export type ManualDecisionOrigin =
+  | 'initial'
+  | 'candidate_adopted'
+  | 'manual_merge'
+  | 'manual_unmerge';
+
+export interface AppliedCandidateSnapshot {
+  candidateId: string;
+  resultingEntityId: string;
+  adoptedMemberSpanIds: SourceSpanId[];
+  previousEntities: EntityRecord[];
+}
+
+export interface EntityRecord {
+  entityId: string;
+  memberSpanIds: SourceSpanId[];
+  canonicalName: string;
+  shortCode?: string;
+  aliases: string[];
+  categoryId: ITEICategoryId;
+  observedCategories: ITEICategoryId[];
+  planBridgeSpanIds: SourceSpanId[];
+  parentEntityId?: string;
+  childEntityIds: string[];
+  confidence: number;
+  origin: ManualDecisionOrigin;
+  isProperName?: boolean;
+  manualNameLocked?: boolean;
+  manualCategoryLocked?: boolean;
+  adoptedCandidateId?: string;
+  rationale: string;
+}
+
+export interface EntityPartitionState {
+  entitiesById: Record<string, EntityRecord>;
+  orderedEntityIds: string[];
+  discardedSpanIds: SourceSpanId[];
+  /** 已明确拆散或拒绝合并的禁止自动重并边（格式："spanA::spanB"，按字典序排序） */
+  cannotLinkPairs: string[];
+  /** 按精确 spanSignature 记录的人工归口锁定（严格优先于旧 CATEGORY_DRIFT） */
+  manualCategoryBySpanSignature: Record<string, ITEICategoryId>;
+  /** 按精确 spanSignature 记录的人工命名锁定 */
+  manualNameBySpanSignature: Record<string, { canonicalName: string; shortCode?: string }>;
+  /** 用户已显式拒绝/撤回的候选 ID */
+  rejectedCandidateIds: string[];
+  /** 已采纳建议合并前的快照，用于安全撤回与成员差异检测 */
+  appliedCandidateSnapshots: Record<string, AppliedCandidateSnapshot>;
 }
 
 // ============================================================================
@@ -380,6 +485,8 @@ export interface MonthlyProjectCell {
   summaryText: string;
   sourceSpanIds: string[];
   originalCategoryId?: ITEICategoryId;
+  originalCategoryIds?: ITEICategoryId[];
+  originalCategoryBySpanId?: Record<SourceSpanId, ITEICategoryId>;
 }
 
 export interface MetricRecord {
@@ -473,21 +580,44 @@ export interface ProvenanceBadge {
   quote: string;
 }
 
+export type SegmentRoleKind = 'project' | 'scattered_item' | 'category_adjustment' | 'category_intro';
+
+export interface PersistedSegmentOverrideRecord {
+  storageKey: string;
+  accountScope: string;
+  yearKey: YearKey;
+  sessionEpoch: number;
+  role: SegmentRoleKind;
+  categoryId?: ITEICategoryId;
+  spanSignature: string;
+  anchorSpanIds: SourceSpanId[];
+  originalProjectName: string;
+  months: number[];
+  customText: string;
+  updatedAtRevision: number;
+}
+
 export interface RevisionSegment {
   segmentId: string;
   projectId?: string;
   categoryId: ITEICategoryId;
-  titlePrefix: string; // 如 "【22超声】" 或 "[光子CT（PCCT）专题报告]：" 或 ""
-  deletedEarlyText?: string; // 用于类 Word 修订红线 <del> 展示的早期被覆盖中间态表述
-  insertedFinalText: string; // 年度终态合成表述（<ins> 展示 & 默认清稿采用）
-  conciseFinalText: string; // 精简一句话版（供用户在预览栏一键切换详略）
-  rawConcatFallbackText: string; // 原始月报按月拼接兜底文本（供“回退原始表述”使用）
+  role?: SegmentRoleKind;
+  spanSignature?: string; // 唯一实际来源 spanId 排序后的无歧义长度前缀签名
+  listIndexLabel?: string; // 散活分条序号，如 "（1）"、"（2）"
+  titlePrefix: string; // 如 "【25传感】" 或 "[高温压力传感器测评报告]：" 或 ""
+  deletedEarlyText?: string; // 用于早期被覆盖中间态对照说明
+  insertedFinalText: string; // 默认自动合成正文（full_preserve / phase_summary / concise_exec）
+  conciseFinalText: string; // 精简结论版
+  rawConcatFallbackText: string; // 原始月报按月拼接参考文本
   mode: RevisionDecisionMode;
   customText?: string;
+  hasCustomOverride?: boolean; // 区分主动覆盖（含主动清空 ""）与未设置覆盖
+  hoursConflictWarning?: string; // 手改正文内数字与最新核定工时不一致时的内联提示（不擅改手改原稿）
+  clauses?: ClauseProvenance[]; // 按正文顺序排列的精确分句溯源列表
   provenance: ProvenanceBadge[];
   aliasesMerged: string[];
   phaseBadge: string; // 如 "调研设计(5月) → 系统迭代(10月)"
-  rationale: string; // 右侧批注栏显示的归并/消歧/覆盖说明
+  rationale: string; // 归并/消歧/覆盖说明
 }
 
 export interface LinterFixRecord {
@@ -561,7 +691,10 @@ export interface CanonicalAnnualLedger {
 export function resolveActiveSegmentText(seg: RevisionSegment): string {
   switch (seg.mode) {
     case 'custom':
-      return (seg.customText ?? seg.insertedFinalText).trim();
+      if (seg.hasCustomOverride || seg.customText !== undefined) {
+        return (seg.customText ?? '').trim();
+      }
+      return seg.insertedFinalText.trim();
     case 'concise':
       return seg.conciseFinalText.trim();
     case 'reverted':
@@ -571,6 +704,67 @@ export function resolveActiveSegmentText(seg: RevisionSegment): string {
     default:
       return seg.insertedFinalText.trim();
   }
+}
+
+export interface FinalizedSegmentSnapshot {
+  segmentId: string;
+  entityId?: string;
+  categoryId: ITEICategoryId;
+  role: SegmentRoleKind;
+  spanSignature: string;
+  listIndexLabel?: string;
+  titlePrefix: string;
+  resolvedBodyText: string;
+  renderedFullText: string;
+  isCustomOverridden: boolean;
+  hoursConflictWarning?: string;
+  reconciledCentiDays: CentiDays;
+  activeMonths: number[];
+  startPhase?: ProjectPhase;
+  currentPhase?: ProjectPhase;
+  clauses: ClauseProvenance[];
+  sourceSpanIds: SourceSpanId[];
+}
+
+export interface FinalizedCategoryBlock {
+  categoryId: ITEICategoryId;
+  categoryName: string;
+  fullLabel: string;
+  reconciledCentiDays: CentiDays;
+  nonProjectAdjustmentCentiDays: CentiDays;
+  sharePermille?: number;
+  validItemCount: number;
+  introText?: string;
+  segments: FinalizedSegmentSnapshot[];
+}
+
+export interface FinalizedDocument {
+  documentRevision: number;
+  accountScope: string;
+  yearKey: YearKey;
+  sessionEpoch: number;
+  sourceManifestHash: string | null;
+  coverYear: number;
+  employeeName: string;
+  department: string;
+  jobTitle: string;
+  coveredMonths: number[];
+  missingMonths: number[];
+  totalAnnualCentiDays: CentiDays;
+  goalsOverview: string;
+  categoryGoals: Record<ITEICategoryId, string>;
+  reportOverviewIntro: string;
+  reportOverviewPillars: string;
+  flagshipProjectIds: string[];
+  flagshipSupportAchievements: string;
+  flagshipTechAchievements: string;
+  categoryExecutionIntro: Partial<Record<ITEICategoryId, string>>;
+  categories: Record<ITEICategoryId, FinalizedCategoryBlock>;
+  orderedCategoryBlocks: FinalizedCategoryBlock[];
+  selfEvaluation: string;
+  effortDirections: string;
+  suggestions: string;
+  nextYearMotto: NextYearMotto;
 }
 
 // ============================================================================

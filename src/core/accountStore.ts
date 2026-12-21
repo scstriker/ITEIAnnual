@@ -4,6 +4,8 @@ import {
   type ArbitrationItem,
   type CanonicalAnnualLedger,
   type DisambiguationResult,
+  type EntityPartitionState,
+  type FinalizedDocument,
   type IngestionBundle,
   type ITEICategoryId,
   type LlmDisambiguationPatch,
@@ -17,6 +19,7 @@ import {
   type PriorDocxBaseline,
   type QuickPresetSelections,
   type RevisionDecisionMode,
+  type SegmentRoleKind,
   type SourceMonthManifestEntry,
   type SummaryYear,
   type UserMetaSupplement,
@@ -42,6 +45,16 @@ export interface PersistedSegmentOverride {
   customText?: string;
   anchorSpanIds?: string[];
   canonicalName?: string;
+  storageKey?: string;
+  accountScope?: string;
+  yearKey?: YearKey;
+  sessionEpoch?: number;
+  role?: SegmentRoleKind;
+  categoryId?: ITEICategoryId;
+  spanSignature?: string;
+  originalProjectName?: string;
+  months?: number[];
+  updatedAtRevision?: number;
 }
 
 export interface PersistedPartitionRecord {
@@ -167,10 +180,12 @@ export interface PersistedPartitionStateRecord {
   confirmedArbitrations: Record<string, string>;
   userDisambigPatches: LlmDisambiguationPatch[];
   cannotLinkPairs: string[];
+  entityPartition?: EntityPartitionState | null;
   quickSelections: QuickPresetSelections;
   docFieldOverrides: Record<string, string | undefined>;
   segmentOverrides: Record<string, PersistedSegmentOverride>;
   orphanedDrafts: OrphanedDraftReference[];
+  finalizedDocument?: FinalizedDocument | null;
   pptOptions: PptDisplayOptions;
   // Transitional/legacy cached fields
   seedReports: MonthlyReportParsed[];
@@ -839,10 +854,12 @@ export function createEmptyPartitionStateRecord(params: {
     confirmedArbitrations: {},
     userDisambigPatches: [],
     cannotLinkPairs: [],
+    entityPartition: null,
     quickSelections: createDefaultQuickPresetSelections(),
     docFieldOverrides: {},
     segmentOverrides: {},
     orphanedDrafts: [],
+    finalizedDocument: null,
     pptOptions: createDefaultPptDisplayOptions(),
     seedReports: [],
     bundle: null,

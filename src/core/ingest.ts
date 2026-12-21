@@ -140,7 +140,7 @@ const BUSINESS_HEAD_NOUN_RE =
   /(资料|材料|文献|台账|报告|方案|草案|大纲|手册|指南|规范|标准|纪要|总结|计划|清单|目录|档案|合同|协议|专利|软著|论文|专著|白皮书|蓝皮书|会议|例会|年会|研讨会|论证会|评审会|工作|事务|事项|任务|业务|经费|预算|决算|资产|设备|仪器|平台|系统)$/;
 
 const COMPLETE_JI_SUFFIX_RE =
-  /(?:升级|定级|分级|评级|晋级|越级|降级|调级|能级|量级|密级|职级|品级|等级|层级)$/;
+  /(?:升级|定级|分级|评级|晋级|越级|降级|调级|能级|量级|密级|职级|品级|等级|层级|[一二三四五六七八九十百千万零两0-9]+级|[微纳毫厘分千]米级)$/;
 
 const MAX_CATEGORY_CELL_CENTI_DAYS = 31 * 100;
 const MAX_MONTHLY_TOTAL_CENTI_DAYS = 31 * 100 * 8;
@@ -1293,15 +1293,7 @@ function detectTruncatedFragment(
     return categoryCellCentiDays === 0 || itemizedCentiDays === null;
   }
 
-  if (categoryCellCentiDays > 0) {
-    return false;
-  }
-
-  if (isCompleteBusinessPhrase(compact)) {
-    return false;
-  }
-
-  return itemizedCentiDays === null;
+  return false;
 }
 
 /**
