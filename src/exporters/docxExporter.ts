@@ -4,14 +4,22 @@ import {
   resolveActiveSegmentText,
   type AttachmentImage,
   type CanonicalAnnualLedger,
+  type CentiDays,
+  type FinalizedCategoryBlock,
+  type FinalizedDocument,
+  type FinalizedSegmentSnapshot,
   type ITEICategoryId,
   type RevisionSegment,
 } from '../core/contract';
-import { formatCentiDays, toCentiDays } from '../core/workdays';
+import { formatCentiDays, resolveCentiDaysFromNumberOrCenti, toCentiDays } from '../core/workdays';
 
 export interface DocxExportOptions {
   trackChangesMode?: boolean;
   authorName?: string;
+  exportedAtIso?: string;
+}
+
+export interface FinalizedDocxExportOptions {
   exportedAtIso?: string;
 }
 
@@ -407,11 +415,47 @@ function buildCommentLinesForSegment(seg: RevisionSegment): string[] {
   return lines;
 }
 
+function renderFinalizedSegmentParagraph(seg: FinalizedSegmentSnapshot): string | null {
+  const rawBody = seg.resolvedBodyText ?? '';
+  if (rawBody.trim().length === 0) {
+    // 主动清空 "" 时绝不回退任何历史或自动文本，也不遗留悬空前缀
+    return null;
+  }
+
+  const indexLabel = seg.listIndexLabel ?? '';
+  const rawPrefix = (seg.titlePrefix ?? '').trim();
+  const isWrappedBold = /^\*\*(.+)\*\*$/s.test(rawPrefix);
+  const prefixText = isWrappedBold ? rawPrefix.slice(2, -2).trim() : rawPrefix;
+  const prefixBold =
+    isWrappedBold || prefixText.startsWith('[') || prefixText.startsWith('【');
+
+  let bodyText = rawBody.trim();
+  if (indexLabel.length > 0 && bodyText.startsWith(indexLabel)) {
+    bodyText = bodyText.slice(indexLabel.length).trim();
+  }
+  if (rawPrefix.length > 0 && bodyText.startsWith(rawPrefix)) {
+    bodyText = bodyText.slice(rawPrefix.length).trim();
+  } else if (prefixText.length > 0 && bodyText.startsWith(prefixText)) {
+    bodyText = bodyText.slice(prefixText.length).trim();
+  }
+
+  const indexRun = indexLabel ? buildTextRun(indexLabel, { szHalfPt: 28, bold: false }) : '';
+  const prefixRun = prefixText ? buildTextRun(prefixText, { szHalfPt: 28, bold: prefixBold }) : '';
+  const bodyRuns = bodyText ? buildRunsParsingMarkdownBold(bodyText, false) : '';
+
+  return buildTableParagraphFromRuns(indexRun + prefixRun + bodyRuns, {
+    indentFirstLineChars: 200,
+    indentFirstLineDxa: 560,
+  });
+}
+
 function normalizeSegmentPrefixAndBody(seg: RevisionSegment): {
+  indexLabel: string;
   prefixText: string;
   prefixBold: boolean;
   bodyText: string;
 } {
+  const indexLabel = seg.listIndexLabel ?? '';
   const rawPrefix = (seg.titlePrefix ?? '').trim();
   const isWrappedBold = /^\*\*(.+)\*\*$/s.test(rawPrefix);
   const prefixText = isWrappedBold ? rawPrefix.slice(2, -2).trim() : rawPrefix;
@@ -419,13 +463,16 @@ function normalizeSegmentPrefixAndBody(seg: RevisionSegment): {
     isWrappedBold || prefixText.startsWith('[') || prefixText.startsWith('【');
 
   let bodyText = resolveActiveSegmentText(seg);
+  if (indexLabel.length > 0 && bodyText.startsWith(indexLabel)) {
+    bodyText = bodyText.slice(indexLabel.length).trim();
+  }
   if (rawPrefix.length > 0 && bodyText.startsWith(rawPrefix)) {
     bodyText = bodyText.slice(rawPrefix.length).trim();
   } else if (prefixText.length > 0 && bodyText.startsWith(prefixText)) {
     bodyText = bodyText.slice(prefixText.length).trim();
   }
 
-  return { prefixText, prefixBold, bodyText };
+  return { indexLabel, prefixText, prefixBold, bodyText };
 }
 
 function renderRevisionSegmentParagraph(params: {
@@ -437,12 +484,13 @@ function renderRevisionSegmentParagraph(params: {
   commentsOut: CommentEntry[];
 }): string {
   const { seg, trackChangesMode, authorName, exportedAtIso, allocateId, commentsOut } = params;
-  const { prefixText, prefixBold, bodyText } = normalizeSegmentPrefixAndBody(seg);
+  const { indexLabel, prefixText, prefixBold, bodyText } = normalizeSegmentPrefixAndBody(seg);
 
   if (!trackChangesMode) {
+    const indexRun = indexLabel ? buildTextRun(indexLabel, { szHalfPt: 28, bold: false }) : '';
     const prefixRun = prefixText ? buildTextRun(prefixText, { szHalfPt: 28, bold: prefixBold }) : '';
     const bodyRuns = bodyText ? buildRunsParsingMarkdownBold(bodyText, false) : '';
-    return buildTableParagraphFromRuns(prefixRun + bodyRuns, {
+    return buildTableParagraphFromRuns(indexRun + prefixRun + bodyRuns, {
       indentFirstLineChars: 200,
       indentFirstLineDxa: 560,
     });
@@ -461,6 +509,10 @@ function renderRevisionSegmentParagraph(params: {
 
   const chunks: string[] = [];
   chunks.push(`<w:commentRangeStart w:id="${commentId}"/>`);
+
+  if (indexLabel.length > 0) {
+    chunks.push(buildTextRun(indexLabel, { szHalfPt: 28, bold: false }));
+  }
 
   if (prefixText.length > 0) {
     chunks.push(buildTextRun(prefixText, { szHalfPt: 28, bold: prefixBold }));
@@ -543,31 +595,25 @@ function buildTableRowXml(trHeightDxa: number, cells: CellSpec[]): string {
   return `<w:tr><w:trPr><w:trHeight w:val="${trHeightDxa}"/></w:trPr>${cellsXml}</w:tr>`;
 }
 
+interface DocxAssessmentRenderInput {
+  year: number;
+  goalsOverview: string;
+  categoryGoals: Partial<Record<ITEICategoryId, string>>;
+  reportOverviewIntro: string;
+  reportOverviewPillars: string;
+  flagshipSupportAchievements: string;
+  flagshipTechAchievements: string;
+  reportExecutionParagraphs: string[];
+  selfEvaluation: string;
+  effortDirections: string;
+  suggestions: string;
+}
+
 /**
  * 构建完整 32 行 × 10 列《仪综所年度考核表》主表格（TR 00 .. TR 31）
  */
-function buildAssessmentTableXml(params: {
-  ledger: CanonicalAnnualLedger;
-  year: number;
-  trackChangesMode: boolean;
-  authorName: string;
-  exportedAtIso: string;
-  attachments: AttachmentMediaEntry[];
-  allocateId: () => number;
-  commentsOut: CommentEntry[];
-}): string {
-  const {
-    ledger,
-    year,
-    trackChangesMode,
-    authorName,
-    exportedAtIso,
-    attachments,
-    allocateId,
-    commentsOut,
-  } = params;
-  const doc = ledger.document;
-
+function buildAssessmentTableXml(input: DocxAssessmentRenderInput): string {
+  const { year } = input;
   const rows: string[] = [];
 
   // TR 00: 一、本人述职
@@ -600,13 +646,13 @@ function buildAssessmentTableXml(params: {
   // TR 02: 年初工作目标主内容区（vMerge="restart"，覆盖 TR 02..TR 06）
   const goalsParas: string[] = [];
   goalsParas.push(buildTableTextParagraph('1.全所和部门重点工作目标', { align: 'left', bold: true }));
-  goalsParas.push(...buildIndentedBodyParagraphs(doc.goalsOverview));
+  goalsParas.push(...buildIndentedBodyParagraphs(input.goalsOverview));
   goalsParas.push(buildTableTextParagraph('2.部门各项工作目标', { align: 'left', bold: true }));
 
   for (const cat of ITEI_CATEGORIES) {
     if (!cat.includedInAnnualGoals) continue; // 年初工作目标仅列 (1)~(7)，不含 (8)其他
     goalsParas.push(buildTableTextParagraph(cat.fullLabel, { align: 'left', bold: true }));
-    const catGoal = doc.categoryGoals?.[cat.id];
+    const catGoal = input.categoryGoals?.[cat.id];
     if (catGoal && catGoal.trim().length > 0) {
       goalsParas.push(...buildIndentedBodyParagraphs(catGoal));
     }
@@ -649,73 +695,23 @@ function buildAssessmentTableXml(params: {
   // TR 08: 述职报告主内容区（vMerge="restart"，覆盖 TR 08..TR 15，顶部对齐防止跨页纵向合并裁切）
   const reportParas: string[] = [];
   reportParas.push(buildTableTextParagraph('1.总体概述', { align: 'left', bold: true }));
-  reportParas.push(...buildIndentedBodyParagraphs(doc.reportOverviewIntro));
-  reportParas.push(...buildIndentedBodyParagraphs(doc.reportOverviewPillars));
+  reportParas.push(...buildIndentedBodyParagraphs(input.reportOverviewIntro));
+  reportParas.push(...buildIndentedBodyParagraphs(input.reportOverviewPillars));
 
   reportParas.push(buildTableTextParagraph('2.标志性工作成果说明', { align: 'left', bold: true }));
   reportParas.push(
     ...buildIndentedBodyParagraphs(
-      ensurePrefixedFlagshipText(doc.flagshipSupportAchievements, '（1）支撑类：')
+      ensurePrefixedFlagshipText(input.flagshipSupportAchievements, '（1）支撑类：')
     )
   );
   reportParas.push(
     ...buildIndentedBodyParagraphs(
-      ensurePrefixedFlagshipText(doc.flagshipTechAchievements, '（2）技术类：')
+      ensurePrefixedFlagshipText(input.flagshipTechAchievements, '（2）技术类：')
     )
   );
 
   reportParas.push(buildTableTextParagraph('3.工作执行情况', { align: 'left', bold: true }));
-
-  let attachmentsEmbedded = false;
-  const cat6Days = Number(ledger.categories[6]?.reconciledDays ?? 0);
-
-  for (const cat of ITEI_CATEGORIES) {
-    const catId: ITEICategoryId = cat.id;
-    const catDays = Number(ledger.categories[catId]?.reconciledDays ?? 0);
-    const catCenti = ledger.categories[catId]?.reconciledCentiDays;
-
-    if ((catCenti !== undefined ? catCenti : catDays) <= 0) {
-      // E-10 红线：0 天类别仅保留加粗分类标题，绝不写 "（0天）"，绝不写 "无"
-      reportParas.push(buildTableTextParagraph(cat.fullLabel, { align: 'left', bold: true }));
-      continue;
-    }
-
-    reportParas.push(
-      buildTableTextParagraph(`${cat.fullLabel}（${formatDays(catDays, catCenti)}天）`, {
-        align: 'left',
-        bold: true,
-      })
-    );
-
-    const intro = doc.categoryExecutionIntro?.[catId];
-    if (intro && intro.trim().length > 0) {
-      reportParas.push(...buildIndentedBodyParagraphs(intro));
-    }
-
-    const segments = doc.categorySegments?.[catId] ?? [];
-    for (const seg of segments) {
-      reportParas.push(
-        renderRevisionSegmentParagraph({
-          seg,
-          trackChangesMode,
-          authorName,
-          exportedAtIso,
-          allocateId,
-          commentsOut,
-        })
-      );
-    }
-
-    // 对齐所内考核表母版：软件截图附件优先紧随（6）实验室和平台运维之后嵌入
-    if (catId === 6 && attachments.length > 0 && cat6Days > 0) {
-      reportParas.push(...buildAttachmentParagraphsXml(attachments));
-      attachmentsEmbedded = true;
-    }
-  }
-
-  if (!attachmentsEmbedded && attachments.length > 0) {
-    reportParas.push(...buildAttachmentParagraphsXml(attachments));
-  }
+  reportParas.push(...input.reportExecutionParagraphs);
 
   rows.push(
     buildTableRowXml(600, [
@@ -765,9 +761,9 @@ function buildAssessmentTableXml(params: {
   // TR 17: 1.自我评价 + 2.努力方向（修复历史 13.5pt #1F2329 污染为标准 14pt #000000 仿宋）
   const selfEvalParas: string[] = [
     buildTableTextParagraph('1.自我评价', { indentLeftDxa: 540 }),
-    ...buildIndentedBodyParagraphs(doc.selfEvaluation),
+    ...buildIndentedBodyParagraphs(input.selfEvaluation),
     buildTableTextParagraph('2.努力方向', { indentLeftDxa: 540 }),
-    ...buildIndentedBodyParagraphs(doc.effortDirections),
+    ...buildIndentedBodyParagraphs(input.effortDirections),
   ];
   rows.push(
     buildTableRowXml(1170, [
@@ -782,7 +778,7 @@ function buildAssessmentTableXml(params: {
   // TR 18: （四）对本部门及全所工作的意见建议
   const suggestionParas: string[] = [
     buildTableTextParagraph('（四）对本部门及全所工作的意见建议', { align: 'left' }),
-    ...buildIndentedBodyParagraphs(doc.suggestions),
+    ...buildIndentedBodyParagraphs(input.suggestions),
   ];
   rows.push(
     buildTableRowXml(818, [
@@ -1417,45 +1413,142 @@ function buildAppPropsXml(): string {
   );
 }
 
-/**
- * 同源编译导出《仪综所XXXX年度考核表》清稿版或原生 Word 修订溯源版 (.docx)
- * 100% 纯 TypeScript + JSZip 实现，零 Node 专属依赖，浏览器与 Node.js 双端完全同构运行。
- */
-export async function exportAnnualDocx(
-  ledger: CanonicalAnnualLedger,
-  options?: DocxExportOptions
-): Promise<Uint8Array> {
-  const trackChangesMode = Boolean(options?.trackChangesMode);
-  const year = ledger.document.coverYear || ledger.meta.year;
-  const employeeName = ledger.document.employeeName || ledger.meta.employeeName || '';
-  const department = ledger.document.department || ledger.meta.department || '';
-  const jobTitle = ledger.document.jobTitle || ledger.meta.jobTitle || '';
+function buildLedgerExecutionParagraphs(params: {
+  ledger: CanonicalAnnualLedger;
+  trackChangesMode: boolean;
+  authorName: string;
+  exportedAtIso: string;
+  attachments: AttachmentMediaEntry[];
+  allocateId: () => number;
+  commentsOut: CommentEntry[];
+}): string[] {
+  const { ledger, trackChangesMode, authorName, exportedAtIso, attachments, allocateId, commentsOut } = params;
+  const doc = ledger.document;
+  const reportParas: string[] = [];
+  let attachmentsEmbedded = false;
+  const cat6Days = Number(ledger.categories[6]?.reconciledDays ?? 0);
 
-  const authorName =
-    (options?.authorName && options.authorName.trim().length > 0
-      ? options.authorName.trim()
-      : employeeName) || 'ITEIAnnual';
-  const exportedAtIso = normalizeIsoTimestamp(options?.exportedAtIso);
+  for (const cat of ITEI_CATEGORIES) {
+    const catId: ITEICategoryId = cat.id;
+    const catDays = Number(ledger.categories[catId]?.reconciledDays ?? 0);
+    const catCenti = ledger.categories[catId]?.reconciledCentiDays;
 
-  const rawAttachments = ledger.meta.attachments ?? [];
-  const attachments: AttachmentMediaEntry[] = rawAttachments.map((att, idx) => {
-    const ext = att.mimeType === 'image/jpeg' ? 'jpg' : 'png';
-    return {
-      relId: `rIdImg${idx + 1}`,
-      mediaFilename: `image${idx + 1}.${ext}`,
-      mimeType: att.mimeType,
-      data: att.data,
-      cx: ATTACHMENT_TARGET_WIDTH_EMU,
-      cy: computeAttachmentHeightEmu(att),
-      originalFilename: att.filename,
-      caption: att.caption,
-    };
-  });
+    if ((catCenti !== undefined ? catCenti : catDays) <= 0) {
+      // E-10 红线：0 天类别仅保留加粗分类标题，绝不写 "（0天）"，绝不写 "无"
+      reportParas.push(buildTableTextParagraph(cat.fullLabel, { align: 'left', bold: true }));
+      continue;
+    }
 
-  // 全文档唯一递增整数 w:id 分配器（覆盖 <w:comment>, <w:del>, <w:ins> 共享 CT_Markup ID 空间）
-  let nextMarkupId = 1;
-  const allocateId = (): number => nextMarkupId++;
-  const commentsOut: CommentEntry[] = [];
+    reportParas.push(
+      buildTableTextParagraph(`${cat.fullLabel}（${formatDays(catDays, catCenti)}天）`, {
+        align: 'left',
+        bold: true,
+      })
+    );
+
+    const intro = doc.categoryExecutionIntro?.[catId];
+    if (intro && intro.trim().length > 0) {
+      reportParas.push(...buildIndentedBodyParagraphs(intro));
+    }
+
+    const segments = doc.categorySegments?.[catId] ?? [];
+    for (const seg of segments) {
+      reportParas.push(
+        renderRevisionSegmentParagraph({
+          seg,
+          trackChangesMode,
+          authorName,
+          exportedAtIso,
+          allocateId,
+          commentsOut,
+        })
+      );
+    }
+
+    // 对齐所内考核表母版：软件截图附件优先紧随（6）实验室和平台运维之后嵌入
+    if (catId === 6 && attachments.length > 0 && cat6Days > 0) {
+      reportParas.push(...buildAttachmentParagraphsXml(attachments));
+      attachmentsEmbedded = true;
+    }
+  }
+
+  if (!attachmentsEmbedded && attachments.length > 0) {
+    reportParas.push(...buildAttachmentParagraphsXml(attachments));
+  }
+
+  return reportParas;
+}
+
+function buildFinalizedExecutionParagraphs(finalized: FinalizedDocument): string[] {
+  const orderedBlocks: ReadonlyArray<FinalizedCategoryBlock> =
+    finalized.orderedCategoryBlocks && finalized.orderedCategoryBlocks.length > 0
+      ? finalized.orderedCategoryBlocks
+      : ITEI_CATEGORIES.map((def) => finalized.categories[def.id]).filter(
+          (b): b is FinalizedCategoryBlock => Boolean(b),
+        );
+
+  const reportParas: string[] = [];
+
+  for (const block of orderedBlocks) {
+    const centi: CentiDays =
+      resolveCentiDaysFromNumberOrCenti(block.reconciledCentiDays, 0) ?? 0;
+
+    if (centi <= 0) {
+      // 0 天类别仅保留加粗分类标题，绝不写 "（0天）"，绝不写 "无"
+      reportParas.push(buildTableTextParagraph(block.fullLabel, { align: 'left', bold: true }));
+      continue;
+    }
+
+    reportParas.push(
+      buildTableTextParagraph(`${block.fullLabel}（${formatCentiDays(centi)}天）`, {
+        align: 'left',
+        bold: true,
+      })
+    );
+
+    const intro =
+      block.introText !== undefined
+        ? block.introText
+        : finalized.categoryExecutionIntro?.[block.categoryId];
+    if (intro && intro.trim().length > 0) {
+      reportParas.push(...buildIndentedBodyParagraphs(intro));
+    }
+
+    for (const seg of block.segments) {
+      const rendered = renderFinalizedSegmentParagraph(seg);
+      if (rendered !== null) {
+        reportParas.push(rendered);
+      }
+    }
+  }
+
+  return reportParas;
+}
+
+async function generateDocxZip(params: {
+  year: number;
+  employeeName: string;
+  department: string;
+  jobTitle: string;
+  authorName: string;
+  exportedAtIso: string;
+  trackChangesMode: boolean;
+  attachments: AttachmentMediaEntry[];
+  commentsOut: CommentEntry[];
+  assessmentInput: DocxAssessmentRenderInput;
+}): Promise<Uint8Array> {
+  const {
+    year,
+    employeeName,
+    department,
+    jobTitle,
+    authorName,
+    exportedAtIso,
+    trackChangesMode,
+    attachments,
+    commentsOut,
+    assessmentInput,
+  } = params;
 
   const coverXml = buildCoverParagraphsXml({
     year,
@@ -1464,17 +1557,7 @@ export async function exportAnnualDocx(
     jobTitle,
   });
 
-  const tableXml = buildAssessmentTableXml({
-    ledger,
-    year,
-    trackChangesMode,
-    authorName,
-    exportedAtIso,
-    attachments,
-    allocateId,
-    commentsOut,
-  });
-
+  const tableXml = buildAssessmentTableXml(assessmentInput);
   const documentXml = buildDocumentXml(coverXml, tableXml);
   const stylesXml = buildStylesXml();
   const settingsXml = buildSettingsXml(trackChangesMode);
@@ -1528,5 +1611,126 @@ export async function exportAnnualDocx(
     type: 'uint8array',
     compression: 'DEFLATE',
     compressionOptions: { level: 6 },
+  });
+}
+
+/**
+ * 正式清稿导出：严格消费只读 FinalizedDocument 快照，输出纯正式清稿《仪综所XXXX年度考核表》(.docx)
+ * - 严禁生成 word/comments.xml、<w:del>、<w:ins>、<w:trackChanges/>、<w:commentRangeStart> 或附件图片
+ * - 严格保留主动清空 "" 覆盖（绝不回退自动稿或 finalMilestoneSummary）
+ * - 100% 纯 TypeScript + JSZip 浏览器/Node 同构实现（零平台专属依赖）
+ */
+export async function exportFinalizedDocx(
+  finalized: FinalizedDocument,
+  options?: FinalizedDocxExportOptions
+): Promise<Uint8Array> {
+  const year = finalized.coverYear;
+  const employeeName = finalized.employeeName ?? '';
+  const department = finalized.department ?? '';
+  const jobTitle = finalized.jobTitle ?? '';
+  const authorName = employeeName.trim() || 'ITEIAnnual';
+  const exportedAtIso = normalizeIsoTimestamp(options?.exportedAtIso);
+
+  const reportExecutionParagraphs = buildFinalizedExecutionParagraphs(finalized);
+
+  return generateDocxZip({
+    year,
+    employeeName,
+    department,
+    jobTitle,
+    authorName,
+    exportedAtIso,
+    trackChangesMode: false,
+    attachments: [],
+    commentsOut: [],
+    assessmentInput: {
+      year,
+      goalsOverview: finalized.goalsOverview,
+      categoryGoals: finalized.categoryGoals,
+      reportOverviewIntro: finalized.reportOverviewIntro,
+      reportOverviewPillars: finalized.reportOverviewPillars,
+      flagshipSupportAchievements: finalized.flagshipSupportAchievements,
+      flagshipTechAchievements: finalized.flagshipTechAchievements,
+      reportExecutionParagraphs,
+      selfEvaluation: finalized.selfEvaluation,
+      effortDirections: finalized.effortDirections,
+      suggestions: finalized.suggestions,
+    },
+  });
+}
+
+/**
+ * 同源编译导出《仪综所XXXX年度考核表》清稿版或原生 Word 修订溯源版 (.docx)
+ * 100% 纯 TypeScript + JSZip 实现，零 Node 专属依赖，浏览器与 Node.js 双端完全同构运行。
+ */
+export async function exportAnnualDocx(
+  ledger: CanonicalAnnualLedger,
+  options?: DocxExportOptions
+): Promise<Uint8Array> {
+  const trackChangesMode = Boolean(options?.trackChangesMode);
+  const year = ledger.document.coverYear || ledger.meta.year;
+  const employeeName = ledger.document.employeeName || ledger.meta.employeeName || '';
+  const department = ledger.document.department || ledger.meta.department || '';
+  const jobTitle = ledger.document.jobTitle || ledger.meta.jobTitle || '';
+
+  const authorName =
+    (options?.authorName && options.authorName.trim().length > 0
+      ? options.authorName.trim()
+      : employeeName) || 'ITEIAnnual';
+  const exportedAtIso = normalizeIsoTimestamp(options?.exportedAtIso);
+
+  const rawAttachments = ledger.meta.attachments ?? [];
+  const attachments: AttachmentMediaEntry[] = rawAttachments.map((att, idx) => {
+    const ext = att.mimeType === 'image/jpeg' ? 'jpg' : 'png';
+    return {
+      relId: `rIdImg${idx + 1}`,
+      mediaFilename: `image${idx + 1}.${ext}`,
+      mimeType: att.mimeType,
+      data: att.data,
+      cx: ATTACHMENT_TARGET_WIDTH_EMU,
+      cy: computeAttachmentHeightEmu(att),
+      originalFilename: att.filename,
+      caption: att.caption,
+    };
+  });
+
+  // 全文档唯一递增整数 w:id 分配器（覆盖 <w:comment>, <w:del>, <w:ins> 共享 CT_Markup ID 空间）
+  let nextMarkupId = 1;
+  const allocateId = (): number => nextMarkupId++;
+  const commentsOut: CommentEntry[] = [];
+
+  const reportExecutionParagraphs = buildLedgerExecutionParagraphs({
+    ledger,
+    trackChangesMode,
+    authorName,
+    exportedAtIso,
+    attachments,
+    allocateId,
+    commentsOut,
+  });
+
+  return generateDocxZip({
+    year,
+    employeeName,
+    department,
+    jobTitle,
+    authorName,
+    exportedAtIso,
+    trackChangesMode,
+    attachments,
+    commentsOut,
+    assessmentInput: {
+      year,
+      goalsOverview: ledger.document.goalsOverview,
+      categoryGoals: ledger.document.categoryGoals,
+      reportOverviewIntro: ledger.document.reportOverviewIntro,
+      reportOverviewPillars: ledger.document.reportOverviewPillars,
+      flagshipSupportAchievements: ledger.document.flagshipSupportAchievements,
+      flagshipTechAchievements: ledger.document.flagshipTechAchievements,
+      reportExecutionParagraphs,
+      selfEvaluation: ledger.document.selfEvaluation,
+      effortDirections: ledger.document.effortDirections,
+      suggestions: ledger.document.suggestions,
+    },
   });
 }

@@ -1,0 +1,2333 @@
+/*
+ * ITEI SlideDeck 同源 16:9 网页预览样式表（style-src self 兼容，零内联样式）
+ * 基准坐标系：960pt x 540pt（13.3333in x 7.5in），容器查询单位仅使用 cqw。
+ * 换算关系：1in = 7.5cqw，24pt = 2.5cqw。
+ * PPT 画布色彩独立于界面深色主题令牌，确保白底与右下纯白禁入区恒定为 #FFFFFF。
+ */
+
+/* 外层容器约束与 16:9 比例舞台 */
+.itei-ppt-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  container-type: inline-size;
+  overflow: hidden;
+  background-color: #FFFFFF;
+  color: #1D2939;
+  color-scheme: light;
+  font-family: 'Microsoft YaHei', '微软雅黑', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', sans-serif;
+  box-sizing: border-box;
+  border: 1px solid #D0D7DE;
+  border-radius: 0;
+}
+
+.itei-ppt-stage *,
+.itei-ppt-stage *::before,
+.itei-ppt-stage *::after {
+  box-sizing: border-box;
+}
+
+.itei-ppt-stage.is-thumbnail,
+.itei-ppt-thumb {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  container-type: inline-size;
+  overflow: hidden;
+  background-color: #FFFFFF;
+  color: #1D2939;
+  color-scheme: light;
+  border: 1px solid #D0D7DE;
+  border-radius: 0;
+  pointer-events: none;
+}
+
+/* 页面母版骨架（独立于深色主题） */
+.itei-ppt-cover,
+.itei-ppt-toc,
+.itei-ppt-overview,
+.itei-ppt-section-divider,
+.itei-ppt-biz,
+.itei-ppt-summary {
+  background-color: #FFFFFF;
+}
+
+.itei-ppt-bg-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  z-index: 0;
+  pointer-events: none;
+  user-select: none;
+}
+
+.itei-ppt-master-chrome {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-color: #FFFFFF;
+}
+
+.itei-ppt-master-topbar {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100cqw;
+  height: 0.75cqw;
+  background-color: #044470;
+  z-index: 0;
+  pointer-events: none;
+}
+
+.itei-ppt-master-accent {
+  position: absolute;
+  left: 0;
+  top: 0.75cqw;
+  width: 100cqw;
+  height: 0.25cqw;
+  background-color: #0186D1;
+  z-index: 0;
+  pointer-events: none;
+}
+
+/* 重点业务页右下纯白禁入区（x=6.90in, y=4.36in, w=5.90in, h=2.30in） */
+.itei-ppt-reserved-white {
+  position: absolute;
+  left: 51.75cqw;
+  top: 32.7cqw;
+  width: 44.25cqw;
+  height: 17.25cqw;
+  background-color: #FFFFFF;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+/* 重点业务页左下亮点框参考区域（x=0.52in, y=4.36in, w=6.14in, h=2.30in） */
+.itei-ppt-highlight-frame {
+  left: 3.9cqw;
+  top: 32.7cqw;
+  width: 46.05cqw;
+  height: 17.25cqw;
+}
+
+/* 重点业务页语义分区锚点（供几何核验与清晰结构阅读） */
+.itei-ppt-biz-conclusion {
+  top: 8.625cqw;
+}
+
+.itei-ppt-biz-table {
+  z-index: 2;
+}
+
+.itei-ppt-biz-footer {
+  top: 51.75cqw;
+}
+
+/* 装饰细线与文本块 */
+.itei-ppt-line {
+  position: absolute;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.itei-ppt-block {
+  position: absolute;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.itei-ppt-block.is-framed {
+  padding: 0.45cqw 0.75cqw;
+  border-style: solid;
+}
+
+.itei-ppt-text-line {
+  margin: 0;
+  padding: 0;
+  min-height: 1em;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* 原生 HTML 表格（禁止二次分页，按 SlideSpec rowHeightIn 离散类定高） */
+.itei-ppt-table-wrap {
+  position: absolute;
+  z-index: 2;
+  background-color: transparent;
+}
+
+.itei-ppt-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  border-spacing: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.itei-ppt-table th,
+.itei-ppt-table td {
+  border-style: solid;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  margin: 0;
+  font-weight: 400;
+}
+
+.itei-ppt-table th {
+  font-weight: 700;
+}
+
+/* 对齐与字重辅助类 */
+.p-align-left { text-align: left; }
+.p-align-center { text-align: center; }
+.p-align-right { text-align: right; }
+.itei-ppt-block.p-align-left { align-items: stretch; }
+.itei-ppt-block.p-align-center { align-items: stretch; }
+.itei-ppt-block.p-align-right { align-items: stretch; }
+.itei-ppt-block.p-valign-top { justify-content: flex-start; }
+.itei-ppt-block.p-valign-middle { justify-content: center; }
+.itei-ppt-block.p-valign-bottom { justify-content: flex-end; }
+.itei-ppt-table th.p-valign-top, .itei-ppt-table td.p-valign-top { vertical-align: top; }
+.itei-ppt-table th.p-valign-middle, .itei-ppt-table td.p-valign-middle { vertical-align: middle; }
+.itei-ppt-table th.p-valign-bottom, .itei-ppt-table td.p-valign-bottom { vertical-align: bottom; }
+.p-bold { font-weight: 700; }
+.p-normal { font-weight: 400; }
+
+/* 独立 PPT 品牌色板（不随深色主题变化） */
+.p-color-475467 { color: #475467; }
+.p-color-667085 { color: #667085; }
+.p-color-044470 { color: #044470; }
+.p-color-004d7b { color: #004D7B; }
+.p-color-1557ae { color: #1557AE; }
+.p-color-0186d1 { color: #0186D1; }
+.p-color-c00000 { color: #C00000; }
+.p-color-c55a11 { color: #C55A11; }
+.p-color-ed7d31 { color: #ED7D31; }
+.p-color-1d2939 { color: #1D2939; }
+.p-color-d0d7de { color: #D0D7DE; }
+.p-color-ffffff { color: #FFFFFF; }
+.p-color-f4f7fa { color: #F4F7FA; }
+.p-color-f2f4f7 { color: #F2F4F7; }
+.p-color-000000 { color: #000000; }
+.p-bg-transparent { background-color: transparent; }
+.p-bg-475467 { background-color: #475467; }
+.p-bg-667085 { background-color: #667085; }
+.p-bg-044470 { background-color: #044470; }
+.p-bg-004d7b { background-color: #004D7B; }
+.p-bg-1557ae { background-color: #1557AE; }
+.p-bg-0186d1 { background-color: #0186D1; }
+.p-bg-c00000 { background-color: #C00000; }
+.p-bg-c55a11 { background-color: #C55A11; }
+.p-bg-ed7d31 { background-color: #ED7D31; }
+.p-bg-1d2939 { background-color: #1D2939; }
+.p-bg-d0d7de { background-color: #D0D7DE; }
+.p-bg-ffffff { background-color: #FFFFFF; }
+.p-bg-f4f7fa { background-color: #F4F7FA; }
+.p-bg-f2f4f7 { background-color: #F2F4F7; }
+.p-bg-000000 { background-color: #000000; }
+.p-bd-475467 { border-color: #475467; }
+.p-bd-667085 { border-color: #667085; }
+.p-bd-044470 { border-color: #044470; }
+.p-bd-004d7b { border-color: #004D7B; }
+.p-bd-1557ae { border-color: #1557AE; }
+.p-bd-0186d1 { border-color: #0186D1; }
+.p-bd-c00000 { border-color: #C00000; }
+.p-bd-c55a11 { border-color: #C55A11; }
+.p-bd-ed7d31 { border-color: #ED7D31; }
+.p-bd-1d2939 { border-color: #1D2939; }
+.p-bd-d0d7de { border-color: #D0D7DE; }
+.p-bd-ffffff { border-color: #FFFFFF; }
+.p-bd-f4f7fa { border-color: #F4F7FA; }
+.p-bd-f2f4f7 { border-color: #F2F4F7; }
+.p-bd-000000 { border-color: #000000; }
+.p-bdw-0 { border-width: 0; border-style: none; }
+.p-bdw-1 { border-width: 0.1042cqw; border-style: solid; }
+.p-bdw-2 { border-width: 0.2083cqw; border-style: solid; }
+.p-bdw-3 { border-width: 0.3125cqw; border-style: solid; }
+
+/* 离散字号类（pt -> cqw，24pt = 2.5cqw） */
+.p-fs-8 { font-size: 0.8333cqw; }
+.p-fs-9 { font-size: 0.9375cqw; }
+.p-fs-10 { font-size: 1.0417cqw; }
+.p-fs-11 { font-size: 1.1458cqw; }
+.p-fs-12 { font-size: 1.25cqw; }
+.p-fs-13 { font-size: 1.3542cqw; }
+.p-fs-14 { font-size: 1.4583cqw; }
+.p-fs-15 { font-size: 1.5625cqw; }
+.p-fs-16 { font-size: 1.6667cqw; }
+.p-fs-17 { font-size: 1.7708cqw; }
+.p-fs-18 { font-size: 1.875cqw; }
+.p-fs-19 { font-size: 1.9792cqw; }
+.p-fs-20 { font-size: 2.0833cqw; }
+.p-fs-21 { font-size: 2.1875cqw; }
+.p-fs-22 { font-size: 2.2917cqw; }
+.p-fs-23 { font-size: 2.3958cqw; }
+.p-fs-24 { font-size: 2.5cqw; }
+.p-fs-25 { font-size: 2.6042cqw; }
+.p-fs-26 { font-size: 2.7083cqw; }
+.p-fs-27 { font-size: 2.8125cqw; }
+.p-fs-28 { font-size: 2.9167cqw; }
+.p-fs-29 { font-size: 3.0208cqw; }
+.p-fs-30 { font-size: 3.125cqw; }
+.p-fs-31 { font-size: 3.2292cqw; }
+.p-fs-32 { font-size: 3.3333cqw; }
+.p-fs-34 { font-size: 3.5417cqw; }
+.p-fs-36 { font-size: 3.75cqw; }
+.p-fs-38 { font-size: 3.9583cqw; }
+.p-fs-40 { font-size: 4.1667cqw; }
+.p-fs-44 { font-size: 4.5833cqw; }
+.p-fs-48 { font-size: 5cqw; }
+.p-fs-52 { font-size: 5.4167cqw; }
+.p-fs-54 { font-size: 5.625cqw; }
+.p-fs-56 { font-size: 5.8333cqw; }
+.p-fs-60 { font-size: 6.25cqw; }
+.p-fs-64 { font-size: 6.6667cqw; }
+.p-fs-66 { font-size: 6.875cqw; }
+
+/* 离散行高类（pt -> cqw） */
+.p-lh-10 { line-height: 1.0417cqw; }
+.p-lh-11 { line-height: 1.1458cqw; }
+.p-lh-12 { line-height: 1.25cqw; }
+.p-lh-13 { line-height: 1.3542cqw; }
+.p-lh-14 { line-height: 1.4583cqw; }
+.p-lh-15 { line-height: 1.5625cqw; }
+.p-lh-16 { line-height: 1.6667cqw; }
+.p-lh-17 { line-height: 1.7708cqw; }
+.p-lh-18 { line-height: 1.875cqw; }
+.p-lh-19 { line-height: 1.9792cqw; }
+.p-lh-20 { line-height: 2.0833cqw; }
+.p-lh-21 { line-height: 2.1875cqw; }
+.p-lh-22 { line-height: 2.2917cqw; }
+.p-lh-23 { line-height: 2.3958cqw; }
+.p-lh-24 { line-height: 2.5cqw; }
+.p-lh-25 { line-height: 2.6042cqw; }
+.p-lh-26 { line-height: 2.7083cqw; }
+.p-lh-27 { line-height: 2.8125cqw; }
+.p-lh-28 { line-height: 2.9167cqw; }
+.p-lh-29 { line-height: 3.0208cqw; }
+.p-lh-30 { line-height: 3.125cqw; }
+.p-lh-31 { line-height: 3.2292cqw; }
+.p-lh-32 { line-height: 3.3333cqw; }
+.p-lh-33 { line-height: 3.4375cqw; }
+.p-lh-34 { line-height: 3.5417cqw; }
+.p-lh-35 { line-height: 3.6458cqw; }
+.p-lh-36 { line-height: 3.75cqw; }
+.p-lh-38 { line-height: 3.9583cqw; }
+.p-lh-40 { line-height: 4.1667cqw; }
+.p-lh-42 { line-height: 4.375cqw; }
+.p-lh-44 { line-height: 4.5833cqw; }
+.p-lh-46 { line-height: 4.7917cqw; }
+.p-lh-48 { line-height: 5cqw; }
+.p-lh-52 { line-height: 5.4167cqw; }
+.p-lh-56 { line-height: 5.8333cqw; }
+.p-lh-60 { line-height: 6.25cqw; }
+.p-lh-64 { line-height: 6.6667cqw; }
+.p-lh-68 { line-height: 7.0833cqw; }
+.p-lh-72 { line-height: 7.5cqw; }
+.p-lh-76 { line-height: 7.9167cqw; }
+.p-lh-80 { line-height: 8.3333cqw; }
+
+/* 离散单元格内边距类（0.01in -> cqw） */
+.itei-ppt-cell-pad-x-0 { padding-left: 0; padding-right: 0; }
+.itei-ppt-cell-pad-x-2 { padding-left: 0.15cqw; padding-right: 0.15cqw; }
+.itei-ppt-cell-pad-x-4 { padding-left: 0.3cqw; padding-right: 0.3cqw; }
+.itei-ppt-cell-pad-x-5 { padding-left: 0.375cqw; padding-right: 0.375cqw; }
+.itei-ppt-cell-pad-x-6 { padding-left: 0.45cqw; padding-right: 0.45cqw; }
+.itei-ppt-cell-pad-x-8 { padding-left: 0.6cqw; padding-right: 0.6cqw; }
+.itei-ppt-cell-pad-x-10 { padding-left: 0.75cqw; padding-right: 0.75cqw; }
+.itei-ppt-cell-pad-x-12 { padding-left: 0.9cqw; padding-right: 0.9cqw; }
+.itei-ppt-cell-pad-x-15 { padding-left: 1.125cqw; padding-right: 1.125cqw; }
+.itei-ppt-cell-pad-x-20 { padding-left: 1.5cqw; padding-right: 1.5cqw; }
+.itei-ppt-cell-pad-x-25 { padding-left: 1.875cqw; padding-right: 1.875cqw; }
+.itei-ppt-cell-pad-y-0 { padding-top: 0; padding-bottom: 0; }
+.itei-ppt-cell-pad-y-1 { padding-top: 0.075cqw; padding-bottom: 0.075cqw; }
+.itei-ppt-cell-pad-y-2 { padding-top: 0.15cqw; padding-bottom: 0.15cqw; }
+.itei-ppt-cell-pad-y-3 { padding-top: 0.225cqw; padding-bottom: 0.225cqw; }
+.itei-ppt-cell-pad-y-4 { padding-top: 0.3cqw; padding-bottom: 0.3cqw; }
+.itei-ppt-cell-pad-y-5 { padding-top: 0.375cqw; padding-bottom: 0.375cqw; }
+.itei-ppt-cell-pad-y-6 { padding-top: 0.45cqw; padding-bottom: 0.45cqw; }
+.itei-ppt-cell-pad-y-8 { padding-top: 0.6cqw; padding-bottom: 0.6cqw; }
+.itei-ppt-cell-pad-y-10 { padding-top: 0.75cqw; padding-bottom: 0.75cqw; }
+.itei-ppt-cell-pad-y-12 { padding-top: 0.9cqw; padding-bottom: 0.9cqw; }
+.itei-ppt-cell-pad-y-15 { padding-top: 1.125cqw; padding-bottom: 1.125cqw; }
+.itei-ppt-cell-pad-y-20 { padding-top: 1.5cqw; padding-bottom: 1.5cqw; }
+
+/* 离散 X 坐标类（0.01in -> cqw，1in = 7.5cqw） */
+.p-x-0 { left: 0; }
+.p-x-10 { left: 0.75cqw; }
+.p-x-20 { left: 1.5cqw; }
+.p-x-30 { left: 2.25cqw; }
+.p-x-40 { left: 3cqw; }
+.p-x-48 { left: 3.6cqw; }
+.p-x-50 { left: 3.75cqw; }
+.p-x-52 { left: 3.9cqw; }
+.p-x-60 { left: 4.5cqw; }
+.p-x-66 { left: 4.95cqw; }
+.p-x-70 { left: 5.25cqw; }
+.p-x-80 { left: 6cqw; }
+.p-x-90 { left: 6.75cqw; }
+.p-x-95 { left: 7.125cqw; }
+.p-x-100 { left: 7.5cqw; }
+.p-x-110 { left: 8.25cqw; }
+.p-x-115 { left: 8.625cqw; }
+.p-x-120 { left: 9cqw; }
+.p-x-130 { left: 9.75cqw; }
+.p-x-140 { left: 10.5cqw; }
+.p-x-150 { left: 11.25cqw; }
+.p-x-160 { left: 12cqw; }
+.p-x-170 { left: 12.75cqw; }
+.p-x-180 { left: 13.5cqw; }
+.p-x-190 { left: 14.25cqw; }
+.p-x-200 { left: 15cqw; }
+.p-x-210 { left: 15.75cqw; }
+.p-x-220 { left: 16.5cqw; }
+.p-x-230 { left: 17.25cqw; }
+.p-x-240 { left: 18cqw; }
+.p-x-250 { left: 18.75cqw; }
+.p-x-260 { left: 19.5cqw; }
+.p-x-270 { left: 20.25cqw; }
+.p-x-280 { left: 21cqw; }
+.p-x-290 { left: 21.75cqw; }
+.p-x-300 { left: 22.5cqw; }
+.p-x-310 { left: 23.25cqw; }
+.p-x-320 { left: 24cqw; }
+.p-x-330 { left: 24.75cqw; }
+.p-x-340 { left: 25.5cqw; }
+.p-x-350 { left: 26.25cqw; }
+.p-x-360 { left: 27cqw; }
+.p-x-370 { left: 27.75cqw; }
+.p-x-380 { left: 28.5cqw; }
+.p-x-390 { left: 29.25cqw; }
+.p-x-400 { left: 30cqw; }
+.p-x-410 { left: 30.75cqw; }
+.p-x-420 { left: 31.5cqw; }
+.p-x-425 { left: 31.875cqw; }
+.p-x-430 { left: 32.25cqw; }
+.p-x-440 { left: 33cqw; }
+.p-x-450 { left: 33.75cqw; }
+.p-x-455 { left: 34.125cqw; }
+.p-x-460 { left: 34.5cqw; }
+.p-x-470 { left: 35.25cqw; }
+.p-x-480 { left: 36cqw; }
+.p-x-490 { left: 36.75cqw; }
+.p-x-500 { left: 37.5cqw; }
+.p-x-510 { left: 38.25cqw; }
+.p-x-520 { left: 39cqw; }
+.p-x-530 { left: 39.75cqw; }
+.p-x-540 { left: 40.5cqw; }
+.p-x-550 { left: 41.25cqw; }
+.p-x-560 { left: 42cqw; }
+.p-x-570 { left: 42.75cqw; }
+.p-x-580 { left: 43.5cqw; }
+.p-x-590 { left: 44.25cqw; }
+.p-x-600 { left: 45cqw; }
+.p-x-610 { left: 45.75cqw; }
+.p-x-614 { left: 46.05cqw; }
+.p-x-620 { left: 46.5cqw; }
+.p-x-630 { left: 47.25cqw; }
+.p-x-640 { left: 48cqw; }
+.p-x-650 { left: 48.75cqw; }
+.p-x-660 { left: 49.5cqw; }
+.p-x-666 { left: 49.95cqw; }
+.p-x-670 { left: 50.25cqw; }
+.p-x-680 { left: 51cqw; }
+.p-x-690 { left: 51.75cqw; }
+.p-x-700 { left: 52.5cqw; }
+.p-x-710 { left: 53.25cqw; }
+.p-x-720 { left: 54cqw; }
+.p-x-730 { left: 54.75cqw; }
+.p-x-740 { left: 55.5cqw; }
+.p-x-750 { left: 56.25cqw; }
+.p-x-760 { left: 57cqw; }
+.p-x-770 { left: 57.75cqw; }
+.p-x-780 { left: 58.5cqw; }
+.p-x-790 { left: 59.25cqw; }
+.p-x-800 { left: 60cqw; }
+.p-x-810 { left: 60.75cqw; }
+.p-x-820 { left: 61.5cqw; }
+.p-x-825 { left: 61.875cqw; }
+.p-x-830 { left: 62.25cqw; }
+.p-x-840 { left: 63cqw; }
+.p-x-850 { left: 63.75cqw; }
+.p-x-860 { left: 64.5cqw; }
+.p-x-870 { left: 65.25cqw; }
+.p-x-880 { left: 66cqw; }
+.p-x-890 { left: 66.75cqw; }
+.p-x-900 { left: 67.5cqw; }
+.p-x-910 { left: 68.25cqw; }
+.p-x-920 { left: 69cqw; }
+.p-x-930 { left: 69.75cqw; }
+.p-x-940 { left: 70.5cqw; }
+.p-x-950 { left: 71.25cqw; }
+.p-x-960 { left: 72cqw; }
+.p-x-970 { left: 72.75cqw; }
+.p-x-980 { left: 73.5cqw; }
+.p-x-990 { left: 74.25cqw; }
+.p-x-1000 { left: 75cqw; }
+.p-x-1010 { left: 75.75cqw; }
+.p-x-1020 { left: 76.5cqw; }
+.p-x-1030 { left: 77.25cqw; }
+.p-x-1040 { left: 78cqw; }
+.p-x-1050 { left: 78.75cqw; }
+.p-x-1060 { left: 79.5cqw; }
+.p-x-1070 { left: 80.25cqw; }
+.p-x-1080 { left: 81cqw; }
+.p-x-1090 { left: 81.75cqw; }
+.p-x-1100 { left: 82.5cqw; }
+.p-x-1110 { left: 83.25cqw; }
+.p-x-1120 { left: 84cqw; }
+.p-x-1130 { left: 84.75cqw; }
+.p-x-1140 { left: 85.5cqw; }
+.p-x-1150 { left: 86.25cqw; }
+.p-x-1160 { left: 87cqw; }
+.p-x-1170 { left: 87.75cqw; }
+.p-x-1180 { left: 88.5cqw; }
+.p-x-1190 { left: 89.25cqw; }
+.p-x-1200 { left: 90cqw; }
+.p-x-1210 { left: 90.75cqw; }
+.p-x-1220 { left: 91.5cqw; }
+.p-x-1228 { left: 92.1cqw; }
+.p-x-1230 { left: 92.25cqw; }
+.p-x-1233 { left: 92.475cqw; }
+.p-x-1235 { left: 92.625cqw; }
+.p-x-1237 { left: 92.775cqw; }
+.p-x-1240 { left: 93cqw; }
+.p-x-1250 { left: 93.75cqw; }
+.p-x-1260 { left: 94.5cqw; }
+.p-x-1270 { left: 95.25cqw; }
+.p-x-1280 { left: 96cqw; }
+.p-x-1290 { left: 96.75cqw; }
+.p-x-1300 { left: 97.5cqw; }
+.p-x-1310 { left: 98.25cqw; }
+.p-x-1320 { left: 99cqw; }
+.p-x-1330 { left: 99.75cqw; }
+
+/* 离散 Y 坐标类（0.01in -> cqw，1in = 7.5cqw） */
+.p-y-0 { top: 0; }
+.p-y-10 { top: 0.75cqw; }
+.p-y-20 { top: 1.5cqw; }
+.p-y-25 { top: 1.875cqw; }
+.p-y-28 { top: 2.1cqw; }
+.p-y-30 { top: 2.25cqw; }
+.p-y-32 { top: 2.4cqw; }
+.p-y-35 { top: 2.625cqw; }
+.p-y-40 { top: 3cqw; }
+.p-y-45 { top: 3.375cqw; }
+.p-y-50 { top: 3.75cqw; }
+.p-y-55 { top: 4.125cqw; }
+.p-y-60 { top: 4.5cqw; }
+.p-y-65 { top: 4.875cqw; }
+.p-y-70 { top: 5.25cqw; }
+.p-y-80 { top: 6cqw; }
+.p-y-85 { top: 6.375cqw; }
+.p-y-90 { top: 6.75cqw; }
+.p-y-95 { top: 7.125cqw; }
+.p-y-100 { top: 7.5cqw; }
+.p-y-110 { top: 8.25cqw; }
+.p-y-115 { top: 8.625cqw; }
+.p-y-116 { top: 8.7cqw; }
+.p-y-117 { top: 8.775cqw; }
+.p-y-118 { top: 8.85cqw; }
+.p-y-119 { top: 8.925cqw; }
+.p-y-120 { top: 9cqw; }
+.p-y-121 { top: 9.075cqw; }
+.p-y-122 { top: 9.15cqw; }
+.p-y-123 { top: 9.225cqw; }
+.p-y-124 { top: 9.3cqw; }
+.p-y-125 { top: 9.375cqw; }
+.p-y-126 { top: 9.45cqw; }
+.p-y-127 { top: 9.525cqw; }
+.p-y-128 { top: 9.6cqw; }
+.p-y-129 { top: 9.675cqw; }
+.p-y-130 { top: 9.75cqw; }
+.p-y-131 { top: 9.825cqw; }
+.p-y-132 { top: 9.9cqw; }
+.p-y-133 { top: 9.975cqw; }
+.p-y-134 { top: 10.05cqw; }
+.p-y-135 { top: 10.125cqw; }
+.p-y-136 { top: 10.2cqw; }
+.p-y-137 { top: 10.275cqw; }
+.p-y-138 { top: 10.35cqw; }
+.p-y-139 { top: 10.425cqw; }
+.p-y-140 { top: 10.5cqw; }
+.p-y-141 { top: 10.575cqw; }
+.p-y-142 { top: 10.65cqw; }
+.p-y-143 { top: 10.725cqw; }
+.p-y-144 { top: 10.8cqw; }
+.p-y-145 { top: 10.875cqw; }
+.p-y-146 { top: 10.95cqw; }
+.p-y-147 { top: 11.025cqw; }
+.p-y-148 { top: 11.1cqw; }
+.p-y-149 { top: 11.175cqw; }
+.p-y-150 { top: 11.25cqw; }
+.p-y-151 { top: 11.325cqw; }
+.p-y-152 { top: 11.4cqw; }
+.p-y-153 { top: 11.475cqw; }
+.p-y-154 { top: 11.55cqw; }
+.p-y-155 { top: 11.625cqw; }
+.p-y-156 { top: 11.7cqw; }
+.p-y-157 { top: 11.775cqw; }
+.p-y-158 { top: 11.85cqw; }
+.p-y-159 { top: 11.925cqw; }
+.p-y-160 { top: 12cqw; }
+.p-y-161 { top: 12.075cqw; }
+.p-y-162 { top: 12.15cqw; }
+.p-y-163 { top: 12.225cqw; }
+.p-y-164 { top: 12.3cqw; }
+.p-y-165 { top: 12.375cqw; }
+.p-y-166 { top: 12.45cqw; }
+.p-y-167 { top: 12.525cqw; }
+.p-y-168 { top: 12.6cqw; }
+.p-y-169 { top: 12.675cqw; }
+.p-y-170 { top: 12.75cqw; }
+.p-y-171 { top: 12.825cqw; }
+.p-y-172 { top: 12.9cqw; }
+.p-y-173 { top: 12.975cqw; }
+.p-y-174 { top: 13.05cqw; }
+.p-y-175 { top: 13.125cqw; }
+.p-y-176 { top: 13.2cqw; }
+.p-y-177 { top: 13.275cqw; }
+.p-y-178 { top: 13.35cqw; }
+.p-y-179 { top: 13.425cqw; }
+.p-y-180 { top: 13.5cqw; }
+.p-y-181 { top: 13.575cqw; }
+.p-y-182 { top: 13.65cqw; }
+.p-y-183 { top: 13.725cqw; }
+.p-y-184 { top: 13.8cqw; }
+.p-y-185 { top: 13.875cqw; }
+.p-y-186 { top: 13.95cqw; }
+.p-y-187 { top: 14.025cqw; }
+.p-y-188 { top: 14.1cqw; }
+.p-y-189 { top: 14.175cqw; }
+.p-y-190 { top: 14.25cqw; }
+.p-y-191 { top: 14.325cqw; }
+.p-y-192 { top: 14.4cqw; }
+.p-y-193 { top: 14.475cqw; }
+.p-y-194 { top: 14.55cqw; }
+.p-y-195 { top: 14.625cqw; }
+.p-y-196 { top: 14.7cqw; }
+.p-y-197 { top: 14.775cqw; }
+.p-y-198 { top: 14.85cqw; }
+.p-y-199 { top: 14.925cqw; }
+.p-y-200 { top: 15cqw; }
+.p-y-201 { top: 15.075cqw; }
+.p-y-202 { top: 15.15cqw; }
+.p-y-203 { top: 15.225cqw; }
+.p-y-204 { top: 15.3cqw; }
+.p-y-205 { top: 15.375cqw; }
+.p-y-206 { top: 15.45cqw; }
+.p-y-207 { top: 15.525cqw; }
+.p-y-208 { top: 15.6cqw; }
+.p-y-209 { top: 15.675cqw; }
+.p-y-210 { top: 15.75cqw; }
+.p-y-211 { top: 15.825cqw; }
+.p-y-212 { top: 15.9cqw; }
+.p-y-213 { top: 15.975cqw; }
+.p-y-214 { top: 16.05cqw; }
+.p-y-215 { top: 16.125cqw; }
+.p-y-216 { top: 16.2cqw; }
+.p-y-217 { top: 16.275cqw; }
+.p-y-218 { top: 16.35cqw; }
+.p-y-219 { top: 16.425cqw; }
+.p-y-220 { top: 16.5cqw; }
+.p-y-225 { top: 16.875cqw; }
+.p-y-230 { top: 17.25cqw; }
+.p-y-235 { top: 17.625cqw; }
+.p-y-240 { top: 18cqw; }
+.p-y-250 { top: 18.75cqw; }
+.p-y-255 { top: 19.125cqw; }
+.p-y-260 { top: 19.5cqw; }
+.p-y-270 { top: 20.25cqw; }
+.p-y-275 { top: 20.625cqw; }
+.p-y-280 { top: 21cqw; }
+.p-y-290 { top: 21.75cqw; }
+.p-y-300 { top: 22.5cqw; }
+.p-y-310 { top: 23.25cqw; }
+.p-y-315 { top: 23.625cqw; }
+.p-y-320 { top: 24cqw; }
+.p-y-330 { top: 24.75cqw; }
+.p-y-340 { top: 25.5cqw; }
+.p-y-350 { top: 26.25cqw; }
+.p-y-355 { top: 26.625cqw; }
+.p-y-360 { top: 27cqw; }
+.p-y-370 { top: 27.75cqw; }
+.p-y-380 { top: 28.5cqw; }
+.p-y-390 { top: 29.25cqw; }
+.p-y-395 { top: 29.625cqw; }
+.p-y-400 { top: 30cqw; }
+.p-y-410 { top: 30.75cqw; }
+.p-y-420 { top: 31.5cqw; }
+.p-y-430 { top: 32.25cqw; }
+.p-y-436 { top: 32.7cqw; }
+.p-y-440 { top: 33cqw; }
+.p-y-446 { top: 33.45cqw; }
+.p-y-450 { top: 33.75cqw; }
+.p-y-460 { top: 34.5cqw; }
+.p-y-466 { top: 34.95cqw; }
+.p-y-470 { top: 35.25cqw; }
+.p-y-480 { top: 36cqw; }
+.p-y-486 { top: 36.45cqw; }
+.p-y-490 { top: 36.75cqw; }
+.p-y-500 { top: 37.5cqw; }
+.p-y-510 { top: 38.25cqw; }
+.p-y-516 { top: 38.7cqw; }
+.p-y-520 { top: 39cqw; }
+.p-y-530 { top: 39.75cqw; }
+.p-y-540 { top: 40.5cqw; }
+.p-y-546 { top: 40.95cqw; }
+.p-y-550 { top: 41.25cqw; }
+.p-y-560 { top: 42cqw; }
+.p-y-570 { top: 42.75cqw; }
+.p-y-576 { top: 43.2cqw; }
+.p-y-580 { top: 43.5cqw; }
+.p-y-590 { top: 44.25cqw; }
+.p-y-600 { top: 45cqw; }
+.p-y-606 { top: 45.45cqw; }
+.p-y-610 { top: 45.75cqw; }
+.p-y-620 { top: 46.5cqw; }
+.p-y-626 { top: 46.95cqw; }
+.p-y-630 { top: 47.25cqw; }
+.p-y-640 { top: 48cqw; }
+.p-y-646 { top: 48.45cqw; }
+.p-y-650 { top: 48.75cqw; }
+.p-y-660 { top: 49.5cqw; }
+.p-y-666 { top: 49.95cqw; }
+.p-y-670 { top: 50.25cqw; }
+.p-y-676 { top: 50.7cqw; }
+.p-y-680 { top: 51cqw; }
+.p-y-686 { top: 51.45cqw; }
+.p-y-690 { top: 51.75cqw; }
+.p-y-695 { top: 52.125cqw; }
+.p-y-700 { top: 52.5cqw; }
+.p-y-705 { top: 52.875cqw; }
+.p-y-710 { top: 53.25cqw; }
+.p-y-715 { top: 53.625cqw; }
+.p-y-720 { top: 54cqw; }
+.p-y-730 { top: 54.75cqw; }
+.p-y-740 { top: 55.5cqw; }
+.p-y-750 { top: 56.25cqw; }
+
+/* 离散宽度类（0.01in -> cqw，1in = 7.5cqw） */
+.p-w-0 { width: 0; }
+.p-w-2 { width: 0.15cqw; }
+.p-w-3 { width: 0.225cqw; }
+.p-w-4 { width: 0.3cqw; }
+.p-w-5 { width: 0.375cqw; }
+.p-w-6 { width: 0.45cqw; }
+.p-w-8 { width: 0.6cqw; }
+.p-w-10 { width: 0.75cqw; }
+.p-w-15 { width: 1.125cqw; }
+.p-w-20 { width: 1.5cqw; }
+.p-w-25 { width: 1.875cqw; }
+.p-w-30 { width: 2.25cqw; }
+.p-w-35 { width: 2.625cqw; }
+.p-w-40 { width: 3cqw; }
+.p-w-45 { width: 3.375cqw; }
+.p-w-50 { width: 3.75cqw; }
+.p-w-52 { width: 3.9cqw; }
+.p-w-60 { width: 4.5cqw; }
+.p-w-70 { width: 5.25cqw; }
+.p-w-80 { width: 6cqw; }
+.p-w-90 { width: 6.75cqw; }
+.p-w-100 { width: 7.5cqw; }
+.p-w-110 { width: 8.25cqw; }
+.p-w-115 { width: 8.625cqw; }
+.p-w-120 { width: 9cqw; }
+.p-w-130 { width: 9.75cqw; }
+.p-w-140 { width: 10.5cqw; }
+.p-w-145 { width: 10.875cqw; }
+.p-w-150 { width: 11.25cqw; }
+.p-w-155 { width: 11.625cqw; }
+.p-w-160 { width: 12cqw; }
+.p-w-170 { width: 12.75cqw; }
+.p-w-175 { width: 13.125cqw; }
+.p-w-180 { width: 13.5cqw; }
+.p-w-185 { width: 13.875cqw; }
+.p-w-190 { width: 14.25cqw; }
+.p-w-195 { width: 14.625cqw; }
+.p-w-200 { width: 15cqw; }
+.p-w-210 { width: 15.75cqw; }
+.p-w-215 { width: 16.125cqw; }
+.p-w-220 { width: 16.5cqw; }
+.p-w-225 { width: 16.875cqw; }
+.p-w-230 { width: 17.25cqw; }
+.p-w-240 { width: 18cqw; }
+.p-w-245 { width: 18.375cqw; }
+.p-w-250 { width: 18.75cqw; }
+.p-w-260 { width: 19.5cqw; }
+.p-w-270 { width: 20.25cqw; }
+.p-w-280 { width: 21cqw; }
+.p-w-290 { width: 21.75cqw; }
+.p-w-300 { width: 22.5cqw; }
+.p-w-310 { width: 23.25cqw; }
+.p-w-320 { width: 24cqw; }
+.p-w-330 { width: 24.75cqw; }
+.p-w-340 { width: 25.5cqw; }
+.p-w-350 { width: 26.25cqw; }
+.p-w-360 { width: 27cqw; }
+.p-w-370 { width: 27.75cqw; }
+.p-w-380 { width: 28.5cqw; }
+.p-w-390 { width: 29.25cqw; }
+.p-w-400 { width: 30cqw; }
+.p-w-410 { width: 30.75cqw; }
+.p-w-420 { width: 31.5cqw; }
+.p-w-430 { width: 32.25cqw; }
+.p-w-440 { width: 33cqw; }
+.p-w-450 { width: 33.75cqw; }
+.p-w-460 { width: 34.5cqw; }
+.p-w-470 { width: 35.25cqw; }
+.p-w-480 { width: 36cqw; }
+.p-w-490 { width: 36.75cqw; }
+.p-w-500 { width: 37.5cqw; }
+.p-w-510 { width: 38.25cqw; }
+.p-w-520 { width: 39cqw; }
+.p-w-530 { width: 39.75cqw; }
+.p-w-540 { width: 40.5cqw; }
+.p-w-550 { width: 41.25cqw; }
+.p-w-560 { width: 42cqw; }
+.p-w-570 { width: 42.75cqw; }
+.p-w-580 { width: 43.5cqw; }
+.p-w-585 { width: 43.875cqw; }
+.p-w-590 { width: 44.25cqw; }
+.p-w-600 { width: 45cqw; }
+.p-w-610 { width: 45.75cqw; }
+.p-w-614 { width: 46.05cqw; }
+.p-w-615 { width: 46.125cqw; }
+.p-w-620 { width: 46.5cqw; }
+.p-w-625 { width: 46.875cqw; }
+.p-w-630 { width: 47.25cqw; }
+.p-w-640 { width: 48cqw; }
+.p-w-645 { width: 48.375cqw; }
+.p-w-650 { width: 48.75cqw; }
+.p-w-655 { width: 49.125cqw; }
+.p-w-660 { width: 49.5cqw; }
+.p-w-666 { width: 49.95cqw; }
+.p-w-670 { width: 50.25cqw; }
+.p-w-675 { width: 50.625cqw; }
+.p-w-678 { width: 50.85cqw; }
+.p-w-680 { width: 51cqw; }
+.p-w-690 { width: 51.75cqw; }
+.p-w-700 { width: 52.5cqw; }
+.p-w-710 { width: 53.25cqw; }
+.p-w-720 { width: 54cqw; }
+.p-w-730 { width: 54.75cqw; }
+.p-w-740 { width: 55.5cqw; }
+.p-w-750 { width: 56.25cqw; }
+.p-w-760 { width: 57cqw; }
+.p-w-770 { width: 57.75cqw; }
+.p-w-780 { width: 58.5cqw; }
+.p-w-790 { width: 59.25cqw; }
+.p-w-800 { width: 60cqw; }
+.p-w-810 { width: 60.75cqw; }
+.p-w-820 { width: 61.5cqw; }
+.p-w-830 { width: 62.25cqw; }
+.p-w-840 { width: 63cqw; }
+.p-w-850 { width: 63.75cqw; }
+.p-w-860 { width: 64.5cqw; }
+.p-w-870 { width: 65.25cqw; }
+.p-w-880 { width: 66cqw; }
+.p-w-890 { width: 66.75cqw; }
+.p-w-900 { width: 67.5cqw; }
+.p-w-910 { width: 68.25cqw; }
+.p-w-920 { width: 69cqw; }
+.p-w-930 { width: 69.75cqw; }
+.p-w-940 { width: 70.5cqw; }
+.p-w-950 { width: 71.25cqw; }
+.p-w-960 { width: 72cqw; }
+.p-w-970 { width: 72.75cqw; }
+.p-w-980 { width: 73.5cqw; }
+.p-w-990 { width: 74.25cqw; }
+.p-w-1000 { width: 75cqw; }
+.p-w-1010 { width: 75.75cqw; }
+.p-w-1020 { width: 76.5cqw; }
+.p-w-1030 { width: 77.25cqw; }
+.p-w-1040 { width: 78cqw; }
+.p-w-1050 { width: 78.75cqw; }
+.p-w-1060 { width: 79.5cqw; }
+.p-w-1070 { width: 80.25cqw; }
+.p-w-1080 { width: 81cqw; }
+.p-w-1090 { width: 81.75cqw; }
+.p-w-1100 { width: 82.5cqw; }
+.p-w-1110 { width: 83.25cqw; }
+.p-w-1120 { width: 84cqw; }
+.p-w-1130 { width: 84.75cqw; }
+.p-w-1140 { width: 85.5cqw; }
+.p-w-1150 { width: 86.25cqw; }
+.p-w-1160 { width: 87cqw; }
+.p-w-1170 { width: 87.75cqw; }
+.p-w-1180 { width: 88.5cqw; }
+.p-w-1190 { width: 89.25cqw; }
+.p-w-1200 { width: 90cqw; }
+.p-w-1210 { width: 90.75cqw; }
+.p-w-1215 { width: 91.125cqw; }
+.p-w-1220 { width: 91.5cqw; }
+.p-w-1225 { width: 91.875cqw; }
+.p-w-1228 { width: 92.1cqw; }
+.p-w-1230 { width: 92.25cqw; }
+.p-w-1233 { width: 92.475cqw; }
+.p-w-1235 { width: 92.625cqw; }
+.p-w-1237 { width: 92.775cqw; }
+.p-w-1240 { width: 93cqw; }
+.p-w-1245 { width: 93.375cqw; }
+.p-w-1250 { width: 93.75cqw; }
+.p-w-1260 { width: 94.5cqw; }
+.p-w-1270 { width: 95.25cqw; }
+.p-w-1280 { width: 96cqw; }
+.p-w-1290 { width: 96.75cqw; }
+.p-w-1300 { width: 97.5cqw; }
+.p-w-1310 { width: 98.25cqw; }
+.p-w-1320 { width: 99cqw; }
+.p-w-1330 { width: 99.75cqw; }
+.p-w-1333 { width: 99.975cqw; }
+.p-w-1340 { width: 100.5cqw; }
+
+/* 离散高度类（0.01in -> cqw，1in = 7.5cqw） */
+.p-h-0 { height: 0; }
+.p-h-1 { height: 0.075cqw; }
+.p-h-2 { height: 0.15cqw; }
+.p-h-3 { height: 0.225cqw; }
+.p-h-4 { height: 0.3cqw; }
+.p-h-5 { height: 0.375cqw; }
+.p-h-6 { height: 0.45cqw; }
+.p-h-8 { height: 0.6cqw; }
+.p-h-10 { height: 0.75cqw; }
+.p-h-15 { height: 1.125cqw; }
+.p-h-20 { height: 1.5cqw; }
+.p-h-22 { height: 1.65cqw; }
+.p-h-24 { height: 1.8cqw; }
+.p-h-25 { height: 1.875cqw; }
+.p-h-28 { height: 2.1cqw; }
+.p-h-30 { height: 2.25cqw; }
+.p-h-32 { height: 2.4cqw; }
+.p-h-35 { height: 2.625cqw; }
+.p-h-36 { height: 2.7cqw; }
+.p-h-40 { height: 3cqw; }
+.p-h-42 { height: 3.15cqw; }
+.p-h-45 { height: 3.375cqw; }
+.p-h-48 { height: 3.6cqw; }
+.p-h-50 { height: 3.75cqw; }
+.p-h-52 { height: 3.9cqw; }
+.p-h-55 { height: 4.125cqw; }
+.p-h-56 { height: 4.2cqw; }
+.p-h-60 { height: 4.5cqw; }
+.p-h-64 { height: 4.8cqw; }
+.p-h-65 { height: 4.875cqw; }
+.p-h-70 { height: 5.25cqw; }
+.p-h-72 { height: 5.4cqw; }
+.p-h-75 { height: 5.625cqw; }
+.p-h-80 { height: 6cqw; }
+.p-h-85 { height: 6.375cqw; }
+.p-h-90 { height: 6.75cqw; }
+.p-h-95 { height: 7.125cqw; }
+.p-h-100 { height: 7.5cqw; }
+.p-h-110 { height: 8.25cqw; }
+.p-h-115 { height: 8.625cqw; }
+.p-h-120 { height: 9cqw; }
+.p-h-125 { height: 9.375cqw; }
+.p-h-130 { height: 9.75cqw; }
+.p-h-135 { height: 10.125cqw; }
+.p-h-140 { height: 10.5cqw; }
+.p-h-145 { height: 10.875cqw; }
+.p-h-150 { height: 11.25cqw; }
+.p-h-155 { height: 11.625cqw; }
+.p-h-160 { height: 12cqw; }
+.p-h-165 { height: 12.375cqw; }
+.p-h-170 { height: 12.75cqw; }
+.p-h-175 { height: 13.125cqw; }
+.p-h-180 { height: 13.5cqw; }
+.p-h-185 { height: 13.875cqw; }
+.p-h-190 { height: 14.25cqw; }
+.p-h-195 { height: 14.625cqw; }
+.p-h-200 { height: 15cqw; }
+.p-h-210 { height: 15.75cqw; }
+.p-h-215 { height: 16.125cqw; }
+.p-h-220 { height: 16.5cqw; }
+.p-h-225 { height: 16.875cqw; }
+.p-h-230 { height: 17.25cqw; }
+.p-h-235 { height: 17.625cqw; }
+.p-h-240 { height: 18cqw; }
+.p-h-245 { height: 18.375cqw; }
+.p-h-250 { height: 18.75cqw; }
+.p-h-255 { height: 19.125cqw; }
+.p-h-260 { height: 19.5cqw; }
+.p-h-265 { height: 19.875cqw; }
+.p-h-270 { height: 20.25cqw; }
+.p-h-275 { height: 20.625cqw; }
+.p-h-280 { height: 21cqw; }
+.p-h-285 { height: 21.375cqw; }
+.p-h-290 { height: 21.75cqw; }
+.p-h-295 { height: 22.125cqw; }
+.p-h-300 { height: 22.5cqw; }
+.p-h-310 { height: 23.25cqw; }
+.p-h-315 { height: 23.625cqw; }
+.p-h-320 { height: 24cqw; }
+.p-h-325 { height: 24.375cqw; }
+.p-h-330 { height: 24.75cqw; }
+.p-h-340 { height: 25.5cqw; }
+.p-h-350 { height: 26.25cqw; }
+.p-h-355 { height: 26.625cqw; }
+.p-h-360 { height: 27cqw; }
+.p-h-370 { height: 27.75cqw; }
+.p-h-375 { height: 28.125cqw; }
+.p-h-380 { height: 28.5cqw; }
+.p-h-390 { height: 29.25cqw; }
+.p-h-400 { height: 30cqw; }
+.p-h-410 { height: 30.75cqw; }
+.p-h-420 { height: 31.5cqw; }
+.p-h-430 { height: 32.25cqw; }
+.p-h-436 { height: 32.7cqw; }
+.p-h-440 { height: 33cqw; }
+.p-h-450 { height: 33.75cqw; }
+.p-h-460 { height: 34.5cqw; }
+.p-h-470 { height: 35.25cqw; }
+.p-h-480 { height: 36cqw; }
+.p-h-490 { height: 36.75cqw; }
+.p-h-500 { height: 37.5cqw; }
+.p-h-510 { height: 38.25cqw; }
+.p-h-520 { height: 39cqw; }
+.p-h-530 { height: 39.75cqw; }
+.p-h-540 { height: 40.5cqw; }
+.p-h-550 { height: 41.25cqw; }
+.p-h-560 { height: 42cqw; }
+.p-h-570 { height: 42.75cqw; }
+.p-h-580 { height: 43.5cqw; }
+.p-h-590 { height: 44.25cqw; }
+.p-h-600 { height: 45cqw; }
+.p-h-610 { height: 45.75cqw; }
+.p-h-620 { height: 46.5cqw; }
+.p-h-630 { height: 47.25cqw; }
+.p-h-640 { height: 48cqw; }
+.p-h-650 { height: 48.75cqw; }
+.p-h-660 { height: 49.5cqw; }
+.p-h-666 { height: 49.95cqw; }
+.p-h-670 { height: 50.25cqw; }
+.p-h-680 { height: 51cqw; }
+.p-h-690 { height: 51.75cqw; }
+.p-h-700 { height: 52.5cqw; }
+.p-h-710 { height: 53.25cqw; }
+.p-h-720 { height: 54cqw; }
+.p-h-730 { height: 54.75cqw; }
+.p-h-740 { height: 55.5cqw; }
+.p-h-750 { height: 56.25cqw; }
+
+/* 离散表格行高类（0.01in -> cqw，1in = 7.5cqw） */
+.p-row-h-18 { height: 1.35cqw; }
+.p-row-h-19 { height: 1.425cqw; }
+.p-row-h-20 { height: 1.5cqw; }
+.p-row-h-21 { height: 1.575cqw; }
+.p-row-h-22 { height: 1.65cqw; }
+.p-row-h-23 { height: 1.725cqw; }
+.p-row-h-24 { height: 1.8cqw; }
+.p-row-h-25 { height: 1.875cqw; }
+.p-row-h-26 { height: 1.95cqw; }
+.p-row-h-27 { height: 2.025cqw; }
+.p-row-h-28 { height: 2.1cqw; }
+.p-row-h-29 { height: 2.175cqw; }
+.p-row-h-30 { height: 2.25cqw; }
+.p-row-h-31 { height: 2.325cqw; }
+.p-row-h-32 { height: 2.4cqw; }
+.p-row-h-33 { height: 2.475cqw; }
+.p-row-h-34 { height: 2.55cqw; }
+.p-row-h-35 { height: 2.625cqw; }
+.p-row-h-36 { height: 2.7cqw; }
+.p-row-h-37 { height: 2.775cqw; }
+.p-row-h-38 { height: 2.85cqw; }
+.p-row-h-39 { height: 2.925cqw; }
+.p-row-h-40 { height: 3cqw; }
+.p-row-h-41 { height: 3.075cqw; }
+.p-row-h-42 { height: 3.15cqw; }
+.p-row-h-43 { height: 3.225cqw; }
+.p-row-h-44 { height: 3.3cqw; }
+.p-row-h-45 { height: 3.375cqw; }
+.p-row-h-46 { height: 3.45cqw; }
+.p-row-h-47 { height: 3.525cqw; }
+.p-row-h-48 { height: 3.6cqw; }
+.p-row-h-49 { height: 3.675cqw; }
+.p-row-h-50 { height: 3.75cqw; }
+.p-row-h-51 { height: 3.825cqw; }
+.p-row-h-52 { height: 3.9cqw; }
+.p-row-h-53 { height: 3.975cqw; }
+.p-row-h-54 { height: 4.05cqw; }
+.p-row-h-55 { height: 4.125cqw; }
+.p-row-h-56 { height: 4.2cqw; }
+.p-row-h-57 { height: 4.275cqw; }
+.p-row-h-58 { height: 4.35cqw; }
+.p-row-h-59 { height: 4.425cqw; }
+.p-row-h-60 { height: 4.5cqw; }
+.p-row-h-61 { height: 4.575cqw; }
+.p-row-h-62 { height: 4.65cqw; }
+.p-row-h-63 { height: 4.725cqw; }
+.p-row-h-64 { height: 4.8cqw; }
+.p-row-h-65 { height: 4.875cqw; }
+.p-row-h-66 { height: 4.95cqw; }
+.p-row-h-67 { height: 5.025cqw; }
+.p-row-h-68 { height: 5.1cqw; }
+.p-row-h-69 { height: 5.175cqw; }
+.p-row-h-70 { height: 5.25cqw; }
+.p-row-h-71 { height: 5.325cqw; }
+.p-row-h-72 { height: 5.4cqw; }
+.p-row-h-73 { height: 5.475cqw; }
+.p-row-h-74 { height: 5.55cqw; }
+.p-row-h-75 { height: 5.625cqw; }
+.p-row-h-76 { height: 5.7cqw; }
+.p-row-h-77 { height: 5.775cqw; }
+.p-row-h-78 { height: 5.85cqw; }
+.p-row-h-79 { height: 5.925cqw; }
+.p-row-h-80 { height: 6cqw; }
+.p-row-h-81 { height: 6.075cqw; }
+.p-row-h-82 { height: 6.15cqw; }
+.p-row-h-83 { height: 6.225cqw; }
+.p-row-h-84 { height: 6.3cqw; }
+.p-row-h-85 { height: 6.375cqw; }
+.p-row-h-86 { height: 6.45cqw; }
+.p-row-h-87 { height: 6.525cqw; }
+.p-row-h-88 { height: 6.6cqw; }
+.p-row-h-89 { height: 6.675cqw; }
+.p-row-h-90 { height: 6.75cqw; }
+.p-row-h-91 { height: 6.825cqw; }
+.p-row-h-92 { height: 6.9cqw; }
+.p-row-h-93 { height: 6.975cqw; }
+.p-row-h-94 { height: 7.05cqw; }
+.p-row-h-95 { height: 7.125cqw; }
+.p-row-h-96 { height: 7.2cqw; }
+.p-row-h-97 { height: 7.275cqw; }
+.p-row-h-98 { height: 7.35cqw; }
+.p-row-h-99 { height: 7.425cqw; }
+.p-row-h-100 { height: 7.5cqw; }
+.p-row-h-101 { height: 7.575cqw; }
+.p-row-h-102 { height: 7.65cqw; }
+.p-row-h-103 { height: 7.725cqw; }
+.p-row-h-104 { height: 7.8cqw; }
+.p-row-h-105 { height: 7.875cqw; }
+.p-row-h-106 { height: 7.95cqw; }
+.p-row-h-107 { height: 8.025cqw; }
+.p-row-h-108 { height: 8.1cqw; }
+.p-row-h-109 { height: 8.175cqw; }
+.p-row-h-110 { height: 8.25cqw; }
+.p-row-h-111 { height: 8.325cqw; }
+.p-row-h-112 { height: 8.4cqw; }
+.p-row-h-113 { height: 8.475cqw; }
+.p-row-h-114 { height: 8.55cqw; }
+.p-row-h-115 { height: 8.625cqw; }
+.p-row-h-116 { height: 8.7cqw; }
+.p-row-h-117 { height: 8.775cqw; }
+.p-row-h-118 { height: 8.85cqw; }
+.p-row-h-119 { height: 8.925cqw; }
+.p-row-h-120 { height: 9cqw; }
+.p-row-h-121 { height: 9.075cqw; }
+.p-row-h-122 { height: 9.15cqw; }
+.p-row-h-123 { height: 9.225cqw; }
+.p-row-h-124 { height: 9.3cqw; }
+.p-row-h-125 { height: 9.375cqw; }
+.p-row-h-126 { height: 9.45cqw; }
+.p-row-h-127 { height: 9.525cqw; }
+.p-row-h-128 { height: 9.6cqw; }
+.p-row-h-129 { height: 9.675cqw; }
+.p-row-h-130 { height: 9.75cqw; }
+.p-row-h-131 { height: 9.825cqw; }
+.p-row-h-132 { height: 9.9cqw; }
+.p-row-h-133 { height: 9.975cqw; }
+.p-row-h-134 { height: 10.05cqw; }
+.p-row-h-135 { height: 10.125cqw; }
+.p-row-h-136 { height: 10.2cqw; }
+.p-row-h-137 { height: 10.275cqw; }
+.p-row-h-138 { height: 10.35cqw; }
+.p-row-h-139 { height: 10.425cqw; }
+.p-row-h-140 { height: 10.5cqw; }
+.p-row-h-141 { height: 10.575cqw; }
+.p-row-h-142 { height: 10.65cqw; }
+.p-row-h-143 { height: 10.725cqw; }
+.p-row-h-144 { height: 10.8cqw; }
+.p-row-h-145 { height: 10.875cqw; }
+.p-row-h-146 { height: 10.95cqw; }
+.p-row-h-147 { height: 11.025cqw; }
+.p-row-h-148 { height: 11.1cqw; }
+.p-row-h-149 { height: 11.175cqw; }
+.p-row-h-150 { height: 11.25cqw; }
+.p-row-h-151 { height: 11.325cqw; }
+.p-row-h-152 { height: 11.4cqw; }
+.p-row-h-153 { height: 11.475cqw; }
+.p-row-h-154 { height: 11.55cqw; }
+.p-row-h-155 { height: 11.625cqw; }
+.p-row-h-156 { height: 11.7cqw; }
+.p-row-h-157 { height: 11.775cqw; }
+.p-row-h-158 { height: 11.85cqw; }
+.p-row-h-159 { height: 11.925cqw; }
+.p-row-h-160 { height: 12cqw; }
+.p-row-h-161 { height: 12.075cqw; }
+.p-row-h-162 { height: 12.15cqw; }
+.p-row-h-163 { height: 12.225cqw; }
+.p-row-h-164 { height: 12.3cqw; }
+.p-row-h-165 { height: 12.375cqw; }
+.p-row-h-166 { height: 12.45cqw; }
+.p-row-h-167 { height: 12.525cqw; }
+.p-row-h-168 { height: 12.6cqw; }
+.p-row-h-169 { height: 12.675cqw; }
+.p-row-h-170 { height: 12.75cqw; }
+.p-row-h-171 { height: 12.825cqw; }
+.p-row-h-172 { height: 12.9cqw; }
+.p-row-h-173 { height: 12.975cqw; }
+.p-row-h-174 { height: 13.05cqw; }
+.p-row-h-175 { height: 13.125cqw; }
+.p-row-h-176 { height: 13.2cqw; }
+.p-row-h-177 { height: 13.275cqw; }
+.p-row-h-178 { height: 13.35cqw; }
+.p-row-h-179 { height: 13.425cqw; }
+.p-row-h-180 { height: 13.5cqw; }
+.p-row-h-181 { height: 13.575cqw; }
+.p-row-h-182 { height: 13.65cqw; }
+.p-row-h-183 { height: 13.725cqw; }
+.p-row-h-184 { height: 13.8cqw; }
+.p-row-h-185 { height: 13.875cqw; }
+.p-row-h-186 { height: 13.95cqw; }
+.p-row-h-187 { height: 14.025cqw; }
+.p-row-h-188 { height: 14.1cqw; }
+.p-row-h-189 { height: 14.175cqw; }
+.p-row-h-190 { height: 14.25cqw; }
+.p-row-h-191 { height: 14.325cqw; }
+.p-row-h-192 { height: 14.4cqw; }
+.p-row-h-193 { height: 14.475cqw; }
+.p-row-h-194 { height: 14.55cqw; }
+.p-row-h-195 { height: 14.625cqw; }
+.p-row-h-196 { height: 14.7cqw; }
+.p-row-h-197 { height: 14.775cqw; }
+.p-row-h-198 { height: 14.85cqw; }
+.p-row-h-199 { height: 14.925cqw; }
+.p-row-h-200 { height: 15cqw; }
+.p-row-h-201 { height: 15.075cqw; }
+.p-row-h-202 { height: 15.15cqw; }
+.p-row-h-203 { height: 15.225cqw; }
+.p-row-h-204 { height: 15.3cqw; }
+.p-row-h-205 { height: 15.375cqw; }
+.p-row-h-206 { height: 15.45cqw; }
+.p-row-h-207 { height: 15.525cqw; }
+.p-row-h-208 { height: 15.6cqw; }
+.p-row-h-209 { height: 15.675cqw; }
+.p-row-h-210 { height: 15.75cqw; }
+.p-row-h-211 { height: 15.825cqw; }
+.p-row-h-212 { height: 15.9cqw; }
+.p-row-h-213 { height: 15.975cqw; }
+.p-row-h-214 { height: 16.05cqw; }
+.p-row-h-215 { height: 16.125cqw; }
+.p-row-h-216 { height: 16.2cqw; }
+.p-row-h-217 { height: 16.275cqw; }
+.p-row-h-218 { height: 16.35cqw; }
+.p-row-h-219 { height: 16.425cqw; }
+.p-row-h-220 { height: 16.5cqw; }
+.p-row-h-221 { height: 16.575cqw; }
+.p-row-h-222 { height: 16.65cqw; }
+.p-row-h-223 { height: 16.725cqw; }
+.p-row-h-224 { height: 16.8cqw; }
+.p-row-h-225 { height: 16.875cqw; }
+.p-row-h-226 { height: 16.95cqw; }
+.p-row-h-227 { height: 17.025cqw; }
+.p-row-h-228 { height: 17.1cqw; }
+.p-row-h-229 { height: 17.175cqw; }
+.p-row-h-230 { height: 17.25cqw; }
+.p-row-h-231 { height: 17.325cqw; }
+.p-row-h-232 { height: 17.4cqw; }
+.p-row-h-233 { height: 17.475cqw; }
+.p-row-h-234 { height: 17.55cqw; }
+.p-row-h-235 { height: 17.625cqw; }
+.p-row-h-236 { height: 17.7cqw; }
+.p-row-h-237 { height: 17.775cqw; }
+.p-row-h-238 { height: 17.85cqw; }
+.p-row-h-239 { height: 17.925cqw; }
+.p-row-h-240 { height: 18cqw; }
+.p-row-h-241 { height: 18.075cqw; }
+.p-row-h-242 { height: 18.15cqw; }
+.p-row-h-243 { height: 18.225cqw; }
+.p-row-h-244 { height: 18.3cqw; }
+.p-row-h-245 { height: 18.375cqw; }
+.p-row-h-246 { height: 18.45cqw; }
+.p-row-h-247 { height: 18.525cqw; }
+.p-row-h-248 { height: 18.6cqw; }
+.p-row-h-249 { height: 18.675cqw; }
+.p-row-h-250 { height: 18.75cqw; }
+.p-row-h-251 { height: 18.825cqw; }
+.p-row-h-252 { height: 18.9cqw; }
+.p-row-h-253 { height: 18.975cqw; }
+.p-row-h-254 { height: 19.05cqw; }
+.p-row-h-255 { height: 19.125cqw; }
+.p-row-h-256 { height: 19.2cqw; }
+.p-row-h-257 { height: 19.275cqw; }
+.p-row-h-258 { height: 19.35cqw; }
+.p-row-h-259 { height: 19.425cqw; }
+.p-row-h-260 { height: 19.5cqw; }
+.p-row-h-261 { height: 19.575cqw; }
+.p-row-h-262 { height: 19.65cqw; }
+.p-row-h-263 { height: 19.725cqw; }
+.p-row-h-264 { height: 19.8cqw; }
+.p-row-h-265 { height: 19.875cqw; }
+.p-row-h-266 { height: 19.95cqw; }
+.p-row-h-267 { height: 20.025cqw; }
+.p-row-h-268 { height: 20.1cqw; }
+.p-row-h-269 { height: 20.175cqw; }
+.p-row-h-270 { height: 20.25cqw; }
+.p-row-h-271 { height: 20.325cqw; }
+.p-row-h-272 { height: 20.4cqw; }
+.p-row-h-273 { height: 20.475cqw; }
+.p-row-h-274 { height: 20.55cqw; }
+.p-row-h-275 { height: 20.625cqw; }
+.p-row-h-276 { height: 20.7cqw; }
+.p-row-h-277 { height: 20.775cqw; }
+.p-row-h-278 { height: 20.85cqw; }
+.p-row-h-279 { height: 20.925cqw; }
+.p-row-h-280 { height: 21cqw; }
+.p-row-h-290 { height: 21.75cqw; }
+.p-row-h-300 { height: 22.5cqw; }
+.p-row-h-320 { height: 24cqw; }
+.p-row-h-360 { height: 27cqw; }
+.p-row-h-400 { height: 30cqw; }
+
+/* 无容器查询环境静态比例回退 */
+@supports not (container-type: inline-size) {
+  .itei-ppt-stage,
+  .itei-ppt-stage.is-thumbnail,
+  .itei-ppt-thumb {
+    width: 100%;
+    aspect-ratio: 16 / 9;
+  }
+  .itei-ppt-master-topbar { width: 100%; height: 1.3333%; }
+  .itei-ppt-master-accent { top: 1.3333%; width: 100%; height: 0.4444%; }
+  .itei-ppt-reserved-white { left: 51.75%; top: 58.1333%; width: 44.25%; height: 30.6667%; }
+  .itei-ppt-highlight-frame { left: 3.9%; top: 58.1333%; width: 46.05%; height: 30.6667%; }
+  .itei-ppt-biz-conclusion { top: 15.3333%; }
+  .itei-ppt-biz-footer { top: 92%; }
+  .p-x-0 { left: 0; }
+  .p-x-10 { left: 0.75%; }
+  .p-x-20 { left: 1.5%; }
+  .p-x-30 { left: 2.25%; }
+  .p-x-40 { left: 3%; }
+  .p-x-48 { left: 3.6%; }
+  .p-x-50 { left: 3.75%; }
+  .p-x-52 { left: 3.9%; }
+  .p-x-60 { left: 4.5%; }
+  .p-x-66 { left: 4.95%; }
+  .p-x-70 { left: 5.25%; }
+  .p-x-80 { left: 6%; }
+  .p-x-90 { left: 6.75%; }
+  .p-x-95 { left: 7.125%; }
+  .p-x-100 { left: 7.5%; }
+  .p-x-110 { left: 8.25%; }
+  .p-x-115 { left: 8.625%; }
+  .p-x-120 { left: 9%; }
+  .p-x-130 { left: 9.75%; }
+  .p-x-140 { left: 10.5%; }
+  .p-x-150 { left: 11.25%; }
+  .p-x-160 { left: 12%; }
+  .p-x-170 { left: 12.75%; }
+  .p-x-180 { left: 13.5%; }
+  .p-x-190 { left: 14.25%; }
+  .p-x-200 { left: 15%; }
+  .p-x-210 { left: 15.75%; }
+  .p-x-220 { left: 16.5%; }
+  .p-x-230 { left: 17.25%; }
+  .p-x-240 { left: 18%; }
+  .p-x-250 { left: 18.75%; }
+  .p-x-260 { left: 19.5%; }
+  .p-x-270 { left: 20.25%; }
+  .p-x-280 { left: 21%; }
+  .p-x-290 { left: 21.75%; }
+  .p-x-300 { left: 22.5%; }
+  .p-x-310 { left: 23.25%; }
+  .p-x-320 { left: 24%; }
+  .p-x-330 { left: 24.75%; }
+  .p-x-340 { left: 25.5%; }
+  .p-x-350 { left: 26.25%; }
+  .p-x-360 { left: 27%; }
+  .p-x-370 { left: 27.75%; }
+  .p-x-380 { left: 28.5%; }
+  .p-x-390 { left: 29.25%; }
+  .p-x-400 { left: 30%; }
+  .p-x-410 { left: 30.75%; }
+  .p-x-420 { left: 31.5%; }
+  .p-x-425 { left: 31.875%; }
+  .p-x-430 { left: 32.25%; }
+  .p-x-440 { left: 33%; }
+  .p-x-450 { left: 33.75%; }
+  .p-x-455 { left: 34.125%; }
+  .p-x-460 { left: 34.5%; }
+  .p-x-470 { left: 35.25%; }
+  .p-x-480 { left: 36%; }
+  .p-x-490 { left: 36.75%; }
+  .p-x-500 { left: 37.5%; }
+  .p-x-510 { left: 38.25%; }
+  .p-x-520 { left: 39%; }
+  .p-x-530 { left: 39.75%; }
+  .p-x-540 { left: 40.5%; }
+  .p-x-550 { left: 41.25%; }
+  .p-x-560 { left: 42%; }
+  .p-x-570 { left: 42.75%; }
+  .p-x-580 { left: 43.5%; }
+  .p-x-590 { left: 44.25%; }
+  .p-x-600 { left: 45%; }
+  .p-x-610 { left: 45.75%; }
+  .p-x-614 { left: 46.05%; }
+  .p-x-620 { left: 46.5%; }
+  .p-x-630 { left: 47.25%; }
+  .p-x-640 { left: 48%; }
+  .p-x-650 { left: 48.75%; }
+  .p-x-660 { left: 49.5%; }
+  .p-x-666 { left: 49.95%; }
+  .p-x-670 { left: 50.25%; }
+  .p-x-680 { left: 51%; }
+  .p-x-690 { left: 51.75%; }
+  .p-x-700 { left: 52.5%; }
+  .p-x-710 { left: 53.25%; }
+  .p-x-720 { left: 54%; }
+  .p-x-730 { left: 54.75%; }
+  .p-x-740 { left: 55.5%; }
+  .p-x-750 { left: 56.25%; }
+  .p-x-760 { left: 57%; }
+  .p-x-770 { left: 57.75%; }
+  .p-x-780 { left: 58.5%; }
+  .p-x-790 { left: 59.25%; }
+  .p-x-800 { left: 60%; }
+  .p-x-810 { left: 60.75%; }
+  .p-x-820 { left: 61.5%; }
+  .p-x-825 { left: 61.875%; }
+  .p-x-830 { left: 62.25%; }
+  .p-x-840 { left: 63%; }
+  .p-x-850 { left: 63.75%; }
+  .p-x-860 { left: 64.5%; }
+  .p-x-870 { left: 65.25%; }
+  .p-x-880 { left: 66%; }
+  .p-x-890 { left: 66.75%; }
+  .p-x-900 { left: 67.5%; }
+  .p-x-910 { left: 68.25%; }
+  .p-x-920 { left: 69%; }
+  .p-x-930 { left: 69.75%; }
+  .p-x-940 { left: 70.5%; }
+  .p-x-950 { left: 71.25%; }
+  .p-x-960 { left: 72%; }
+  .p-x-970 { left: 72.75%; }
+  .p-x-980 { left: 73.5%; }
+  .p-x-990 { left: 74.25%; }
+  .p-x-1000 { left: 75%; }
+  .p-x-1010 { left: 75.75%; }
+  .p-x-1020 { left: 76.5%; }
+  .p-x-1030 { left: 77.25%; }
+  .p-x-1040 { left: 78%; }
+  .p-x-1050 { left: 78.75%; }
+  .p-x-1060 { left: 79.5%; }
+  .p-x-1070 { left: 80.25%; }
+  .p-x-1080 { left: 81%; }
+  .p-x-1090 { left: 81.75%; }
+  .p-x-1100 { left: 82.5%; }
+  .p-x-1110 { left: 83.25%; }
+  .p-x-1120 { left: 84%; }
+  .p-x-1130 { left: 84.75%; }
+  .p-x-1140 { left: 85.5%; }
+  .p-x-1150 { left: 86.25%; }
+  .p-x-1160 { left: 87%; }
+  .p-x-1170 { left: 87.75%; }
+  .p-x-1180 { left: 88.5%; }
+  .p-x-1190 { left: 89.25%; }
+  .p-x-1200 { left: 90%; }
+  .p-x-1210 { left: 90.75%; }
+  .p-x-1220 { left: 91.5%; }
+  .p-x-1228 { left: 92.1%; }
+  .p-x-1230 { left: 92.25%; }
+  .p-x-1233 { left: 92.475%; }
+  .p-x-1235 { left: 92.625%; }
+  .p-x-1237 { left: 92.775%; }
+  .p-x-1240 { left: 93%; }
+  .p-x-1250 { left: 93.75%; }
+  .p-x-1260 { left: 94.5%; }
+  .p-x-1270 { left: 95.25%; }
+  .p-x-1280 { left: 96%; }
+  .p-x-1290 { left: 96.75%; }
+  .p-x-1300 { left: 97.5%; }
+  .p-x-1310 { left: 98.25%; }
+  .p-x-1320 { left: 99%; }
+  .p-x-1330 { left: 99.75%; }
+  .p-y-0 { top: 0; }
+  .p-y-10 { top: 1.3333%; }
+  .p-y-20 { top: 2.6667%; }
+  .p-y-25 { top: 3.3333%; }
+  .p-y-28 { top: 3.7333%; }
+  .p-y-30 { top: 4%; }
+  .p-y-32 { top: 4.2667%; }
+  .p-y-35 { top: 4.6667%; }
+  .p-y-40 { top: 5.3333%; }
+  .p-y-45 { top: 6%; }
+  .p-y-50 { top: 6.6667%; }
+  .p-y-55 { top: 7.3333%; }
+  .p-y-60 { top: 8%; }
+  .p-y-65 { top: 8.6667%; }
+  .p-y-70 { top: 9.3333%; }
+  .p-y-80 { top: 10.6667%; }
+  .p-y-85 { top: 11.3333%; }
+  .p-y-90 { top: 12%; }
+  .p-y-95 { top: 12.6667%; }
+  .p-y-100 { top: 13.3333%; }
+  .p-y-110 { top: 14.6667%; }
+  .p-y-115 { top: 15.3333%; }
+  .p-y-116 { top: 15.4667%; }
+  .p-y-117 { top: 15.6%; }
+  .p-y-118 { top: 15.7333%; }
+  .p-y-119 { top: 15.8667%; }
+  .p-y-120 { top: 16%; }
+  .p-y-121 { top: 16.1333%; }
+  .p-y-122 { top: 16.2667%; }
+  .p-y-123 { top: 16.4%; }
+  .p-y-124 { top: 16.5333%; }
+  .p-y-125 { top: 16.6667%; }
+  .p-y-126 { top: 16.8%; }
+  .p-y-127 { top: 16.9333%; }
+  .p-y-128 { top: 17.0667%; }
+  .p-y-129 { top: 17.2%; }
+  .p-y-130 { top: 17.3333%; }
+  .p-y-131 { top: 17.4667%; }
+  .p-y-132 { top: 17.6%; }
+  .p-y-133 { top: 17.7333%; }
+  .p-y-134 { top: 17.8667%; }
+  .p-y-135 { top: 18%; }
+  .p-y-136 { top: 18.1333%; }
+  .p-y-137 { top: 18.2667%; }
+  .p-y-138 { top: 18.4%; }
+  .p-y-139 { top: 18.5333%; }
+  .p-y-140 { top: 18.6667%; }
+  .p-y-141 { top: 18.8%; }
+  .p-y-142 { top: 18.9333%; }
+  .p-y-143 { top: 19.0667%; }
+  .p-y-144 { top: 19.2%; }
+  .p-y-145 { top: 19.3333%; }
+  .p-y-146 { top: 19.4667%; }
+  .p-y-147 { top: 19.6%; }
+  .p-y-148 { top: 19.7333%; }
+  .p-y-149 { top: 19.8667%; }
+  .p-y-150 { top: 20%; }
+  .p-y-151 { top: 20.1333%; }
+  .p-y-152 { top: 20.2667%; }
+  .p-y-153 { top: 20.4%; }
+  .p-y-154 { top: 20.5333%; }
+  .p-y-155 { top: 20.6667%; }
+  .p-y-156 { top: 20.8%; }
+  .p-y-157 { top: 20.9333%; }
+  .p-y-158 { top: 21.0667%; }
+  .p-y-159 { top: 21.2%; }
+  .p-y-160 { top: 21.3333%; }
+  .p-y-161 { top: 21.4667%; }
+  .p-y-162 { top: 21.6%; }
+  .p-y-163 { top: 21.7333%; }
+  .p-y-164 { top: 21.8667%; }
+  .p-y-165 { top: 22%; }
+  .p-y-166 { top: 22.1333%; }
+  .p-y-167 { top: 22.2667%; }
+  .p-y-168 { top: 22.4%; }
+  .p-y-169 { top: 22.5333%; }
+  .p-y-170 { top: 22.6667%; }
+  .p-y-171 { top: 22.8%; }
+  .p-y-172 { top: 22.9333%; }
+  .p-y-173 { top: 23.0667%; }
+  .p-y-174 { top: 23.2%; }
+  .p-y-175 { top: 23.3333%; }
+  .p-y-176 { top: 23.4667%; }
+  .p-y-177 { top: 23.6%; }
+  .p-y-178 { top: 23.7333%; }
+  .p-y-179 { top: 23.8667%; }
+  .p-y-180 { top: 24%; }
+  .p-y-181 { top: 24.1333%; }
+  .p-y-182 { top: 24.2667%; }
+  .p-y-183 { top: 24.4%; }
+  .p-y-184 { top: 24.5333%; }
+  .p-y-185 { top: 24.6667%; }
+  .p-y-186 { top: 24.8%; }
+  .p-y-187 { top: 24.9333%; }
+  .p-y-188 { top: 25.0667%; }
+  .p-y-189 { top: 25.2%; }
+  .p-y-190 { top: 25.3333%; }
+  .p-y-191 { top: 25.4667%; }
+  .p-y-192 { top: 25.6%; }
+  .p-y-193 { top: 25.7333%; }
+  .p-y-194 { top: 25.8667%; }
+  .p-y-195 { top: 26%; }
+  .p-y-196 { top: 26.1333%; }
+  .p-y-197 { top: 26.2667%; }
+  .p-y-198 { top: 26.4%; }
+  .p-y-199 { top: 26.5333%; }
+  .p-y-200 { top: 26.6667%; }
+  .p-y-201 { top: 26.8%; }
+  .p-y-202 { top: 26.9333%; }
+  .p-y-203 { top: 27.0667%; }
+  .p-y-204 { top: 27.2%; }
+  .p-y-205 { top: 27.3333%; }
+  .p-y-206 { top: 27.4667%; }
+  .p-y-207 { top: 27.6%; }
+  .p-y-208 { top: 27.7333%; }
+  .p-y-209 { top: 27.8667%; }
+  .p-y-210 { top: 28%; }
+  .p-y-211 { top: 28.1333%; }
+  .p-y-212 { top: 28.2667%; }
+  .p-y-213 { top: 28.4%; }
+  .p-y-214 { top: 28.5333%; }
+  .p-y-215 { top: 28.6667%; }
+  .p-y-216 { top: 28.8%; }
+  .p-y-217 { top: 28.9333%; }
+  .p-y-218 { top: 29.0667%; }
+  .p-y-219 { top: 29.2%; }
+  .p-y-220 { top: 29.3333%; }
+  .p-y-225 { top: 30%; }
+  .p-y-230 { top: 30.6667%; }
+  .p-y-235 { top: 31.3333%; }
+  .p-y-240 { top: 32%; }
+  .p-y-250 { top: 33.3333%; }
+  .p-y-255 { top: 34%; }
+  .p-y-260 { top: 34.6667%; }
+  .p-y-270 { top: 36%; }
+  .p-y-275 { top: 36.6667%; }
+  .p-y-280 { top: 37.3333%; }
+  .p-y-290 { top: 38.6667%; }
+  .p-y-300 { top: 40%; }
+  .p-y-310 { top: 41.3333%; }
+  .p-y-315 { top: 42%; }
+  .p-y-320 { top: 42.6667%; }
+  .p-y-330 { top: 44%; }
+  .p-y-340 { top: 45.3333%; }
+  .p-y-350 { top: 46.6667%; }
+  .p-y-355 { top: 47.3333%; }
+  .p-y-360 { top: 48%; }
+  .p-y-370 { top: 49.3333%; }
+  .p-y-380 { top: 50.6667%; }
+  .p-y-390 { top: 52%; }
+  .p-y-395 { top: 52.6667%; }
+  .p-y-400 { top: 53.3333%; }
+  .p-y-410 { top: 54.6667%; }
+  .p-y-420 { top: 56%; }
+  .p-y-430 { top: 57.3333%; }
+  .p-y-436 { top: 58.1333%; }
+  .p-y-440 { top: 58.6667%; }
+  .p-y-446 { top: 59.4667%; }
+  .p-y-450 { top: 60%; }
+  .p-y-460 { top: 61.3333%; }
+  .p-y-466 { top: 62.1333%; }
+  .p-y-470 { top: 62.6667%; }
+  .p-y-480 { top: 64%; }
+  .p-y-486 { top: 64.8%; }
+  .p-y-490 { top: 65.3333%; }
+  .p-y-500 { top: 66.6667%; }
+  .p-y-510 { top: 68%; }
+  .p-y-516 { top: 68.8%; }
+  .p-y-520 { top: 69.3333%; }
+  .p-y-530 { top: 70.6667%; }
+  .p-y-540 { top: 72%; }
+  .p-y-546 { top: 72.8%; }
+  .p-y-550 { top: 73.3333%; }
+  .p-y-560 { top: 74.6667%; }
+  .p-y-570 { top: 76%; }
+  .p-y-576 { top: 76.8%; }
+  .p-y-580 { top: 77.3333%; }
+  .p-y-590 { top: 78.6667%; }
+  .p-y-600 { top: 80%; }
+  .p-y-606 { top: 80.8%; }
+  .p-y-610 { top: 81.3333%; }
+  .p-y-620 { top: 82.6667%; }
+  .p-y-626 { top: 83.4667%; }
+  .p-y-630 { top: 84%; }
+  .p-y-640 { top: 85.3333%; }
+  .p-y-646 { top: 86.1333%; }
+  .p-y-650 { top: 86.6667%; }
+  .p-y-660 { top: 88%; }
+  .p-y-666 { top: 88.8%; }
+  .p-y-670 { top: 89.3333%; }
+  .p-y-676 { top: 90.1333%; }
+  .p-y-680 { top: 90.6667%; }
+  .p-y-686 { top: 91.4667%; }
+  .p-y-690 { top: 92%; }
+  .p-y-695 { top: 92.6667%; }
+  .p-y-700 { top: 93.3333%; }
+  .p-y-705 { top: 94%; }
+  .p-y-710 { top: 94.6667%; }
+  .p-y-715 { top: 95.3333%; }
+  .p-y-720 { top: 96%; }
+  .p-y-730 { top: 97.3333%; }
+  .p-y-740 { top: 98.6667%; }
+  .p-y-750 { top: 100%; }
+  .p-w-0 { width: 0; }
+  .p-w-2 { width: 0.15%; }
+  .p-w-3 { width: 0.225%; }
+  .p-w-4 { width: 0.3%; }
+  .p-w-5 { width: 0.375%; }
+  .p-w-6 { width: 0.45%; }
+  .p-w-8 { width: 0.6%; }
+  .p-w-10 { width: 0.75%; }
+  .p-w-15 { width: 1.125%; }
+  .p-w-20 { width: 1.5%; }
+  .p-w-25 { width: 1.875%; }
+  .p-w-30 { width: 2.25%; }
+  .p-w-35 { width: 2.625%; }
+  .p-w-40 { width: 3%; }
+  .p-w-45 { width: 3.375%; }
+  .p-w-50 { width: 3.75%; }
+  .p-w-52 { width: 3.9%; }
+  .p-w-60 { width: 4.5%; }
+  .p-w-70 { width: 5.25%; }
+  .p-w-80 { width: 6%; }
+  .p-w-90 { width: 6.75%; }
+  .p-w-100 { width: 7.5%; }
+  .p-w-110 { width: 8.25%; }
+  .p-w-115 { width: 8.625%; }
+  .p-w-120 { width: 9%; }
+  .p-w-130 { width: 9.75%; }
+  .p-w-140 { width: 10.5%; }
+  .p-w-145 { width: 10.875%; }
+  .p-w-150 { width: 11.25%; }
+  .p-w-155 { width: 11.625%; }
+  .p-w-160 { width: 12%; }
+  .p-w-170 { width: 12.75%; }
+  .p-w-175 { width: 13.125%; }
+  .p-w-180 { width: 13.5%; }
+  .p-w-185 { width: 13.875%; }
+  .p-w-190 { width: 14.25%; }
+  .p-w-195 { width: 14.625%; }
+  .p-w-200 { width: 15%; }
+  .p-w-210 { width: 15.75%; }
+  .p-w-215 { width: 16.125%; }
+  .p-w-220 { width: 16.5%; }
+  .p-w-225 { width: 16.875%; }
+  .p-w-230 { width: 17.25%; }
+  .p-w-240 { width: 18%; }
+  .p-w-245 { width: 18.375%; }
+  .p-w-250 { width: 18.75%; }
+  .p-w-260 { width: 19.5%; }
+  .p-w-270 { width: 20.25%; }
+  .p-w-280 { width: 21%; }
+  .p-w-290 { width: 21.75%; }
+  .p-w-300 { width: 22.5%; }
+  .p-w-310 { width: 23.25%; }
+  .p-w-320 { width: 24%; }
+  .p-w-330 { width: 24.75%; }
+  .p-w-340 { width: 25.5%; }
+  .p-w-350 { width: 26.25%; }
+  .p-w-360 { width: 27%; }
+  .p-w-370 { width: 27.75%; }
+  .p-w-380 { width: 28.5%; }
+  .p-w-390 { width: 29.25%; }
+  .p-w-400 { width: 30%; }
+  .p-w-410 { width: 30.75%; }
+  .p-w-420 { width: 31.5%; }
+  .p-w-430 { width: 32.25%; }
+  .p-w-440 { width: 33%; }
+  .p-w-450 { width: 33.75%; }
+  .p-w-460 { width: 34.5%; }
+  .p-w-470 { width: 35.25%; }
+  .p-w-480 { width: 36%; }
+  .p-w-490 { width: 36.75%; }
+  .p-w-500 { width: 37.5%; }
+  .p-w-510 { width: 38.25%; }
+  .p-w-520 { width: 39%; }
+  .p-w-530 { width: 39.75%; }
+  .p-w-540 { width: 40.5%; }
+  .p-w-550 { width: 41.25%; }
+  .p-w-560 { width: 42%; }
+  .p-w-570 { width: 42.75%; }
+  .p-w-580 { width: 43.5%; }
+  .p-w-585 { width: 43.875%; }
+  .p-w-590 { width: 44.25%; }
+  .p-w-600 { width: 45%; }
+  .p-w-610 { width: 45.75%; }
+  .p-w-614 { width: 46.05%; }
+  .p-w-615 { width: 46.125%; }
+  .p-w-620 { width: 46.5%; }
+  .p-w-625 { width: 46.875%; }
+  .p-w-630 { width: 47.25%; }
+  .p-w-640 { width: 48%; }
+  .p-w-645 { width: 48.375%; }
+  .p-w-650 { width: 48.75%; }
+  .p-w-655 { width: 49.125%; }
+  .p-w-660 { width: 49.5%; }
+  .p-w-666 { width: 49.95%; }
+  .p-w-670 { width: 50.25%; }
+  .p-w-675 { width: 50.625%; }
+  .p-w-678 { width: 50.85%; }
+  .p-w-680 { width: 51%; }
+  .p-w-690 { width: 51.75%; }
+  .p-w-700 { width: 52.5%; }
+  .p-w-710 { width: 53.25%; }
+  .p-w-720 { width: 54%; }
+  .p-w-730 { width: 54.75%; }
+  .p-w-740 { width: 55.5%; }
+  .p-w-750 { width: 56.25%; }
+  .p-w-760 { width: 57%; }
+  .p-w-770 { width: 57.75%; }
+  .p-w-780 { width: 58.5%; }
+  .p-w-790 { width: 59.25%; }
+  .p-w-800 { width: 60%; }
+  .p-w-810 { width: 60.75%; }
+  .p-w-820 { width: 61.5%; }
+  .p-w-830 { width: 62.25%; }
+  .p-w-840 { width: 63%; }
+  .p-w-850 { width: 63.75%; }
+  .p-w-860 { width: 64.5%; }
+  .p-w-870 { width: 65.25%; }
+  .p-w-880 { width: 66%; }
+  .p-w-890 { width: 66.75%; }
+  .p-w-900 { width: 67.5%; }
+  .p-w-910 { width: 68.25%; }
+  .p-w-920 { width: 69%; }
+  .p-w-930 { width: 69.75%; }
+  .p-w-940 { width: 70.5%; }
+  .p-w-950 { width: 71.25%; }
+  .p-w-960 { width: 72%; }
+  .p-w-970 { width: 72.75%; }
+  .p-w-980 { width: 73.5%; }
+  .p-w-990 { width: 74.25%; }
+  .p-w-1000 { width: 75%; }
+  .p-w-1010 { width: 75.75%; }
+  .p-w-1020 { width: 76.5%; }
+  .p-w-1030 { width: 77.25%; }
+  .p-w-1040 { width: 78%; }
+  .p-w-1050 { width: 78.75%; }
+  .p-w-1060 { width: 79.5%; }
+  .p-w-1070 { width: 80.25%; }
+  .p-w-1080 { width: 81%; }
+  .p-w-1090 { width: 81.75%; }
+  .p-w-1100 { width: 82.5%; }
+  .p-w-1110 { width: 83.25%; }
+  .p-w-1120 { width: 84%; }
+  .p-w-1130 { width: 84.75%; }
+  .p-w-1140 { width: 85.5%; }
+  .p-w-1150 { width: 86.25%; }
+  .p-w-1160 { width: 87%; }
+  .p-w-1170 { width: 87.75%; }
+  .p-w-1180 { width: 88.5%; }
+  .p-w-1190 { width: 89.25%; }
+  .p-w-1200 { width: 90%; }
+  .p-w-1210 { width: 90.75%; }
+  .p-w-1215 { width: 91.125%; }
+  .p-w-1220 { width: 91.5%; }
+  .p-w-1225 { width: 91.875%; }
+  .p-w-1228 { width: 92.1%; }
+  .p-w-1230 { width: 92.25%; }
+  .p-w-1233 { width: 92.475%; }
+  .p-w-1235 { width: 92.625%; }
+  .p-w-1237 { width: 92.775%; }
+  .p-w-1240 { width: 93%; }
+  .p-w-1245 { width: 93.375%; }
+  .p-w-1250 { width: 93.75%; }
+  .p-w-1260 { width: 94.5%; }
+  .p-w-1270 { width: 95.25%; }
+  .p-w-1280 { width: 96%; }
+  .p-w-1290 { width: 96.75%; }
+  .p-w-1300 { width: 97.5%; }
+  .p-w-1310 { width: 98.25%; }
+  .p-w-1320 { width: 99%; }
+  .p-w-1330 { width: 99.75%; }
+  .p-w-1333 { width: 99.975%; }
+  .p-w-1340 { width: 100.5%; }
+  .p-h-0 { height: 0; }
+  .p-h-1 { height: 0.1333%; }
+  .p-h-2 { height: 0.2667%; }
+  .p-h-3 { height: 0.4%; }
+  .p-h-4 { height: 0.5333%; }
+  .p-h-5 { height: 0.6667%; }
+  .p-h-6 { height: 0.8%; }
+  .p-h-8 { height: 1.0667%; }
+  .p-h-10 { height: 1.3333%; }
+  .p-h-15 { height: 2%; }
+  .p-h-20 { height: 2.6667%; }
+  .p-h-22 { height: 2.9333%; }
+  .p-h-24 { height: 3.2%; }
+  .p-h-25 { height: 3.3333%; }
+  .p-h-28 { height: 3.7333%; }
+  .p-h-30 { height: 4%; }
+  .p-h-32 { height: 4.2667%; }
+  .p-h-35 { height: 4.6667%; }
+  .p-h-36 { height: 4.8%; }
+  .p-h-40 { height: 5.3333%; }
+  .p-h-42 { height: 5.6%; }
+  .p-h-45 { height: 6%; }
+  .p-h-48 { height: 6.4%; }
+  .p-h-50 { height: 6.6667%; }
+  .p-h-52 { height: 6.9333%; }
+  .p-h-55 { height: 7.3333%; }
+  .p-h-56 { height: 7.4667%; }
+  .p-h-60 { height: 8%; }
+  .p-h-64 { height: 8.5333%; }
+  .p-h-65 { height: 8.6667%; }
+  .p-h-70 { height: 9.3333%; }
+  .p-h-72 { height: 9.6%; }
+  .p-h-75 { height: 10%; }
+  .p-h-80 { height: 10.6667%; }
+  .p-h-85 { height: 11.3333%; }
+  .p-h-90 { height: 12%; }
+  .p-h-95 { height: 12.6667%; }
+  .p-h-100 { height: 13.3333%; }
+  .p-h-110 { height: 14.6667%; }
+  .p-h-115 { height: 15.3333%; }
+  .p-h-120 { height: 16%; }
+  .p-h-125 { height: 16.6667%; }
+  .p-h-130 { height: 17.3333%; }
+  .p-h-135 { height: 18%; }
+  .p-h-140 { height: 18.6667%; }
+  .p-h-145 { height: 19.3333%; }
+  .p-h-150 { height: 20%; }
+  .p-h-155 { height: 20.6667%; }
+  .p-h-160 { height: 21.3333%; }
+  .p-h-165 { height: 22%; }
+  .p-h-170 { height: 22.6667%; }
+  .p-h-175 { height: 23.3333%; }
+  .p-h-180 { height: 24%; }
+  .p-h-185 { height: 24.6667%; }
+  .p-h-190 { height: 25.3333%; }
+  .p-h-195 { height: 26%; }
+  .p-h-200 { height: 26.6667%; }
+  .p-h-210 { height: 28%; }
+  .p-h-215 { height: 28.6667%; }
+  .p-h-220 { height: 29.3333%; }
+  .p-h-225 { height: 30%; }
+  .p-h-230 { height: 30.6667%; }
+  .p-h-235 { height: 31.3333%; }
+  .p-h-240 { height: 32%; }
+  .p-h-245 { height: 32.6667%; }
+  .p-h-250 { height: 33.3333%; }
+  .p-h-255 { height: 34%; }
+  .p-h-260 { height: 34.6667%; }
+  .p-h-265 { height: 35.3333%; }
+  .p-h-270 { height: 36%; }
+  .p-h-275 { height: 36.6667%; }
+  .p-h-280 { height: 37.3333%; }
+  .p-h-285 { height: 38%; }
+  .p-h-290 { height: 38.6667%; }
+  .p-h-295 { height: 39.3333%; }
+  .p-h-300 { height: 40%; }
+  .p-h-310 { height: 41.3333%; }
+  .p-h-315 { height: 42%; }
+  .p-h-320 { height: 42.6667%; }
+  .p-h-325 { height: 43.3333%; }
+  .p-h-330 { height: 44%; }
+  .p-h-340 { height: 45.3333%; }
+  .p-h-350 { height: 46.6667%; }
+  .p-h-355 { height: 47.3333%; }
+  .p-h-360 { height: 48%; }
+  .p-h-370 { height: 49.3333%; }
+  .p-h-375 { height: 50%; }
+  .p-h-380 { height: 50.6667%; }
+  .p-h-390 { height: 52%; }
+  .p-h-400 { height: 53.3333%; }
+  .p-h-410 { height: 54.6667%; }
+  .p-h-420 { height: 56%; }
+  .p-h-430 { height: 57.3333%; }
+  .p-h-436 { height: 58.1333%; }
+  .p-h-440 { height: 58.6667%; }
+  .p-h-450 { height: 60%; }
+  .p-h-460 { height: 61.3333%; }
+  .p-h-470 { height: 62.6667%; }
+  .p-h-480 { height: 64%; }
+  .p-h-490 { height: 65.3333%; }
+  .p-h-500 { height: 66.6667%; }
+  .p-h-510 { height: 68%; }
+  .p-h-520 { height: 69.3333%; }
+  .p-h-530 { height: 70.6667%; }
+  .p-h-540 { height: 72%; }
+  .p-h-550 { height: 73.3333%; }
+  .p-h-560 { height: 74.6667%; }
+  .p-h-570 { height: 76%; }
+  .p-h-580 { height: 77.3333%; }
+  .p-h-590 { height: 78.6667%; }
+  .p-h-600 { height: 80%; }
+  .p-h-610 { height: 81.3333%; }
+  .p-h-620 { height: 82.6667%; }
+  .p-h-630 { height: 84%; }
+  .p-h-640 { height: 85.3333%; }
+  .p-h-650 { height: 86.6667%; }
+  .p-h-660 { height: 88%; }
+  .p-h-666 { height: 88.8%; }
+  .p-h-670 { height: 89.3333%; }
+  .p-h-680 { height: 90.6667%; }
+  .p-h-690 { height: 92%; }
+  .p-h-700 { height: 93.3333%; }
+  .p-h-710 { height: 94.6667%; }
+  .p-h-720 { height: 96%; }
+  .p-h-730 { height: 97.3333%; }
+  .p-h-740 { height: 98.6667%; }
+  .p-h-750 { height: 100%; }
+  .p-fs-8 { font-size: 0.5833vw; }
+  .p-fs-9 { font-size: 0.6563vw; }
+  .p-fs-10 { font-size: 0.7292vw; }
+  .p-fs-11 { font-size: 0.8021vw; }
+  .p-fs-12 { font-size: 0.875vw; }
+  .p-fs-13 { font-size: 0.9479vw; }
+  .p-fs-14 { font-size: 1.0208vw; }
+  .p-fs-15 { font-size: 1.0938vw; }
+  .p-fs-16 { font-size: 1.1667vw; }
+  .p-fs-17 { font-size: 1.2396vw; }
+  .p-fs-18 { font-size: 1.3125vw; }
+  .p-fs-19 { font-size: 1.3854vw; }
+  .p-fs-20 { font-size: 1.4583vw; }
+  .p-fs-21 { font-size: 1.5313vw; }
+  .p-fs-22 { font-size: 1.6042vw; }
+  .p-fs-23 { font-size: 1.6771vw; }
+  .p-fs-24 { font-size: 1.75vw; }
+  .p-fs-25 { font-size: 1.8229vw; }
+  .p-fs-26 { font-size: 1.8958vw; }
+  .p-fs-27 { font-size: 1.9688vw; }
+  .p-fs-28 { font-size: 2.0417vw; }
+  .p-fs-29 { font-size: 2.1146vw; }
+  .p-fs-30 { font-size: 2.1875vw; }
+  .p-fs-31 { font-size: 2.2604vw; }
+  .p-fs-32 { font-size: 2.3333vw; }
+  .p-fs-34 { font-size: 2.4792vw; }
+  .p-fs-36 { font-size: 2.625vw; }
+  .p-fs-38 { font-size: 2.7708vw; }
+  .p-fs-40 { font-size: 2.9167vw; }
+  .p-fs-44 { font-size: 3.2083vw; }
+  .p-fs-48 { font-size: 3.5vw; }
+  .p-fs-52 { font-size: 3.7917vw; }
+  .p-fs-54 { font-size: 3.9375vw; }
+  .p-fs-56 { font-size: 4.0833vw; }
+  .p-fs-60 { font-size: 4.375vw; }
+  .p-fs-64 { font-size: 4.6667vw; }
+  .p-fs-66 { font-size: 4.8125vw; }
+  .p-lh-10 { line-height: 0.7292vw; }
+  .p-lh-11 { line-height: 0.8021vw; }
+  .p-lh-12 { line-height: 0.875vw; }
+  .p-lh-13 { line-height: 0.9479vw; }
+  .p-lh-14 { line-height: 1.0208vw; }
+  .p-lh-15 { line-height: 1.0938vw; }
+  .p-lh-16 { line-height: 1.1667vw; }
+  .p-lh-17 { line-height: 1.2396vw; }
+  .p-lh-18 { line-height: 1.3125vw; }
+  .p-lh-19 { line-height: 1.3854vw; }
+  .p-lh-20 { line-height: 1.4583vw; }
+  .p-lh-21 { line-height: 1.5313vw; }
+  .p-lh-22 { line-height: 1.6042vw; }
+  .p-lh-23 { line-height: 1.6771vw; }
+  .p-lh-24 { line-height: 1.75vw; }
+  .p-lh-25 { line-height: 1.8229vw; }
+  .p-lh-26 { line-height: 1.8958vw; }
+  .p-lh-27 { line-height: 1.9688vw; }
+  .p-lh-28 { line-height: 2.0417vw; }
+  .p-lh-29 { line-height: 2.1146vw; }
+  .p-lh-30 { line-height: 2.1875vw; }
+  .p-lh-31 { line-height: 2.2604vw; }
+  .p-lh-32 { line-height: 2.3333vw; }
+  .p-lh-33 { line-height: 2.4063vw; }
+  .p-lh-34 { line-height: 2.4792vw; }
+  .p-lh-35 { line-height: 2.5521vw; }
+  .p-lh-36 { line-height: 2.625vw; }
+  .p-lh-38 { line-height: 2.7708vw; }
+  .p-lh-40 { line-height: 2.9167vw; }
+  .p-lh-42 { line-height: 3.0625vw; }
+  .p-lh-44 { line-height: 3.2083vw; }
+  .p-lh-46 { line-height: 3.3542vw; }
+  .p-lh-48 { line-height: 3.5vw; }
+  .p-lh-52 { line-height: 3.7917vw; }
+  .p-lh-56 { line-height: 4.0833vw; }
+  .p-lh-60 { line-height: 4.375vw; }
+  .p-lh-64 { line-height: 4.6667vw; }
+  .p-lh-68 { line-height: 4.9583vw; }
+  .p-lh-72 { line-height: 5.25vw; }
+  .p-lh-76 { line-height: 5.5417vw; }
+  .p-lh-80 { line-height: 5.8333vw; }
+  .p-row-h-18 { height: 2.4%; }
+  .p-row-h-19 { height: 2.5333%; }
+  .p-row-h-20 { height: 2.6667%; }
+  .p-row-h-21 { height: 2.8%; }
+  .p-row-h-22 { height: 2.9333%; }
+  .p-row-h-23 { height: 3.0667%; }
+  .p-row-h-24 { height: 3.2%; }
+  .p-row-h-25 { height: 3.3333%; }
+  .p-row-h-26 { height: 3.4667%; }
+  .p-row-h-27 { height: 3.6%; }
+  .p-row-h-28 { height: 3.7333%; }
+  .p-row-h-29 { height: 3.8667%; }
+  .p-row-h-30 { height: 4%; }
+  .p-row-h-31 { height: 4.1333%; }
+  .p-row-h-32 { height: 4.2667%; }
+  .p-row-h-33 { height: 4.4%; }
+  .p-row-h-34 { height: 4.5333%; }
+  .p-row-h-35 { height: 4.6667%; }
+  .p-row-h-36 { height: 4.8%; }
+  .p-row-h-37 { height: 4.9333%; }
+  .p-row-h-38 { height: 5.0667%; }
+  .p-row-h-39 { height: 5.2%; }
+  .p-row-h-40 { height: 5.3333%; }
+  .p-row-h-41 { height: 5.4667%; }
+  .p-row-h-42 { height: 5.6%; }
+  .p-row-h-43 { height: 5.7333%; }
+  .p-row-h-44 { height: 5.8667%; }
+  .p-row-h-45 { height: 6%; }
+  .p-row-h-46 { height: 6.1333%; }
+  .p-row-h-47 { height: 6.2667%; }
+  .p-row-h-48 { height: 6.4%; }
+  .p-row-h-49 { height: 6.5333%; }
+  .p-row-h-50 { height: 6.6667%; }
+  .p-row-h-51 { height: 6.8%; }
+  .p-row-h-52 { height: 6.9333%; }
+  .p-row-h-53 { height: 7.0667%; }
+  .p-row-h-54 { height: 7.2%; }
+  .p-row-h-55 { height: 7.3333%; }
+  .p-row-h-56 { height: 7.4667%; }
+  .p-row-h-57 { height: 7.6%; }
+  .p-row-h-58 { height: 7.7333%; }
+  .p-row-h-59 { height: 7.8667%; }
+  .p-row-h-60 { height: 8%; }
+  .p-row-h-61 { height: 8.1333%; }
+  .p-row-h-62 { height: 8.2667%; }
+  .p-row-h-63 { height: 8.4%; }
+  .p-row-h-64 { height: 8.5333%; }
+  .p-row-h-65 { height: 8.6667%; }
+  .p-row-h-66 { height: 8.8%; }
+  .p-row-h-67 { height: 8.9333%; }
+  .p-row-h-68 { height: 9.0667%; }
+  .p-row-h-69 { height: 9.2%; }
+  .p-row-h-70 { height: 9.3333%; }
+  .p-row-h-71 { height: 9.4667%; }
+  .p-row-h-72 { height: 9.6%; }
+  .p-row-h-73 { height: 9.7333%; }
+  .p-row-h-74 { height: 9.8667%; }
+  .p-row-h-75 { height: 10%; }
+  .p-row-h-76 { height: 10.1333%; }
+  .p-row-h-77 { height: 10.2667%; }
+  .p-row-h-78 { height: 10.4%; }
+  .p-row-h-79 { height: 10.5333%; }
+  .p-row-h-80 { height: 10.6667%; }
+  .p-row-h-81 { height: 10.8%; }
+  .p-row-h-82 { height: 10.9333%; }
+  .p-row-h-83 { height: 11.0667%; }
+  .p-row-h-84 { height: 11.2%; }
+  .p-row-h-85 { height: 11.3333%; }
+  .p-row-h-86 { height: 11.4667%; }
+  .p-row-h-87 { height: 11.6%; }
+  .p-row-h-88 { height: 11.7333%; }
+  .p-row-h-89 { height: 11.8667%; }
+  .p-row-h-90 { height: 12%; }
+  .p-row-h-91 { height: 12.1333%; }
+  .p-row-h-92 { height: 12.2667%; }
+  .p-row-h-93 { height: 12.4%; }
+  .p-row-h-94 { height: 12.5333%; }
+  .p-row-h-95 { height: 12.6667%; }
+  .p-row-h-96 { height: 12.8%; }
+  .p-row-h-97 { height: 12.9333%; }
+  .p-row-h-98 { height: 13.0667%; }
+  .p-row-h-99 { height: 13.2%; }
+  .p-row-h-100 { height: 13.3333%; }
+  .p-row-h-101 { height: 13.4667%; }
+  .p-row-h-102 { height: 13.6%; }
+  .p-row-h-103 { height: 13.7333%; }
+  .p-row-h-104 { height: 13.8667%; }
+  .p-row-h-105 { height: 14%; }
+  .p-row-h-106 { height: 14.1333%; }
+  .p-row-h-107 { height: 14.2667%; }
+  .p-row-h-108 { height: 14.4%; }
+  .p-row-h-109 { height: 14.5333%; }
+  .p-row-h-110 { height: 14.6667%; }
+  .p-row-h-111 { height: 14.8%; }
+  .p-row-h-112 { height: 14.9333%; }
+  .p-row-h-113 { height: 15.0667%; }
+  .p-row-h-114 { height: 15.2%; }
+  .p-row-h-115 { height: 15.3333%; }
+  .p-row-h-116 { height: 15.4667%; }
+  .p-row-h-117 { height: 15.6%; }
+  .p-row-h-118 { height: 15.7333%; }
+  .p-row-h-119 { height: 15.8667%; }
+  .p-row-h-120 { height: 16%; }
+  .p-row-h-121 { height: 16.1333%; }
+  .p-row-h-122 { height: 16.2667%; }
+  .p-row-h-123 { height: 16.4%; }
+  .p-row-h-124 { height: 16.5333%; }
+  .p-row-h-125 { height: 16.6667%; }
+  .p-row-h-126 { height: 16.8%; }
+  .p-row-h-127 { height: 16.9333%; }
+  .p-row-h-128 { height: 17.0667%; }
+  .p-row-h-129 { height: 17.2%; }
+  .p-row-h-130 { height: 17.3333%; }
+  .p-row-h-131 { height: 17.4667%; }
+  .p-row-h-132 { height: 17.6%; }
+  .p-row-h-133 { height: 17.7333%; }
+  .p-row-h-134 { height: 17.8667%; }
+  .p-row-h-135 { height: 18%; }
+  .p-row-h-136 { height: 18.1333%; }
+  .p-row-h-137 { height: 18.2667%; }
+  .p-row-h-138 { height: 18.4%; }
+  .p-row-h-139 { height: 18.5333%; }
+  .p-row-h-140 { height: 18.6667%; }
+  .p-row-h-141 { height: 18.8%; }
+  .p-row-h-142 { height: 18.9333%; }
+  .p-row-h-143 { height: 19.0667%; }
+  .p-row-h-144 { height: 19.2%; }
+  .p-row-h-145 { height: 19.3333%; }
+  .p-row-h-146 { height: 19.4667%; }
+  .p-row-h-147 { height: 19.6%; }
+  .p-row-h-148 { height: 19.7333%; }
+  .p-row-h-149 { height: 19.8667%; }
+  .p-row-h-150 { height: 20%; }
+  .p-row-h-151 { height: 20.1333%; }
+  .p-row-h-152 { height: 20.2667%; }
+  .p-row-h-153 { height: 20.4%; }
+  .p-row-h-154 { height: 20.5333%; }
+  .p-row-h-155 { height: 20.6667%; }
+  .p-row-h-156 { height: 20.8%; }
+  .p-row-h-157 { height: 20.9333%; }
+  .p-row-h-158 { height: 21.0667%; }
+  .p-row-h-159 { height: 21.2%; }
+  .p-row-h-160 { height: 21.3333%; }
+  .p-row-h-161 { height: 21.4667%; }
+  .p-row-h-162 { height: 21.6%; }
+  .p-row-h-163 { height: 21.7333%; }
+  .p-row-h-164 { height: 21.8667%; }
+  .p-row-h-165 { height: 22%; }
+  .p-row-h-166 { height: 22.1333%; }
+  .p-row-h-167 { height: 22.2667%; }
+  .p-row-h-168 { height: 22.4%; }
+  .p-row-h-169 { height: 22.5333%; }
+  .p-row-h-170 { height: 22.6667%; }
+  .p-row-h-171 { height: 22.8%; }
+  .p-row-h-172 { height: 22.9333%; }
+  .p-row-h-173 { height: 23.0667%; }
+  .p-row-h-174 { height: 23.2%; }
+  .p-row-h-175 { height: 23.3333%; }
+  .p-row-h-176 { height: 23.4667%; }
+  .p-row-h-177 { height: 23.6%; }
+  .p-row-h-178 { height: 23.7333%; }
+  .p-row-h-179 { height: 23.8667%; }
+  .p-row-h-180 { height: 24%; }
+  .p-row-h-181 { height: 24.1333%; }
+  .p-row-h-182 { height: 24.2667%; }
+  .p-row-h-183 { height: 24.4%; }
+  .p-row-h-184 { height: 24.5333%; }
+  .p-row-h-185 { height: 24.6667%; }
+  .p-row-h-186 { height: 24.8%; }
+  .p-row-h-187 { height: 24.9333%; }
+  .p-row-h-188 { height: 25.0667%; }
+  .p-row-h-189 { height: 25.2%; }
+  .p-row-h-190 { height: 25.3333%; }
+  .p-row-h-191 { height: 25.4667%; }
+  .p-row-h-192 { height: 25.6%; }
+  .p-row-h-193 { height: 25.7333%; }
+  .p-row-h-194 { height: 25.8667%; }
+  .p-row-h-195 { height: 26%; }
+  .p-row-h-196 { height: 26.1333%; }
+  .p-row-h-197 { height: 26.2667%; }
+  .p-row-h-198 { height: 26.4%; }
+  .p-row-h-199 { height: 26.5333%; }
+  .p-row-h-200 { height: 26.6667%; }
+  .p-row-h-201 { height: 26.8%; }
+  .p-row-h-202 { height: 26.9333%; }
+  .p-row-h-203 { height: 27.0667%; }
+  .p-row-h-204 { height: 27.2%; }
+  .p-row-h-205 { height: 27.3333%; }
+  .p-row-h-206 { height: 27.4667%; }
+  .p-row-h-207 { height: 27.6%; }
+  .p-row-h-208 { height: 27.7333%; }
+  .p-row-h-209 { height: 27.8667%; }
+  .p-row-h-210 { height: 28%; }
+  .p-row-h-211 { height: 28.1333%; }
+  .p-row-h-212 { height: 28.2667%; }
+  .p-row-h-213 { height: 28.4%; }
+  .p-row-h-214 { height: 28.5333%; }
+  .p-row-h-215 { height: 28.6667%; }
+  .p-row-h-216 { height: 28.8%; }
+  .p-row-h-217 { height: 28.9333%; }
+  .p-row-h-218 { height: 29.0667%; }
+  .p-row-h-219 { height: 29.2%; }
+  .p-row-h-220 { height: 29.3333%; }
+  .p-row-h-221 { height: 29.4667%; }
+  .p-row-h-222 { height: 29.6%; }
+  .p-row-h-223 { height: 29.7333%; }
+  .p-row-h-224 { height: 29.8667%; }
+  .p-row-h-225 { height: 30%; }
+  .p-row-h-226 { height: 30.1333%; }
+  .p-row-h-227 { height: 30.2667%; }
+  .p-row-h-228 { height: 30.4%; }
+  .p-row-h-229 { height: 30.5333%; }
+  .p-row-h-230 { height: 30.6667%; }
+  .p-row-h-231 { height: 30.8%; }
+  .p-row-h-232 { height: 30.9333%; }
+  .p-row-h-233 { height: 31.0667%; }
+  .p-row-h-234 { height: 31.2%; }
+  .p-row-h-235 { height: 31.3333%; }
+  .p-row-h-236 { height: 31.4667%; }
+  .p-row-h-237 { height: 31.6%; }
+  .p-row-h-238 { height: 31.7333%; }
+  .p-row-h-239 { height: 31.8667%; }
+  .p-row-h-240 { height: 32%; }
+  .p-row-h-241 { height: 32.1333%; }
+  .p-row-h-242 { height: 32.2667%; }
+  .p-row-h-243 { height: 32.4%; }
+  .p-row-h-244 { height: 32.5333%; }
+  .p-row-h-245 { height: 32.6667%; }
+  .p-row-h-246 { height: 32.8%; }
+  .p-row-h-247 { height: 32.9333%; }
+  .p-row-h-248 { height: 33.0667%; }
+  .p-row-h-249 { height: 33.2%; }
+  .p-row-h-250 { height: 33.3333%; }
+  .p-row-h-251 { height: 33.4667%; }
+  .p-row-h-252 { height: 33.6%; }
+  .p-row-h-253 { height: 33.7333%; }
+  .p-row-h-254 { height: 33.8667%; }
+  .p-row-h-255 { height: 34%; }
+  .p-row-h-256 { height: 34.1333%; }
+  .p-row-h-257 { height: 34.2667%; }
+  .p-row-h-258 { height: 34.4%; }
+  .p-row-h-259 { height: 34.5333%; }
+  .p-row-h-260 { height: 34.6667%; }
+  .p-row-h-261 { height: 34.8%; }
+  .p-row-h-262 { height: 34.9333%; }
+  .p-row-h-263 { height: 35.0667%; }
+  .p-row-h-264 { height: 35.2%; }
+  .p-row-h-265 { height: 35.3333%; }
+  .p-row-h-266 { height: 35.4667%; }
+  .p-row-h-267 { height: 35.6%; }
+  .p-row-h-268 { height: 35.7333%; }
+  .p-row-h-269 { height: 35.8667%; }
+  .p-row-h-270 { height: 36%; }
+  .p-row-h-271 { height: 36.1333%; }
+  .p-row-h-272 { height: 36.2667%; }
+  .p-row-h-273 { height: 36.4%; }
+  .p-row-h-274 { height: 36.5333%; }
+  .p-row-h-275 { height: 36.6667%; }
+  .p-row-h-276 { height: 36.8%; }
+  .p-row-h-277 { height: 36.9333%; }
+  .p-row-h-278 { height: 37.0667%; }
+  .p-row-h-279 { height: 37.2%; }
+  .p-row-h-280 { height: 37.3333%; }
+  .p-row-h-290 { height: 38.6667%; }
+  .p-row-h-300 { height: 40%; }
+  .p-row-h-320 { height: 42.6667%; }
+  .p-row-h-360 { height: 48%; }
+  .p-row-h-400 { height: 53.3333%; }
+  .itei-ppt-cell-pad-x-0 { padding-left: 0%; padding-right: 0%; }
+  .itei-ppt-cell-pad-x-2 { padding-left: 0.15%; padding-right: 0.15%; }
+  .itei-ppt-cell-pad-x-4 { padding-left: 0.3%; padding-right: 0.3%; }
+  .itei-ppt-cell-pad-x-5 { padding-left: 0.375%; padding-right: 0.375%; }
+  .itei-ppt-cell-pad-x-6 { padding-left: 0.45%; padding-right: 0.45%; }
+  .itei-ppt-cell-pad-x-8 { padding-left: 0.6%; padding-right: 0.6%; }
+  .itei-ppt-cell-pad-x-10 { padding-left: 0.75%; padding-right: 0.75%; }
+  .itei-ppt-cell-pad-x-12 { padding-left: 0.9%; padding-right: 0.9%; }
+  .itei-ppt-cell-pad-x-15 { padding-left: 1.125%; padding-right: 1.125%; }
+  .itei-ppt-cell-pad-x-20 { padding-left: 1.5%; padding-right: 1.5%; }
+  .itei-ppt-cell-pad-x-25 { padding-left: 1.875%; padding-right: 1.875%; }
+  .itei-ppt-cell-pad-y-0 { padding-top: 0%; padding-bottom: 0%; }
+  .itei-ppt-cell-pad-y-1 { padding-top: 0.1333%; padding-bottom: 0.1333%; }
+  .itei-ppt-cell-pad-y-2 { padding-top: 0.2667%; padding-bottom: 0.2667%; }
+  .itei-ppt-cell-pad-y-3 { padding-top: 0.4%; padding-bottom: 0.4%; }
+  .itei-ppt-cell-pad-y-4 { padding-top: 0.5333%; padding-bottom: 0.5333%; }
+  .itei-ppt-cell-pad-y-5 { padding-top: 0.6667%; padding-bottom: 0.6667%; }
+  .itei-ppt-cell-pad-y-6 { padding-top: 0.8%; padding-bottom: 0.8%; }
+  .itei-ppt-cell-pad-y-8 { padding-top: 1.0667%; padding-bottom: 1.0667%; }
+  .itei-ppt-cell-pad-y-10 { padding-top: 1.3333%; padding-bottom: 1.3333%; }
+  .itei-ppt-cell-pad-y-12 { padding-top: 1.6%; padding-bottom: 1.6%; }
+  .itei-ppt-cell-pad-y-15 { padding-top: 2%; padding-bottom: 2%; }
+  .itei-ppt-cell-pad-y-20 { padding-top: 2.6667%; padding-bottom: 2.6667%; }
+  .p-bdw-0 { border-width: 0px; }
+  .p-bdw-1 { border-width: 1px; }
+  .p-bdw-2 { border-width: 2px; }
+  .p-bdw-3 { border-width: 3px; }
+}

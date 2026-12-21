@@ -925,3 +925,193 @@ export interface SessionFenceSnapshot {
   documentRevision?: number;
   optionsRevision?: number;
 }
+
+// ============================================================================
+// 7. 同源幻灯片编译模型契约 (Batch 4 SSOT — src/core/slideDeckModel.ts)
+// ============================================================================
+
+export const SLIDE_WIDTH_EMU = 12_192_000;
+export const SLIDE_HEIGHT_EMU = 6_858_000;
+export const SLIDE_WIDTH_PT = 960;
+export const SLIDE_HEIGHT_PT = 540;
+export const SLIDE_WIDTH_IN = 13.333333333333334;
+export const SLIDE_HEIGHT_IN = 7.5;
+
+/** 重点业务页右下纯白禁入区（英寸，原点左上角，§4.7 L285） */
+export const BUSINESS_RESERVED_WHITE_ZONE = {
+  xIn: 6.9,
+  yIn: 4.36,
+  wIn: 5.9,
+  hIn: 2.3,
+} as const;
+
+/** 重点业务页左下亮点框（英寸，§4.7 L285） */
+export const BUSINESS_HIGHLIGHT_BOX = {
+  xIn: 0.52,
+  yIn: 4.36,
+  wIn: 6.14,
+  hIn: 2.3,
+} as const;
+
+export const PPT_BRAND_COLORS = {
+  navy: '044470',
+  tableHeader: '004D7B',
+  tocAccent: '1557AE',
+  skyLine: '0186D1',
+  focalRed: 'C00000',
+  outputOrange: 'C55A11',
+  outputAmber: 'ED7D31',
+  ink: '1D2939',
+  muted: '475467',
+  subtle: '667085',
+  border: 'D0D7DE',
+  surface: 'FFFFFF',
+  surfaceAlt: 'F4F7FA',
+  summaryCardBg: 'F2F4F7',
+} as const;
+
+export type SlidePageType =
+  | 'cover'
+  | 'toc'
+  | 'overview'
+  | 'section_divider'
+  | 'business_detail'
+  | 'summary';
+
+export interface SlideBoxRectIn {
+  xIn: number;
+  yIn: number;
+  wIn: number;
+  hIn: number;
+}
+
+export interface SlideTextBlockSpec {
+  blockId: string;
+  role:
+    | 'title'
+    | 'subtitle'
+    | 'meta'
+    | 'header_title'
+    | 'conclusion'
+    | 'highlight'
+    | 'body'
+    | 'toc_item'
+    | 'summary_eval'
+    | 'summary_direction'
+    | 'motto'
+    | 'footer'
+    | 'page_number'
+    | 'badge';
+  text: string;
+  /** 显式换行后的各行文本（预览与导出均按此逐行渲染，禁止二次分页） */
+  lines: string[];
+  rect: SlideBoxRectIn;
+  fontPt: number;
+  lineHeightPt: number;
+  bold?: boolean;
+  colorHex: string;
+  align?: 'left' | 'center' | 'right';
+  valign?: 'top' | 'middle' | 'bottom';
+  fillHex?: string;
+  borderHex?: string;
+  borderPt?: number;
+  /** 关联来源定稿段落 ID 与原始字符区间 */
+  sourceSegmentId?: string;
+  sourceRange?: { start: number; end: number };
+}
+
+export interface SlideTableCellSpec {
+  text: string;
+  lines: string[];
+  fontPt: number;
+  lineHeightPt: number;
+  bold?: boolean;
+  colorHex: string;
+  fillHex?: string;
+  align: 'left' | 'center' | 'right';
+  valign?: 'top' | 'middle' | 'bottom';
+  sourceSegmentId?: string;
+  sourceClauseIds?: string[];
+  sourceRange?: { start: number; end: number };
+  isContinuation?: boolean;
+}
+
+export interface SlideTableRowSpec {
+  rowId: string;
+  rowHeightIn: number;
+  isHeader?: boolean;
+  isContinuation?: boolean;
+  sourceSegmentId?: string;
+  cells: SlideTableCellSpec[];
+}
+
+export interface SlideTableSpec {
+  tableId: string;
+  rect: SlideBoxRectIn;
+  colWidthsIn: number[];
+  borderHex: string;
+  borderPt: number;
+  paddingXIn: number;
+  paddingYIn: number;
+  rows: SlideTableRowSpec[];
+}
+
+export interface SlideContentRangeRecord {
+  segmentId: string;
+  categoryId: ITEICategoryId;
+  start: number;
+  end: number;
+  totalLength: number;
+  isContinuation: boolean;
+}
+
+export interface SlideSpec {
+  slideId: string;
+  slideNumber: number; // 1-based
+  pageType: SlidePageType;
+  sectionCode?: string;
+  sectionTitle: string;
+  categoryId?: ITEICategoryId;
+  isContinuationPage?: boolean;
+  continuationIndex?: number;
+  continuationTotal?: number;
+  useCoverBackground: boolean;
+  /** 本页显式声明的右下纯白禁入区（重点业务页必填） */
+  reservedWhiteZone?: SlideBoxRectIn;
+  textBlocks: SlideTextBlockSpec[];
+  tables: SlideTableSpec[];
+  /** 水平/垂直装饰线（仅线框，禁止图表与配图） */
+  lines: Array<{
+    lineId: string;
+    rect: SlideBoxRectIn;
+    colorHex: string;
+  }>;
+  contentRanges: SlideContentRangeRecord[];
+}
+
+export interface SlideDeckScopeSummary {
+  density: PptDensityOption;
+  nextYearMotto: NextYearMotto;
+  includedCategoryIds: ITEICategoryId[];
+  skippedZeroCategoryIds: ITEICategoryId[];
+  includedSegmentIds: string[];
+  selectedClauseIdsBySegment: Record<string, string[]>;
+  summaryNote: string;
+}
+
+export interface SlideDeckCompiled {
+  documentRevision: number;
+  optionsRevision: number;
+  density: PptDensityOption;
+  nextYearMotto: NextYearMotto;
+  widthEmu: number;
+  heightEmu: number;
+  widthPt: number;
+  heightPt: number;
+  widthIn: number;
+  heightIn: number;
+  totalSlides: number;
+  slides: SlideSpec[];
+  scope: SlideDeckScopeSummary;
+  capacityWarnings: string[];
+}
