@@ -508,7 +508,7 @@ describe('src/core/entityPartition.ts — Single-Authority EntityPartitionState 
     expect(mdesAfterBatch.categoryId).toBe(5);
     expect(mdesAfterBatch.manualCategoryLocked).toBe(true);
 
-    // Reconcile ledger: MDES (300 + 400 + 600 = 1300 CentiDays) is in Cat 5, while M05 Cat 6 non-project adjustment (200 CentiDays) stays in Cat 6!
+    // 2026 B2/B3 T06/T14: 跨类归口仅移动项目归属展示，不挪动原栏目 C3:C10 工时（cat5=400, cat6=1300 保持原表不变）
     const ledgerAfterCatMove = reconcileLedgerCoreFromPartition({
       bundle,
       partition,
@@ -517,10 +517,9 @@ describe('src/core/entityPartition.ts — Single-Authority EntityPartitionState 
       meta: TEST_META,
     });
     expect(ledgerAfterCatMove.categories[5].projects.map((p) => p.shortCode)).toContain('MDES');
-    expect(ledgerAfterCatMove.categories[5].reconciledCentiDays).toBe(1300);
-    expect(ledgerAfterCatMove.categories[6].nonProjectAdjustmentCentiDays).toBe(200);
-    // Website (200) + Cat 6 adjustment (200) = 400 in Cat 6
-    expect(ledgerAfterCatMove.categories[6].reconciledCentiDays).toBe(400);
+    expect(ledgerAfterCatMove.categories[5].reconciledCentiDays).toBe(400);
+    expect(ledgerAfterCatMove.categories[6].nonProjectAdjustmentCentiDays).toBe(1300);
+    expect(ledgerAfterCatMove.categories[6].reconciledCentiDays).toBe(1300);
 
     // Same-month cross-category spans (Month 6 has B7.cat5 AND B8.cat6 in MDES) preserve per-span original categories on monthlyMatrix[6] without letting mSpans[0] represent the whole month (§4.4 L235)
     const mdesProj = ledgerAfterCatMove.categories[5].projects.find((p) => p.shortCode === 'MDES')!;
@@ -557,15 +556,16 @@ describe('src/core/entityPartition.ts — Single-Authority EntityPartitionState 
       selectedOptions,
       meta: TEST_META,
     });
+    // 2026 B2/B3 T06: 单条分摊工时恒为 0，原表 C 列工时留在原栏目
     expect(
       ledgerUnmerged.allocatedCentiDaysBySpanId?.['M05#h_hash5#s_Sheet1#actual.B8.cat6.i0'],
-    ).toBe(300);
+    ).toBe(0);
     expect(
       ledgerUnmerged.allocatedCentiDaysBySpanId?.['M06#h_hash6#s_Sheet1#actual.B7.cat5.i0'],
-    ).toBe(400);
+    ).toBe(0);
     expect(
       ledgerUnmerged.allocatedCentiDaysBySpanId?.['M06#h_hash6#s_Sheet1#actual.B8.cat6.i0'],
-    ).toBe(600);
+    ).toBe(0);
 
     // 4. Running 全部采纳推荐口径 again MUST NOT re-merge the unmerged MDES items!
     const batchAccept2 = adoptAllRecommendedCandidates({
@@ -592,7 +592,7 @@ describe('src/core/entityPartition.ts — Single-Authority EntityPartitionState 
       arbitrations: disambiguation.arbitrations,
       selectedOptions,
     });
-    expect(preview.previewTotalCentiDays).toBe(700);
+    expect(preview.previewTotalCentiDays).toBe(0);
     expect(preview.crossCategoryMove).toBe(true);
 
     const manualMerged = manualMergeEntities(batchAccept2.partition, splitMdesIds, bundle, {
@@ -622,19 +622,12 @@ describe('src/core/entityPartition.ts — Single-Authority EntityPartitionState 
       e.canonicalName.includes('部门网站架构'),
     )!.entityId;
 
-    // Now manually merge Website into MDES so MDES membership diverges from cand_mdes_all's snapshot!
+    // 2026 B3 T14: 已合并条目禁止二次合并（需先普通撤销）
     const diverged = manualMergeEntities(partition, [mdesId, webId], bundle, {
       targetCanonicalName: 'MDES与门户联建',
     });
-    expect(diverged.ok).toBe(true);
-    partition = diverged.partition;
-
-    const revertDiverged = revertAdoptedCandidate(partition, 'cand_mdes_all');
-    expect(revertDiverged.ok).toBe(false);
-    if (!revertDiverged.ok) {
-      expect(revertDiverged.reason).toBe('membership_diverged');
-      expect(revertDiverged.addedSpanIds).toEqual(['M05#h_hash5#s_Sheet1#actual.B8.cat6.i1']);
-    }
+    expect(diverged.ok).toBe(false);
+    expect(diverged.error).toContain('不能再次合并');
   });
 
   it('H04 & D04: scales [2, 3, 5, 2] to book 500 ([83, 125, 209, 83]) without negative adjustments, keeps other cells invariant, preserves lower-hours choice across batch-accept, and enforces 30-step atomic Undo/Redo + new-edit redo clearing', () => {
@@ -711,14 +704,15 @@ describe('src/core/entityPartition.ts — Single-Authority EntityPartitionState 
       selectedOptions: state.selectedOptions,
       meta: TEST_META,
     });
+    // 2026 B2/B3 T06: 不向项目分摊或按比例缩放 B 列工时，cat1 始终保持原始 C3=500（非项目调整工时 500）
     expect([
       ledgerBook5.allocatedCentiDaysBySpanId?.['M07#h_hash7#s_Sheet1#actual.B3.cat1.i0'],
       ledgerBook5.allocatedCentiDaysBySpanId?.['M07#h_hash7#s_Sheet1#actual.B3.cat1.i1'],
       ledgerBook5.allocatedCentiDaysBySpanId?.['M07#h_hash7#s_Sheet1#actual.B3.cat1.i2'],
       ledgerBook5.allocatedCentiDaysBySpanId?.['M07#h_hash7#s_Sheet1#actual.B3.cat1.i3'],
-    ]).toEqual([83, 125, 209, 83]);
+    ]).toEqual([0, 0, 0, 0]);
     expect(ledgerBook5.categories[1].reconciledCentiDays).toBe(500);
-    expect(ledgerBook5.categories[1].nonProjectAdjustmentCentiDays).toBe(0);
+    expect(ledgerBook5.categories[1].nonProjectAdjustmentCentiDays).toBe(500);
     // Unrelated M05 allocations are 100% invariant!
     expect({
       s1: ledgerBook5.allocatedCentiDaysBySpanId?.['M05#h_hash5#s_Sheet1#actual.B8.cat6.i0'],
@@ -767,9 +761,10 @@ describe('src/core/entityPartition.ts — Single-Authority EntityPartitionState 
       selectedOptions: state.selectedOptions,
       meta: TEST_META,
     });
-    expect(ledgerCrossMerge.categories[3].reconciledCentiDays).toBe(283); // 83 + 200
-    expect(ledgerCrossMerge.categories[1].reconciledCentiDays).toBe(417); // 125 + 209 + 83
-    expect(ledgerCrossMerge.categories[6].nonProjectAdjustmentCentiDays).toBe(200);
+    // 2026 B2/B3 T06/T14: 跨类合并绝不挪动工时（cat3=0, cat1=500, cat6=1300 保持原表 C3:C10 之和）
+    expect(ledgerCrossMerge.categories[3].reconciledCentiDays).toBe(0);
+    expect(ledgerCrossMerge.categories[1].reconciledCentiDays).toBe(500);
+    expect(ledgerCrossMerge.categories[6].nonProjectAdjustmentCentiDays).toBe(1300);
 
     // 4. Unmerge back, then Undo & Redo atomically restoring everything!
     const crossId = Object.values(state.partition.entitiesById).find(
@@ -781,7 +776,7 @@ describe('src/core/entityPartition.ts — Single-Authority EntityPartitionState 
       return { ...prev, partition: unmerged.partition };
     });
 
-    // Undo unmerge -> back to 跨类传感与门户联动专项 (283 in Cat 3)
+    // Undo unmerge -> back to 跨类传感与门户联动专项 (Cat 3 仍为 0 天但保留合并项目)
     state = history.undo(state)!;
     const afterUndo1 = reconcileLedgerCoreFromPartition({
       bundle,
@@ -790,7 +785,8 @@ describe('src/core/entityPartition.ts — Single-Authority EntityPartitionState 
       selectedOptions: state.selectedOptions,
       meta: TEST_META,
     });
-    expect(afterUndo1.categories[3].reconciledCentiDays).toBe(283);
+    expect(afterUndo1.categories[3].reconciledCentiDays).toBe(0);
+    expect(afterUndo1.categories[3].projects).toHaveLength(1);
 
     // Redo unmerge -> Cat 3 back to 0, cannotLinkPairs restored!
     state = history.redo(state)!;

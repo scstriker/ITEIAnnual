@@ -100,8 +100,8 @@ function buildRawSpanLookup(bundle: IngestionBundle): RawSpanLookupMaps {
   actualList.sort(
     (a, b) =>
       a.month - b.month ||
-      a.categoryId - b.categoryId ||
-      parseCellRowNumber(a.cellRef, a.categoryId) - parseCellRowNumber(b.cellRef, b.categoryId) ||
+      (a.rowNumber ?? parseCellRowNumber(a.cellRef, a.categoryId)) -
+        (b.rowNumber ?? parseCellRowNumber(b.cellRef, b.categoryId)) ||
       a.itemIndex - b.itemIndex ||
       a.spanId.localeCompare(b.spanId),
   );
@@ -142,18 +142,76 @@ function computeOrderedEntityIds(
     .sort((a, b) => {
       const firstA = a.memberSpanIds[0];
       const firstB = b.memberSpanIds[0];
-      const spanA = firstA && lookup ? lookup.actualById.get(firstA) : undefined;
-      const spanB = firstB && lookup ? lookup.actualById.get(firstB) : undefined;
-      const minMonthA = spanA?.month ?? 99;
-      const minMonthB = spanB?.month ?? 99;
-      if (minMonthA !== minMonthB) return minMonthA - minMonthB;
-      if (a.categoryId !== b.categoryId) return a.categoryId - b.categoryId;
       const ordA = firstA && lookup ? (lookup.canonicalOrderById.get(firstA) ?? 999999) : 999999;
       const ordB = firstB && lookup ? (lookup.canonicalOrderById.get(firstB) ?? 999999) : 999999;
       if (ordA !== ordB) return ordA - ordB;
       return a.entityId.localeCompare(b.entityId);
     })
     .map((e) => e.entityId);
+}
+
+/**
+ * T13: 精确剥离合并标题前缀。
+ * - 若 mergeTitle 为空，不删除任何原文前缀；
+ * - 若 mergeTitle 非空（如 "设备管理"），仅当正文从第 0 字符起精确匹配 `${title}：` 或 `${title}:` 时省略该前缀；
+ *   严格保留 "推进设备管理："、"设备管理一期：" 等非精确前缀。
+ */
+export function stripExactMergeTitlePrefix(text: string, mergeTitle?: string): string {
+  const title = (mergeTitle ?? '').trim();
+  if (!title) return text;
+  const fullColonPrefix = `${title}：`;
+  if (text.startsWith(fullColonPrefix)) {
+    return text.slice(fullColonPrefix.length).trimStart();
+  }
+  const halfColonPrefix = `${title}:`;
+  if (text.startsWith(halfColonPrefix)) {
+    return text.slice(halfColonPrefix.length).trimStart();
+  }
+  return text;
+}
+
+/**
+ * T13: 按原始实际工作项 1:1 构建默认原子分区（零自动合并、零同名归集、零残片丢弃、零推荐）。
+ * 严格按 (month, rowNumber, itemIndex, spanId) 顺序排列。
+ */
+export function createAtomicEntityPartition(bundle: IngestionBundle): EntityPartitionState {
+  const lookup = buildRawSpanLookup(bundle);
+  const entitiesById: Record<string, EntityRecord> = {};
+  const orderedSpanIds = sortSpanIdsByCanonicalOrder(
+    Array.from(lookup.actualById.keys()),
+    lookup,
+  );
+  for (const spanId of orderedSpanIds) {
+    const item = lookup.actualById.get(spanId)!;
+    const entityId = `atom_${spanId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+    const displayText = (item.cleanedText || item.rawText || '').trim();
+    entitiesById[entityId] = {
+      entityId,
+      memberSpanIds: [spanId],
+      canonicalName: displayText,
+      aliases: [],
+      categoryId: item.categoryId,
+      observedCategories: [item.categoryId],
+      planBridgeSpanIds: [],
+      childEntityIds: [],
+      confidence: 1,
+      origin: 'initial',
+      isProperName: false,
+      manualNameLocked: false,
+      manualCategoryLocked: false,
+      rationale: '原始条目独立保留',
+    };
+  }
+  return {
+    entitiesById,
+    orderedEntityIds: computeOrderedEntityIds(entitiesById, lookup),
+    discardedSpanIds: [],
+    cannotLinkPairs: [],
+    manualCategoryBySpanSignature: {},
+    manualNameBySpanSignature: {},
+    rejectedCandidateIds: [],
+    appliedCandidateSnapshots: {},
+  };
 }
 
 function checkAllMemberSpansHardConflict(
@@ -908,14 +966,30 @@ export function manualMergeEntities(
 
   const lookup = buildRawSpanLookup(bundle);
   const next = clonePartitionState(partition);
-  const sourceEntities = uniqueIds.map((eid) => next.entitiesById[eid]);
+  // T14: 按原始出处顺序（而非勾选点击顺序）排定所选实体
+  const sourceEntities = uniqueIds
+    .map((eid) => next.entitiesById[eid])
+    .sort((a, b) => {
+      const oa = a.memberSpanIds[0] ? (lookup.canonicalOrderById.get(a.memberSpanIds[0]) ?? 999999) : 999999;
+      const ob = b.memberSpanIds[0] ? (lookup.canonicalOrderById.get(b.memberSpanIds[0]) ?? 999999) : 999999;
+      return oa - ob || a.entityId.localeCompare(b.entityId);
+    });
+
+  // T14: 禁止二次合并（已合并条目不可再次参与合并）
+  if (sourceEntities.some((e) => e.origin === 'manual_merge' || e.memberSpanIds.length > 1)) {
+    return {
+      ok: false,
+      partition,
+      error: '错误：已合并的记录不能再次合并，如需调整请先撤销。',
+    };
+  }
+
   const combinedSpanIds = sortSpanIdsByCanonicalOrder(
     sourceEntities.flatMap((e) => e.memberSpanIds),
     lookup,
   );
   const combinedSet = new Set(combinedSpanIds);
 
-  // 明确重新手工合并可解除所选成员间的拒绝关系（§4.4 L241）
   next.cannotLinkPairs = next.cannotLinkPairs.filter((pairKey) => {
     const sep = pairKey.indexOf('::');
     if (sep < 0) return true;
@@ -925,15 +999,15 @@ export function manualMergeEntities(
   });
 
   const targetCategoryId = options?.targetCategoryId ?? sourceEntities[0].categoryId;
-  const targetCanonicalName =
-    options?.targetCanonicalName?.trim() ||
-    sourceEntities[sourceEntities.length - 1].canonicalName;
-  const targetShortCode =
-    options?.targetShortCode?.trim() || sourceEntities.find((e) => e.shortCode)?.shortCode;
+  // T13: 标题选填，初始为空；不继承规范名/简称，不将最后勾选条目名当作标题
+  const explicitMergeTitle = (options?.targetCanonicalName ?? '').trim();
+  const targetCanonicalName = explicitMergeTitle;
+  const targetShortCode = undefined;
 
-  const primaryId = uniqueIds[0];
-  const mergedIdSet = new Set(uniqueIds);
-  const removedIdSet = new Set(uniqueIds.slice(1));
+  const primaryId = sourceEntities[0].entityId;
+  const orderedIds = sourceEntities.map((e) => e.entityId);
+  const mergedIdSet = new Set(orderedIds);
+  const removedIdSet = new Set(orderedIds.slice(1));
   for (const rid of removedIdSet) {
     delete next.entitiesById[rid];
   }
@@ -954,10 +1028,9 @@ export function manualMergeEntities(
     entityId: primaryId,
     memberSpanIds: combinedSpanIds,
     canonicalName: targetCanonicalName,
+    mergeTitle: explicitMergeTitle,
     ...(targetShortCode ? { shortCode: targetShortCode } : {}),
-    aliases: Array.from(
-      new Set([targetCanonicalName, ...sourceEntities.flatMap((e) => [e.canonicalName, ...e.aliases])]),
-    ),
+    aliases: [],
     categoryId: targetCategoryId,
     observedCategories: observedCats,
     planBridgeSpanIds: Array.from(new Set(sourceEntities.flatMap((e) => e.planBridgeSpanIds))),
@@ -971,10 +1044,10 @@ export function manualMergeEntities(
     ),
     confidence: 1,
     origin: 'manual_merge',
-    isProperName: true,
-    manualNameLocked: Boolean(options?.targetCanonicalName?.trim()),
+    isProperName: false,
+    manualNameLocked: Boolean(explicitMergeTitle),
     manualCategoryLocked: true,
-    rationale: '用户人工勾选合并项目条目',
+    rationale: '用户人工勾选合并原始条目',
   };
 
   for (const ent of Object.values(next.entitiesById)) {
@@ -1246,6 +1319,7 @@ export function buildClustersFromEntityPartition(params: {
       return {
         projectId: ent.entityId,
         canonicalName: lockedName?.canonicalName ?? ent.canonicalName,
+        ...(ent.mergeTitle !== undefined ? { mergeTitle: ent.mergeTitle } : {}),
         ...(lockedName?.shortCode ?? ent.shortCode
           ? { shortCode: lockedName?.shortCode ?? ent.shortCode }
           : {}),
@@ -1287,7 +1361,7 @@ export function reconcileLedgerCoreFromPartition(params: {
     bundle: params.bundle,
     disambiguation: {
       clusters,
-      discardedSpanIds: [...params.partition.discardedSpanIds],
+      discardedSpanIds: [],
       arbitrations: effectiveArbitrations,
     },
     meta: params.meta,

@@ -1352,6 +1352,7 @@ export function reconcileAnnualLedger(params: {
     const canonicalProject: CanonicalProject = {
       projectId: cluster.projectId,
       canonicalName: cluster.canonicalName,
+      ...(cluster.mergeTitle !== undefined ? { mergeTitle: cluster.mergeTitle } : {}),
       shortCode: cluster.shortCode,
       aliases: Array.from(new Set([cluster.canonicalName, ...cluster.aliases].filter(Boolean))),
       categoryId: cluster.primaryCategoryId,

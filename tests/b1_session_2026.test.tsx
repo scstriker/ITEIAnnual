@@ -538,7 +538,7 @@ describe('B1 TDD: 2026 单年内存会话、独占锁、手填署名、串行互
     });
     fireEvent.click(checkboxes[0]);
     fireEvent.click(checkboxes[1]);
-    const mergeBtn = await screen.findByRole('button', { name: /执行手动合并|合并所选/ });
+    const mergeBtn = await screen.findByRole('button', { name: '合并' });
     await act(async () => {
       fireEvent.click(mergeBtn);
     });

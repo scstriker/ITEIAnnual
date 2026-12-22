@@ -23,9 +23,8 @@ import type {
   PersistedSourceMonthRecord,
 } from '../core/accountStore';
 import { computeFileBufferHash } from '../core/ingest';
-import { disambiguateProjects } from '../core/disambiguate';
 import {
-  createEntityPartitionFromDisambiguation,
+  createAtomicEntityPartition,
   reconcileLedgerCoreFromPartition,
 } from '../core/entityPartition';
 import { recomputeWorkbenchFromPartition } from '../core/pipeline';
@@ -368,14 +367,14 @@ export function computePartitionWorkbenchBundle(params: {
   orphanedBySegmentId: Record<string, OrphanedDraftReference[]>;
   finalizedDocument: FinalizedDocument;
 } {
-  const disambig =
-    params.disambiguation ?? disambiguateProjects(params.bundle, null);
-  const partition =
-    params.entityPartition ??
-    createEntityPartitionFromDisambiguation({
-      bundle: params.bundle,
-      disambiguation: disambig,
-    });
+  // T13: 2026 默认直接按原始实际条目 1:1 原子分区（跳过消歧、推荐、仲裁与同名自动归集）
+  const disambig: DisambiguationResult = params.disambiguation ?? {
+    clusters: [],
+    discardedSpanIds: [],
+    arbitrations: [],
+    mergeCandidates: [],
+  };
+  const partition = params.entityPartition ?? createAtomicEntityPartition(params.bundle);
   const result = recomputeWorkbenchFromPartition({
     bundle: params.bundle,
     disambiguation: disambig,

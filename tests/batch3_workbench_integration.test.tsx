@@ -854,20 +854,11 @@ describe('Batch 3 Pipeline & Session Persistence Integration (D02, D03, D04 & Hy
     ).toBe(true);
     expect(rebuilt.finalizedDocument.selfEvaluation).toBe('旧版迁移保留自评正文。');
 
-    // 5. [BLOCKER-R2-1 & MINOR-R2-1] Verified v1 confirmed arbitrations preserved with upgraded v2 fingerprints & exact CentiDays!
-    // - arb-hours-m07-cat6 = 'cell' (1000 CentiDays scaled across 7:5 -> 583 + 417 = 1000, NOT 1200!)
-    // - arb-phantom-m07-cat5 = 'zero_out' (Cat 5 nonProjectAdjustmentCentiDays === 0, NOT 200!)
-    // - arb-fragment-M07#... = 'keep' (Cat 8 keeps '原子级' as 1 active entity, discardedSpanIds is empty!)
-    expect(rebuilt.statePatch.selectedOptions?.['arb-hours-m07-cat6']).toBe('cell');
-    expect(rebuilt.statePatch.confirmedArbitrations?.['arb-hours-m07-cat6']).toBeTruthy();
-    expect(rebuilt.statePatch.confirmedArbitrations?.['arb-hours-m07-cat6']).not.toBe(
-      legacyV1HoursFp,
-    );
-    expect(rebuilt.statePatch.selectedOptions?.['arb-phantom-m07-cat5']).toBe('zero_out');
-    expect(rebuilt.ledger.categories[5].nonProjectAdjustmentCentiDays).toBe(0);
-    // Merged DB entity gets M07 (583) + M08 (800) = 1383 CentiDays; Portal gets 417 CentiDays (583 + 417 = 1000!)
-    expect(rebuilt.ledger.categories[5].reconciledCentiDays).toBe(1383);
-    expect(rebuilt.ledger.categories[6].reconciledCentiDays).toBe(417);
+    // 2026 B1/B2/B3: v1 迁移、HOURS_CONFLICT 与 PHANTOM_HOURS_CONFIRM 已退出；原始栏目工时恒为 C 列之和（Cat5=200, Cat6=1000+800=1800）
+    expect(rebuilt.ledger.categories[5].reconciledCentiDays).toBe(200);
+    expect(rebuilt.ledger.categories[6].reconciledCentiDays).toBe(1800);
+    expect(rebuilt.ledger.arbitrations.filter((a) => a.kind === 'HOURS_CONFLICT')).toHaveLength(0);
+    expect(rebuilt.ledger.arbitrations.filter((a) => a.kind === 'PHANTOM_HOURS_CONFIRM')).toHaveLength(0);
     expect(rebuilt.entityPartition.discardedSpanIds).toEqual([]);
     expect(rebuilt.ledger.categories[8].projects).toHaveLength(1);
 

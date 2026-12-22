@@ -334,6 +334,7 @@ export interface ArbitrationItem {
 export interface DisambiguatedCluster {
   projectId: string;
   canonicalName: string;
+  mergeTitle?: string;
   shortCode?: string; // 纵向课题简称（如“25传感”）或系统英文代号（如“MDES”）
   aliases: string[];
   primaryCategoryId: ITEICategoryId;
@@ -445,6 +446,7 @@ export interface EntityRecord {
   entityId: string;
   memberSpanIds: SourceSpanId[];
   canonicalName: string;
+  mergeTitle?: string;
   shortCode?: string;
   aliases: string[];
   categoryId: ITEICategoryId;
@@ -512,6 +514,7 @@ export interface MetricRecord {
 export interface CanonicalProject {
   projectId: string;
   canonicalName: string;
+  mergeTitle?: string;
   shortCode?: string;
   aliases: string[];
   categoryId: ITEICategoryId;

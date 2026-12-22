@@ -16,18 +16,7 @@ import {
   rebindParsedReportMonth,
   type DuplicateUploadRecord,
 } from './core/ingest';
-import { disambiguateProjects } from './core/disambiguate';
-import {
-  adoptAllRecommendedCandidates,
-  adoptMergeCandidate,
-  changeEntityCategory,
-  createEntityPartitionFromDisambiguation,
-  manualMergeEntities,
-  renameEntity,
-  revertAdoptedCandidate,
-  selectPartitionArbitrationOption,
-  unmergeEntityToAtomicSpans,
-} from './core/entityPartition';
+import { manualMergeEntities } from './core/entityPartition';
 import { buildSlideDeckFromDocument } from './core/slideDeckModel';
 import { exportFinalizedDocx } from './exporters/docxExporter';
 import { exportPptxFromSlideDeck } from './exporters/pptxExporter';
@@ -334,6 +323,7 @@ export function App(props: AppProps = {}): JSX.Element {
       if (changed) {
         manifestHashRef.current = nextHash;
         setEntityPartitionState(null);
+        undoStackRef.current = [];
         setUndoStack([]);
         bumpDocumentRevision();
       }
@@ -751,18 +741,24 @@ export function App(props: AppProps = {}): JSX.Element {
     [runSerialOp],
   );
 
+  const entityPartitionRef = useRef<EntityPartitionState | null>(null);
+  entityPartitionRef.current = entityPartitionState ?? workbench?.entityPartition ?? null;
   const applyPartitionUpdate = useCallback(
     (nextPartition: EntityPartitionState) => {
       void runSerialOp(async (ctx) => {
         if (!ctx.isStillValid()) return;
-        if (workbench?.entityPartition) {
-          setUndoStack((prev) => [...prev.slice(-29), structuredClone(workbench.entityPartition)]);
+        const current = entityPartitionRef.current;
+        if (current) {
+          const nextStack = [...undoStackRef.current.slice(-29), structuredClone(current)];
+          undoStackRef.current = nextStack;
+          setUndoStack(nextStack);
         }
+        entityPartitionRef.current = nextPartition;
         setEntityPartitionState(nextPartition);
         bumpDocumentRevision();
       });
     },
-    [bumpDocumentRevision, runSerialOp, workbench?.entityPartition],
+    [bumpDocumentRevision, runSerialOp],
   );
 
   const handleUndo = useCallback(() => {
@@ -774,6 +770,7 @@ export function App(props: AppProps = {}): JSX.Element {
       const nextStack = stack.slice(0, -1);
       undoStackRef.current = nextStack;
       setUndoStack(nextStack);
+      entityPartitionRef.current = restored;
       setEntityPartitionState(restored);
       bumpDocumentRevision();
     });
@@ -1061,92 +1058,22 @@ export function App(props: AppProps = {}): JSX.Element {
             <ProjectReconcileMatrixView
               ledger={workbench.ledger}
               partitionState={workbench.entityPartition}
-              mergeCandidates={mergeCandidates}
-              arbitrations={workbench.ledger.arbitrations}
-              onAdoptCandidate={(cid) => {
-                const c = mergeCandidates.find((x) => x.candidateId === cid);
-                if (!c) return;
-                const r = adoptMergeCandidate(workbench.entityPartition, c, {
-                  bundle: activeBundle ?? undefined,
-                });
-                if (r.ok) applyPartitionUpdate(r.partition);
-              }}
-              onRejectCandidate={(cid) =>
-                applyPartitionUpdate({
-                  ...workbench.entityPartition,
-                  rejectedCandidateIds: Array.from(
-                    new Set([...workbench.entityPartition.rejectedCandidateIds, cid]),
-                  ),
-                })
-              }
-              onUnapplyCandidate={(cid) => {
-                const r = revertAdoptedCandidate(
-                  workbench.entityPartition,
-                  cid,
-                  activeBundle ?? undefined,
-                );
-                if (r.ok) applyPartitionUpdate(r.partition);
-              }}
-              onAdoptAllCandidates={() =>
-                applyPartitionUpdate(
-                  adoptAllRecommendedCandidates({
-                    partition: workbench.entityPartition,
-                    candidates: mergeCandidates,
-                    bundle: activeBundle ?? undefined,
-                  }).partition,
-                )
-              }
-              onSelectArbitrationOption={(aid, oid) => {
-                if (!activeBundle) return;
-                const u = selectPartitionArbitrationOption({
-                  partition: workbench.entityPartition,
-                  arbitrations: workbench.ledger.arbitrations,
-                  selectedOptions: {},
-                  confirmedArbitrations: {},
-                  arbitrationId: aid,
-                  optionId: oid,
-                  bundle: activeBundle,
-                });
-                applyPartitionUpdate(u.partition);
-              }}
+              isBusy={isBusy}
+              errorMessage={actionError}
               onMergeEntities={(req: ManualMergeRequest) => {
-                if (!activeBundle) return false;
+                if (!activeBundle || isBusyRef.current) return false;
                 const r = manualMergeEntities(workbench.entityPartition, req.entityIds, activeBundle, {
                   targetCanonicalName: req.targetCanonicalName,
-                  targetShortCode: req.targetShortCode,
                   targetCategoryId: req.targetCategoryId,
                 });
                 if (r.ok) {
+                  setActionError(null);
                   applyPartitionUpdate(r.partition);
                   return true;
                 }
                 if (r.error) setActionError(ensureErrorText(r.error));
                 return false;
               }}
-              onUnmergeEntity={(eid) => {
-                if (!activeBundle) return;
-                const r = unmergeEntityToAtomicSpans(
-                  workbench.entityPartition,
-                  eid,
-                  activeBundle,
-                );
-                if (r.ok) applyPartitionUpdate(r.partition);
-              }}
-              onRenameEntity={(eid, canonicalName, shortCode) =>
-                applyPartitionUpdate(
-                  renameEntity(workbench.entityPartition, eid, { canonicalName, shortCode }),
-                )
-              }
-              onChangeEntityCategory={(eid, catId: ITEICategoryId) =>
-                applyPartitionUpdate(
-                  changeEntityCategory(
-                    workbench.entityPartition,
-                    eid,
-                    catId,
-                    activeBundle ?? undefined,
-                  ),
-                )
-              }
               onProceedToWord={() => navigateStep('preview')}
             />
           </div>
