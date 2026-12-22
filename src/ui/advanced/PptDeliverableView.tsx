@@ -20,8 +20,8 @@ import { SlideDeckCanvas } from '../SlideDeckCanvas';
 
 export interface PptDeliverableViewProps {
   deck: SlideDeckCompiled | null;
-  density: PptDensityOption;
-  nextYearMotto: NextYearMotto;
+  density?: PptDensityOption;
+  nextYearMotto?: NextYearMotto | '';
   isCompiling?: boolean;
   isStale?: boolean;
   staleReason?: string;
@@ -29,8 +29,8 @@ export interface PptDeliverableViewProps {
   errorMessage?: string | null;
   coverBackgroundUrl?: string;
   contentBackgroundUrl?: string;
-  onChangeDensity: (density: PptDensityOption) => void;
-  onChangeMotto: (motto: NextYearMotto) => void;
+  onChangeDensity?: (density: PptDensityOption) => void;
+  onChangeMotto?: (motto: NextYearMotto) => void;
   onBackToWord: () => void;
   onExportPptx: () => void | Promise<void>;
   onExportCleanDocx: () => void | Promise<void>;
@@ -56,8 +56,6 @@ function ensureErrorPrefix(msg: string): string {
 export function PptDeliverableView(props: PptDeliverableViewProps): JSX.Element {
   const {
     deck,
-    density,
-    nextYearMotto,
     isCompiling = false,
     isStale = false,
     staleReason,
@@ -65,8 +63,6 @@ export function PptDeliverableView(props: PptDeliverableViewProps): JSX.Element 
     errorMessage,
     coverBackgroundUrl,
     contentBackgroundUrl,
-    onChangeDensity,
-    onChangeMotto,
     onBackToWord,
     onExportPptx,
     onExportCleanDocx,
@@ -74,7 +70,6 @@ export function PptDeliverableView(props: PptDeliverableViewProps): JSX.Element 
     className,
   } = props;
 
-  const mottoSelectId = useId();
   const [activeIndex, setActiveIndex] = useState(0);
   const thumbRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
@@ -145,52 +140,10 @@ export function PptDeliverableView(props: PptDeliverableViewProps): JSX.Element 
 
   return (
     <div className={rootClassName}>
-      {/* 控制条：详略密度、末页方针、返回修改与下载 */}
+      {/* 控制条：完整 PPT 预览与独立导出（已移除简报密度与末页方针选项） */}
       <div className="itei-adv-ppt-toolbar" role="toolbar" aria-label="PPT 生成与导出控制">
         <div className="itei-adv-ppt-controls">
-          <div className="itei-adv-control-group" role="radiogroup" aria-label="PPT 详略密度">
-            <span className="itei-adv-filter-label">详略密度</span>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={density === 'comprehensive'}
-              className={`itei-adv-seg-btn ${density === 'comprehensive' ? 'is-active' : ''}`.trim()}
-              disabled={isCompiling}
-              onClick={() => onChangeDensity('comprehensive')}
-            >
-              详述版
-            </button>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={density === 'briefing'}
-              className={`itei-adv-seg-btn ${density === 'briefing' ? 'is-active' : ''}`.trim()}
-              disabled={isCompiling}
-              onClick={() => onChangeDensity('briefing')}
-            >
-              简报版
-            </button>
-          </div>
-
-          <div className="itei-adv-control-group">
-            <label htmlFor={mottoSelectId} className="itei-adv-filter-label">
-              末页方针
-            </label>
-            <select
-              id={mottoSelectId}
-              className="itei-adv-select itei-adv-motto-select"
-              aria-label="选择 PPT 末页十六字方针"
-              value={nextYearMotto}
-              disabled={isCompiling}
-              onChange={(e) => onChangeMotto(e.target.value as NextYearMotto)}
-            >
-              {NEXT_YEAR_MOTTOS.map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
-            </select>
-          </div>
+          <span className="itei-adv-filter-label">完整版 PPT 预览</span>
         </div>
 
         <div className="itei-adv-ppt-actions">
@@ -221,8 +174,7 @@ export function PptDeliverableView(props: PptDeliverableViewProps): JSX.Element 
           <button
             type="button"
             className="itei-adv-btn itei-adv-btn-sm"
-            disabled={downloadsDisabled}
-            title={disabledHint}
+            disabled={isBusyExport}
             onClick={() => void onExportCleanDocx()}
           >
             {busyExport === 'docx-clean' ? (

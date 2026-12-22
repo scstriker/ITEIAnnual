@@ -484,9 +484,10 @@ describe('P01-P04: pptxExporter (SlideDeckCompiled isomorphic OOXML exporter)', 
     );
     const fullText = slideTexts.join('\n');
 
-    // Exact CentiDays preserved (16.25天, never rounded to 16.3天)
-    expect(fullText).toContain('16.25');
-    expect(fullText).not.toContain('16.3天');
+    // B5 T11 Old-vs-New: project-level hours (16.25天) removed; exact 2-decimal category total (28.25) preserved
+    expect(fullText).toContain('28.25');
+    expect(fullText).not.toContain('28.3天');
+    expect(fullText).not.toContain('16.25天');
 
     // Comprehensive density preserves end of long summary and custom edited text
     expect(fullText).toContain('END_FULL_TRACE');
@@ -611,11 +612,12 @@ describe('P01-P04: pptxExporter (SlideDeckCompiled isomorphic OOXML exporter)', 
     const finalized = buildFinalizedDocument(ledger);
     const deck = buildSlideDeckFromDocument(finalized, { pptDensity: 'comprehensive' });
 
+    // B5 Old-vs-New: briefing removed; test mismatch rejection via optionsRevision
     await expect(
       exportDeliverableBundleZip({
         finalized,
         slideDeck: deck,
-        pptOptions: { pptDensity: 'briefing' },
+        pptOptions: { optionsRevision: 99 },
       }),
     ).rejects.toThrow(/错误：/);
   });

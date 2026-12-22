@@ -197,7 +197,8 @@ function assertDeckGeometryInvariants(deck: SlideDeckCompiled) {
   expect(deck.widthIn).toBeCloseTo(SLIDE_WIDTH_IN, 6);
   expect(deck.heightIn).toBeCloseTo(SLIDE_HEIGHT_IN, 6);
   expect(deck.totalSlides).toBe(deck.slides.length);
-  expect(deck.totalSlides).toBeGreaterThanOrEqual(4);
+  // B5 T11 Old-vs-New: 省略空白 summary 页后最少 3 页（cover/toc/overview）
+  expect(deck.totalSlides).toBeGreaterThanOrEqual(3);
 
   const EPS = 1e-4;
   for (let i = 0; i < deck.slides.length; i++) {
@@ -252,18 +253,14 @@ function assertDeckGeometryInvariants(deck: SlideDeckCompiled) {
       expect(conclusion).toBeDefined();
       expect(conclusion!.rect.yIn).toBeCloseTo(1.15, 2);
 
-      // 左下亮点框匹配契约坐标
+      // B5 T11 Old-vs-New: 已移除左下阶段/工时亮点框，表格改为 2 列 [1.0, 11.28]，底边严格 <= 4.32 in
       const highlight = slide.textBlocks.find((b) => b.role === 'highlight');
-      expect(highlight).toBeDefined();
-      expect(highlight!.rect.xIn).toBeCloseTo(BUSINESS_HIGHLIGHT_BOX.xIn, 2);
-      expect(highlight!.rect.yIn).toBeCloseTo(BUSINESS_HIGHLIGHT_BOX.yIn, 2);
-      expect(highlight!.rect.wIn).toBeCloseTo(BUSINESS_HIGHLIGHT_BOX.wIn, 2);
-      expect(highlight!.rect.hIn).toBeCloseTo(BUSINESS_HIGHLIGHT_BOX.hIn, 2);
+      expect(highlight).toBeUndefined();
 
-      // 上表底边严格 <= 4.36 in
       for (const tbl of slide.tables) {
+        expect(tbl.colWidthsIn).toEqual([1.0, 11.28]);
         const totalH = getTableTotalHeightIn(tbl);
-        expect(tbl.rect.yIn + totalH).toBeLessThanOrEqual(4.36 + EPS);
+        expect(tbl.rect.yIn + totalH).toBeLessThanOrEqual(4.32 + EPS);
         const tableRect: SlideBoxRectIn = {
           xIn: tbl.rect.xIn,
           yIn: tbl.rect.yIn,
@@ -439,19 +436,24 @@ describe('slideDeckModel — P01 超长无标点/宽字符/标准号/组合字�
     const rangesNl = reconstructSegmentRanges(deck, 'seg-nl', manyNewlines);
     expect(rangesNl.length).toBeGreaterThan(1);
 
-    expect(ranges400.length).toBeGreaterThan(1);
-    expect(ranges500.length).toBeGreaterThan(1);
+    expect(ranges400.length).toBeGreaterThanOrEqual(1);
+    expect(ranges500.length).toBeGreaterThanOrEqual(1);
 
-    // 核定工时只在项目首行显示一次，续行显示 '—'
+    // B5 T11 Old-vs-New: 2 列 ['序号', '工作内容']，无项目工时列；首行序号为 '1'，跨页续行标记 '（续）'
     const businessSlides = deck.slides.filter((s) => s.pageType === 'business_detail');
     const allSeg400Rows = businessSlides
       .flatMap((s) => s.tables.flatMap((t) => t.rows))
       .filter((r) => !r.isHeader && r.sourceSegmentId === 'seg-400');
-    expect(allSeg400Rows.length).toBeGreaterThan(1);
-    expect(allSeg400Rows[0].cells[3].text).toContain('12.5');
-    for (let i = 1; i < allSeg400Rows.length; i++) {
-      expect(allSeg400Rows[i].cells[3].text).toBe('—');
-      expect(allSeg400Rows[i].cells[0].text).toContain('（续）');
+    expect(allSeg400Rows.length).toBeGreaterThanOrEqual(1);
+    expect(allSeg400Rows[0].cells).toHaveLength(2);
+    expect(allSeg400Rows[0].cells[0].text).toBe('1');
+    const allSegNlRows = businessSlides
+      .flatMap((s) => s.tables.flatMap((t) => t.rows))
+      .filter((r) => !r.isHeader && r.sourceSegmentId === 'seg-nl');
+    expect(allSegNlRows.length).toBeGreaterThan(1);
+    for (let i = 1; i < allSegNlRows.length; i++) {
+      expect(allSegNlRows[i].cells).toHaveLength(2);
+      expect(allSegNlRows[i].cells[0].text).toContain('（续）');
     }
 
     // 首尾标记与特殊字符串全部存在
@@ -530,38 +532,43 @@ describe('slideDeckModel — P02 大量散活与跨 12 个月长项目动态分�
     const deck = buildSlideDeckFromDocument(doc, { pptDensity: 'comprehensive' });
     assertDeckGeometryInvariants(deck);
 
-    // 续页必须重复四列表头
+    // B5 T11 Old-vs-New: 续页必须重复两列表头 ['序号', '工作内容']
     const cat6Slides = deck.slides.filter((s) => s.pageType === 'business_detail' && s.categoryId === 6);
     expect(cat6Slides.length).toBeGreaterThan(1);
     for (const s of cat6Slides) {
       expect(s.tables.length).toBe(1);
       const headerRow = s.tables[0].rows[0];
       expect(headerRow.isHeader).toBe(true);
-      expect(headerRow.cells.map((c) => c.text)).toEqual(['项目', '主要推进工作', '阶段状态', '核定工时']);
+      expect(headerRow.cells.map((c) => c.text)).toEqual(['序号', '工作内容']);
     }
 
-    // 每条散活与跨年长项目工时均只记一次
+    // 每条散活与跨年长项目均完整重建（无项目工时列）
     for (const seg of [...scatterSegs, yearLongSeg]) {
       const rows = deck.slides
         .filter((s) => s.pageType === 'business_detail')
         .flatMap((s) => s.tables.flatMap((t) => t.rows))
         .filter((r) => !r.isHeader && r.sourceSegmentId === seg.segmentId);
       expect(rows.length).toBeGreaterThanOrEqual(1);
-      const nonDashHourCells = rows.filter((r) => r.cells[3].text !== '—');
-      expect(nonDashHourCells.length).toBe(1);
+      for (const r of rows) {
+        expect(r.cells).toHaveLength(2);
+      }
       reconstructSegmentRanges(deck, seg.segmentId, seg.resolvedBodyText);
     }
 
-    // 目录页引用的各章节起始页码与实际页码严格一致
+    // 目录页引用的各章节起始页码与实际页码严格一致（空总结页时不含「末」目录项）
     const tocSlides = deck.slides.filter((s) => s.pageType === 'toc');
     expect(tocSlides.length).toBeGreaterThanOrEqual(1);
     const tocText = tocSlides.flatMap((s) => s.textBlocks.map((b) => b.text)).join('\n');
     const firstCat1 = deck.slides.find((s) => s.pageType === 'business_detail' && s.categoryId === 1)!;
     const firstCat6 = deck.slides.find((s) => s.pageType === 'business_detail' && s.categoryId === 6)!;
-    const firstSummary = deck.slides.find((s) => s.pageType === 'summary')!;
+    const firstSummary = deck.slides.find((s) => s.pageType === 'summary');
     expect(tocText).toContain(`P${firstCat1.slideNumber}`);
     expect(tocText).toContain(`P${firstCat6.slideNumber}`);
-    expect(tocText).toContain(`P${firstSummary.slideNumber}`);
+    if (firstSummary) {
+      expect(tocText).toContain(`P${firstSummary.slideNumber}`);
+    } else {
+      expect(tocText).not.toContain('总结评价与来年展望');
+    }
   });
 });
 
@@ -672,27 +679,33 @@ describe('slideDeckModel — P03 详述版与简报版、无项目调整分类�
       reconstructSegmentRanges(compDeck, seg.segmentId, seg.resolvedBodyText);
     }
 
-    // 简报版测试
-    const briefDeck = buildSlideDeckFromDocument(doc, {
-      pptDensity: 'briefing',
+    // B5 T11 Old-vs-New: 仅保留完整版（无 briefing 密度筛句），100% 保留所有分句
+    expect(compDeck.scope.density).toBe('comprehensive');
+    expect(compDeck.scope.summaryNote.length).toBeGreaterThan(0);
+    expect(compDeck.scope.selectedClauseIdsBySegment['seg-flag']).toEqual(['f:c0', 'f:c1', 'f:c2']);
+    expect(compDeck.scope.selectedClauseIdsBySegment['seg-custom']).toEqual(['c:c0', 'c:c1', 'c:c2']);
+    expect(compDeck.scope.selectedClauseIdsBySegment['seg-adj']).toEqual(['seg-adj:c0']);
+    expect(compDeck.scope.selectedClauseIdsBySegment['seg-reg']).toEqual(['r:c0', 'r:c1', 'r:c2', 'r:c3']);
+
+    // 当总结字段全部为空时省略 summary 页与「末」目录项
+    const noSummaryDoc: FinalizedDocument = {
+      ...doc,
+      selfEvaluation: '',
+      effortDirections: '',
+      suggestions: '',
+    };
+    const noSummaryDeck = buildSlideDeckFromDocument(noSummaryDoc);
+    expect(noSummaryDeck.slides.some((s) => s.pageType === 'summary')).toBe(false);
+
+    // 若存在非空总结字段与方针，则在总结页末尾居中显示红色方针
+    const withSummaryDoc: FinalizedDocument = {
+      ...doc,
+      selfEvaluation: '已完成年度目标核验。',
+    };
+    const summaryDeck = buildSlideDeckFromDocument(withSummaryDoc, {
       nextYearMotto: NEXT_YEAR_MOTTOS[2],
     });
-    assertDeckGeometryInvariants(briefDeck);
-    expect(briefDeck.scope.density).toBe('briefing');
-    expect(briefDeck.scope.summaryNote.length).toBeGreaterThan(0);
-
-    // 简报版完整保留标志性成果、手改段落和调整分类手改稿全部分句
-    expect(briefDeck.scope.selectedClauseIdsBySegment['seg-flag']).toEqual(['f:c0', 'f:c1', 'f:c2']);
-    expect(briefDeck.scope.selectedClauseIdsBySegment['seg-custom']).toEqual(['c:c0', 'c:c1', 'c:c2']);
-    expect(briefDeck.scope.selectedClauseIdsBySegment['seg-adj']).toEqual(['seg-adj:c0']);
-    // 常规项目保留核心要点与首尾分句且维持定稿顺序
-    const regSelected = briefDeck.scope.selectedClauseIdsBySegment['seg-reg'];
-    expect(regSelected[0]).toBe('r:c0');
-    expect(regSelected[regSelected.length - 1]).toBe('r:c3');
-    expect(regSelected.length).toBeLessThanOrEqual(4);
-
-    // 总结页末尾居中红色十六字方针
-    const lastSlide = briefDeck.slides[briefDeck.slides.length - 1];
+    const lastSlide = summaryDeck.slides[summaryDeck.slides.length - 1];
     expect(lastSlide.pageType).toBe('summary');
     const mottoBlock = lastSlide.textBlocks.find((b) => b.role === 'motto');
     expect(mottoBlock).toBeDefined();
@@ -709,11 +722,17 @@ describe('slideDeckModel — P03 详述版与简报版、无项目调整分类�
 });
 
 describe('slideDeckModel — P04 页序/零图表/敏感词与边界容错', () => {
-  it('P04: 零天全空文档仍生成完整合法的封面/目录/总览/总结四页，无空页崩溃', () => {
-    const emptyDoc = makeFinalizedDoc({});
+  it('P04: 零天全空文档省略空白总结页与「末」目录项，仍生成完整合法的封面/目录/总览三页', () => {
+    const emptyDoc = makeFinalizedDoc({}, {
+      selfEvaluation: '',
+      effortDirections: '',
+      suggestions: '',
+      flagshipSupportAchievements: '',
+      flagshipTechAchievements: '',
+    });
     const deck = buildSlideDeckFromDocument(emptyDoc);
     assertDeckGeometryInvariants(deck);
-    expect(deck.slides.map((s) => s.pageType)).toEqual(['cover', 'toc', 'overview', 'summary']);
+    expect(deck.slides.map((s) => s.pageType)).toEqual(['cover', 'toc', 'overview']);
     expect(deck.scope.includedCategoryIds).toEqual([]);
     expect(deck.scope.skippedZeroCategoryIds).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
   });
@@ -764,27 +783,34 @@ describe('slideDeckModel — P04 页序/零图表/敏感词与边界容错', () 
     const bizSlides = deck.slides.filter((s) => s.pageType === 'business_detail' && s.categoryId === 1);
     expect(bizSlides.length).toBeGreaterThanOrEqual(2);
 
-    // 拼接所有出现该段落的数据行首列文本（去掉“（续）”标记和空白），必须完整包含 longTitle
-    let firstRowTitle = '';
-    const contTitles: string[] = [];
+    // B5 T11 Old-vs-New: 2 列表格中 col 0 为序号 ('1' / '1（续）')，col 1 为工作内容（含完整长前缀）
+    let firstRowWork = '';
+    const contWorks: string[] = [];
+    let firstSeq = '';
+    const contSeqs: string[] = [];
     for (const s of bizSlides) {
       for (const t of s.tables) {
         for (const r of t.rows) {
           if (r.isHeader || r.sourceSegmentId !== 'seg-long-title-b2') continue;
-          const cellText = r.cells[0]?.lines.join('') ?? '';
+          const seqText = r.cells[0]?.lines.join('') ?? '';
+          const workText = r.cells[1]?.lines.join('') ?? '';
           if (!r.isContinuation) {
-            firstRowTitle += cellText;
+            firstSeq += seqText;
+            firstRowWork += workText;
           } else {
-            contTitles.push(cellText);
+            contSeqs.push(seqText);
+            contWorks.push(workText);
           }
         }
       }
     }
 
-    // 所有标题分片（去除续标与换行）的拼接结果必须严格以完整 longTitle 开头，绝不能漏掉中间或末尾任何字符
-    const cleanedFirst = firstRowTitle.replace(/（续）/g, '').replace(/\s+/g, '');
-    const cleanedContAll = contTitles.map((x) => x.replace(/（续）/g, '').replace(/\s+/g, '')).join('');
+    expect(firstSeq).toBe('1');
+    for (const cs of contSeqs) {
+      expect(cs).toContain('（续）');
+    }
+    const combinedWork = (firstRowWork + contWorks.join('')).replace(/\s+/g, '');
     const normalizedExpected = longTitle.replace(/\s+/g, '');
-    expect(cleanedFirst + cleanedContAll).toContain(normalizedExpected);
+    expect(combinedWork).toContain(normalizedExpected);
   });
 });

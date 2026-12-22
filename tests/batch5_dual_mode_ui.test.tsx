@@ -393,7 +393,7 @@ describe('Batch 5 Dual-Mode Workbench UI Acceptance (U01–U04)', () => {
     expect(onRestart).toHaveBeenCalledTimes(1);
     uHeader();
 
-    // Step 2 matrix: 无记录格显示 "—" 区分 0 天有记录，点击格表底固定下钻
+    // B3/B4/B5 Old-vs-New: 整理页仅展示原文条目与手动合并入口；预览页只读+模态溯源；PPT 页无密度/方针选项，Word 独立可下载
     const { unmount: uMatrix } = render(
       <ProjectReconcileMatrixView
         ledger={wb.ledger}
@@ -412,19 +412,17 @@ describe('Batch 5 Dual-Mode Workbench UI Acceptance (U01–U04)', () => {
         onProceedToWord={vi.fn()}
       />,
     );
-    expect(screen.getAllByText('—').length).toBeGreaterThan(0);
-    expect(screen.getByRole('button', { name: /生成 Word 初稿/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /下一步：预览并下载 Word/ })).toBeTruthy();
     uMatrix();
 
-    // Step 3 split view: 32x10 / 8666 dxa 网格 + 常驻右栏切片 + 脏草稿内联守卫
+    // Step 3 preview view: 32x10 / 8666 dxa 只读表 + 点击分句弹模态溯源（无常驻右栏、无 textarea）
     const manifest = buildManifestEntriesByMonth(bundle);
-    const onCommitSeg = vi.fn();
     const { container: wsContainer, unmount: uWord } = render(
       <WordFinalizeSplitView
         finalized={wb.finalizedDocument}
         sourceSpanIndex={bundle.sourceSpanIndex ?? null}
         manifestEntriesByMonth={manifest}
-        onCommitSegmentText={onCommitSeg}
+        onCommitSegmentText={vi.fn()}
         onRestoreSegmentAuto={vi.fn()}
         onBackToStep2={vi.fn()}
         onExportDocx={vi.fn()}
@@ -434,36 +432,21 @@ describe('Batch 5 Dual-Mode Workbench UI Acceptance (U01–U04)', () => {
     const table = wsContainer.querySelector('table[data-grid-dxa="8666"]');
     expect(table).not.toBeNull();
     expect(table!.querySelectorAll('tbody > tr').length).toBe(32);
+    expect(wsContainer.querySelector('textarea')).toBeNull();
     const firstAnchor = wsContainer.querySelector('.itei-clause-anchor') as HTMLButtonElement;
     expect(firstAnchor).not.toBeNull();
     fireEvent.click(firstAnchor);
-    // 常驻右栏可见
-    const textarea = wsContainer.querySelector('textarea') as HTMLTextAreaElement;
-    expect(textarea).not.toBeNull();
-    fireEvent.change(textarea, { target: { value: '脏草稿未确认内容。' } });
-    // 脏草稿内联守卫：点击导出清稿应弹出内联提示条（零弹窗）而不直接导出
-    fireEvent.click(screen.getByRole('button', { name: /导出正式清稿/ }));
-    expect(screen.getByText(/当前段落有未确认修改/)).toBeTruthy();
-    expect(onCommitSeg).not.toHaveBeenCalled();
-    // 确认修改按钮提交并清除守卫
-    fireEvent.click(screen.getByRole('button', { name: '放弃修改' }));
-    fireEvent.change(textarea, { target: { value: '手动修改后的测试段落内容。' } });
-    // Ctrl+Enter 确认提交
-    fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
-    expect(onCommitSeg).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
     uWord();
 
-    // Step 4 PPT view: 左缩略栏 + 右 16:9 画布 + 禁用过期导出
+    // Step 4 PPT view: 左缩略栏 + 右 16:9 画布 + 禁用过期 PPT/ZIP 导出，但独立 Word 下载始终可用
     const deck = buildSlideDeckFromDocument(wb.finalizedDocument, createDefaultPptDisplayOptions());
     render(
       <PptDeliverableView
         deck={deck}
-        density="comprehensive"
-        nextYearMotto={NEXT_YEAR_MOTTOS[0]}
         isStale={true}
         staleReason="错误：定稿已更新，请重新编译 PPT。"
-        onChangeDensity={vi.fn()}
-        onChangeMotto={vi.fn()}
         onBackToWord={vi.fn()}
         onExportPptx={vi.fn()}
         onExportCleanDocx={vi.fn()}
@@ -472,6 +455,9 @@ describe('Batch 5 Dual-Mode Workbench UI Acceptance (U01–U04)', () => {
     );
     expect(screen.getByText(/错误：/)).toBeTruthy();
     expect((screen.getByRole('button', { name: /打包双件套|打包下载|打包全部|下载 ZIP/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: /下载清稿 \.docx/ }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.queryByRole('radiogroup', { name: /详略密度/ })).toBeNull();
+    expect(screen.queryByLabelText(/十六字方针/)).toBeNull();
 
     expect(confirmSpy).not.toHaveBeenCalled();
     expect(alertSpy).not.toHaveBeenCalled();

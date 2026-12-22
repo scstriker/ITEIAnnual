@@ -281,7 +281,7 @@ export async function exportPptxFromSlideDeck(deck: SlideDeckCompiled): Promise<
   const titleBlock = coverSlide?.textBlocks.find((b) => b.role === 'title');
   const metaBlock = coverSlide?.textBlocks.find((b) => b.role === 'meta');
   const titleText = titleBlock?.text?.trim() || '年度工作总结述职报告';
-  const authorText = metaBlock?.text?.trim() || 'ITEIAnnual';
+  const authorText = metaBlock?.text?.trim() || '';
 
   const pptx = new PptxGenJS();
   pptx.layout = 'LAYOUT_WIDE'; // 12192000 x 6858000 EMU (13.333333 x 7.5 in)

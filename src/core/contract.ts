@@ -864,7 +864,7 @@ export interface SourceManifest {
 
 export type RoleFocusOption = 'balanced' | 'research' | 'support_std' | 'platform_mgmt';
 export type ProseVerbosityOption = 'full_preserve' | 'phase_summary' | 'concise_exec';
-export type PptDensityOption = 'comprehensive' | 'briefing';
+export type PptDensityOption = 'comprehensive';
 export type SelfEvalTagOption =
   | 'duty_owner'
   | 'quality_secrecy'

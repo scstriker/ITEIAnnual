@@ -2599,7 +2599,7 @@ describe('accountStore — API URL resolution, per-account IndexedDB isolation &
         expectedRevision: 2,
         statePatch: {
           pptOptions: {
-            pptDensity: 'briefing',
+            pptDensity: 'comprehensive',
             nextYearMotto: '锚定主业　攻坚克难　夯实底座　提质增效',
           },
         },

@@ -263,14 +263,24 @@ export function App(props: AppProps = {}): JSX.Element {
     }
   }, [accountScope, activeBundle, documentRevision, effectiveMeta, entityPartitionState, sessionGeneration]);
 
-  const slideDeck = useMemo(() => {
-    if (!workbench || step !== 'ppt') return null;
-    return buildSlideDeckFromDocument(workbench.finalizedDocument, {
-      pptDensity: 'comprehensive',
-      nextYearMotto: DEFAULT_NEXT_YEAR_MOTTO,
-      optionsRevision: 0,
-    });
+  const pptCompileState = useMemo((): { deck: ReturnType<typeof buildSlideDeckFromDocument> | null; error: string | null } => {
+    if (!workbench || step !== 'ppt') return { deck: null, error: null };
+    try {
+      const deck = buildSlideDeckFromDocument(workbench.finalizedDocument, {
+        pptDensity: 'comprehensive',
+        nextYearMotto: workbench.finalizedDocument.nextYearMotto ?? '',
+        optionsRevision: 0,
+      });
+      return { deck, error: null };
+    } catch (err) {
+      return {
+        deck: null,
+        error: ensureErrorText(err instanceof Error ? err.message : String(err)),
+      };
+    }
   }, [step, workbench]);
+  const slideDeck = pptCompileState.deck;
+  const pptCompileError = pptCompileState.error;
 
   const manifestEntriesByMonth = useMemo(
     () => buildManifestEntriesByMonth(activeBundle, null),
@@ -800,7 +810,7 @@ export function App(props: AppProps = {}): JSX.Element {
           } else {
             const deck = buildSlideDeckFromDocument(workbench.finalizedDocument, {
               pptDensity: 'comprehensive',
-              nextYearMotto: DEFAULT_NEXT_YEAR_MOTTO,
+              nextYearMotto: workbench.finalizedDocument.nextYearMotto ?? '',
               optionsRevision: 0,
             });
             if (kind === 'pptx') {
@@ -1133,7 +1143,7 @@ export function App(props: AppProps = {}): JSX.Element {
               errorMessage={actionError}
             />
           </div>
-        ) : step === 'ppt' && workbench && slideDeck ? (
+        ) : step === 'ppt' && workbench ? (
           <div className="itei-adv-flow-wrap">
             <div className="itei-flow-subbar">
               <button
@@ -1147,13 +1157,9 @@ export function App(props: AppProps = {}): JSX.Element {
             </div>
             <PptDeliverableView
               deck={slideDeck}
-              density="comprehensive"
-              nextYearMotto={DEFAULT_NEXT_YEAR_MOTTO}
               isCompiling={false}
               busyExport={busyExport}
-              errorMessage={actionError}
-              onChangeDensity={() => {}}
-              onChangeMotto={() => {}}
+              errorMessage={actionError ?? pptCompileError}
               onBackToWord={() => navigateStep('preview')}
               onExportPptx={() => void runExport('pptx')}
               onExportCleanDocx={() => void runExport('docx')}

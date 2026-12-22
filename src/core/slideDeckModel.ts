@@ -51,7 +51,7 @@ const FOOTER_Y_IN = 6.9; // 严格位于右下禁入区底边 6.66 in 之下，�
 const FOOTER_H_IN = 0.34;
 const BUSINESS_CONCLUSION_Y_IN = 1.15;
 const BUSINESS_TABLE_BOTTOM_LIMIT_IN = BUSINESS_RESERVED_WHITE_ZONE.yIn - 0.04; // 4.32 in <= 4.36 in
-const BUSINESS_TABLE_COL_WIDTHS_IN = [2.45, 7.23, 1.45, 1.15] as const; // sum = 12.28
+const BUSINESS_TABLE_COL_WIDTHS_IN = [1.0, 11.28] as const; // sum = 12.28
 const BUSINESS_TABLE_PAD_X_IN = 0.08;
 const BUSINESS_TABLE_PAD_Y_IN = 0.045;
 const BUSINESS_TABLE_BORDER_PT = 0.75;
@@ -111,7 +111,7 @@ const FULLWIDTH_PUNCT_SET = new Set([
   '\u2014', '\u2026', '\u3000',
 ]);
 
-const BRIEFING_KEYWORD_RE = /(?:\d|报告|标准|专利|论文|软件|平台|上线|验收|完成|交付|通过|评审|发布|立项)/;
+// B5: 已移除简报密度关键词筛句，完整保留全部原文
 const ASCII_TOKEN_CHAR_RE = /^[A-Za-z0-9./_-]$/;
 const COMBINING_MARK_RE = /\p{M}+/gu;
 const EMOJI_PICTO_RE = /\p{Extended_Pictographic}/u;
@@ -573,40 +573,11 @@ function getSegmentPhaseText(seg: FinalizedSegmentSnapshot): string {
 }
 
 function getCategoryActiveSegments(cat: FinalizedCategoryBlock): FinalizedSegmentSnapshot[] {
-  return cat.segments.filter(
-    (seg) => seg.resolvedBodyText.length > 0 || seg.reconciledCentiDays > 0,
-  );
+  return cat.segments.filter((seg) => seg.resolvedBodyText.trim().length > 0);
 }
 
 function isCategoryActive(cat: FinalizedCategoryBlock): boolean {
-  if (cat.reconciledCentiDays > 0) return true;
-  if (cat.segments.length === 0) return false;
-  return cat.segments.some((seg) => seg.resolvedBodyText.length > 0);
-}
-
-function selectBriefingClauses(
-  seg: FinalizedSegmentSnapshot,
-  flagshipIds: Set<string>,
-): ClauseProvenance[] {
-  if (seg.clauses.length === 0) return [];
-  if (
-    seg.isCustomOverridden ||
-    (seg.entityId && flagshipIds.has(seg.entityId)) ||
-    seg.role === 'category_adjustment' ||
-    seg.clauses.length <= 2
-  ) {
-    return [...seg.clauses];
-  }
-
-  const pickedIndices = new Set<number>([0, seg.clauses.length - 1]);
-  for (let i = 1; i < seg.clauses.length - 1; i++) {
-    if (BRIEFING_KEYWORD_RE.test(seg.clauses[i].clauseText)) {
-      pickedIndices.add(i);
-    }
-  }
-  return Array.from(pickedIndices)
-    .sort((a, b) => a - b)
-    .map((idx) => seg.clauses[idx]);
+  return getCategoryActiveSegments(cat).length > 0;
 }
 
 /**
@@ -645,100 +616,31 @@ function buildDisplayLinesForComprehensive(
   workColMaxWidthPt: number,
   fontPt: number,
 ): DisplaySourceLine[] {
-  const body = seg.resolvedBodyText;
-  if (body.length === 0) {
-    const fallbackText =
-      seg.reconciledCentiDays > 0 ? '（已核定工时，无附加文字明细）' : '';
-    if (!fallbackText) return [{ text: '', sourceStart: null, sourceEnd: null, clauseIds: [] }];
-    return wrapTextToLines(fallbackText, workColMaxWidthPt, fontPt, false).map((text) => ({
-      text,
-      sourceStart: null,
-      sourceEnd: null,
-      clauseIds: [],
-    }));
+  const fullDisplayText =
+    seg.renderedFullText && seg.renderedFullText.length > 0
+      ? seg.renderedFullText
+      : seg.resolvedBodyText;
+  if (fullDisplayText.length === 0) {
+    return [{ text: '', sourceStart: null, sourceEnd: null, clauseIds: [] }];
   }
 
-  const partition = mapClausesToBodyPartition(body, seg.clauses);
-  if (partition) {
-    const lines: DisplaySourceLine[] = [];
-    for (let i = 0; i < partition.length; i++) {
-      const part = partition[i];
-      const prefix = `${i + 1}\uFF09`;
-      const rawSlice = body.slice(part.start, part.end);
-      const displaySlice = `${prefix}${rawSlice}`;
-      const wrapped = wrapTextWithOffsets(displaySlice, workColMaxWidthPt, fontPt, false);
-      const prefixLen = prefix.length;
-
-      for (const wl of wrapped) {
-        const mappedStart = Math.max(part.start, part.start + Math.max(0, wl.start - prefixLen));
-        const mappedEnd = Math.max(mappedStart, Math.min(part.end, part.start + Math.max(0, wl.end - prefixLen)));
-        lines.push({
-          text: wl.text,
-          sourceStart: mappedStart,
-          sourceEnd: mappedEnd,
-          clauseIds: [part.clause.clauseId],
-        });
-      }
-    }
-    return lines;
-  }
-
+  const prefixLen =
+    seg.titlePrefix && fullDisplayText.startsWith(seg.titlePrefix)
+      ? seg.titlePrefix.length
+      : 0;
+  const bodyLen = seg.resolvedBodyText.length;
   const singleClauseIds = seg.clauses.map((c) => c.clauseId);
-  return wrapTextWithOffsets(body, workColMaxWidthPt, fontPt, false).map((wl) => ({
-    text: wl.text,
-    sourceStart: wl.start,
-    sourceEnd: wl.end,
-    clauseIds: singleClauseIds,
-  }));
-}
-
-function buildDisplayLinesForBriefing(
-  seg: FinalizedSegmentSnapshot,
-  selectedClauses: ClauseProvenance[],
-  workColMaxWidthPt: number,
-  fontPt: number,
-): DisplaySourceLine[] {
-  const body = seg.resolvedBodyText;
-  if (selectedClauses.length === 0 || selectedClauses.length === seg.clauses.length) {
-    return buildDisplayLinesForComprehensive(seg, workColMaxWidthPt, fontPt);
-  }
-
-  const lines: DisplaySourceLine[] = [];
-  let cursor = 0;
-  for (let i = 0; i < selectedClauses.length; i++) {
-    const clause = selectedClauses[i];
-    const prefix = selectedClauses.length >= 2 ? `${i + 1}\uFF09` : '';
-    const displayText = `${prefix}${clause.clauseText}`;
-    const idx = body.indexOf(clause.clauseText, cursor);
-    const clauseStart = idx >= 0 ? idx : null;
-    const clauseEnd = idx >= 0 ? idx + clause.clauseText.length : null;
-    if (idx >= 0) {
-      cursor = idx + clause.clauseText.length;
-    }
-
-    const wrapped = wrapTextWithOffsets(displayText, workColMaxWidthPt, fontPt, false);
-    const prefixLen = prefix.length;
-    for (const wl of wrapped) {
-      if (clauseStart !== null && clauseEnd !== null) {
-        const mappedStart = Math.max(clauseStart, clauseStart + Math.max(0, wl.start - prefixLen));
-        const mappedEnd = Math.max(mappedStart, Math.min(clauseEnd, clauseStart + Math.max(0, wl.end - prefixLen)));
-        lines.push({
-          text: wl.text,
-          sourceStart: mappedStart,
-          sourceEnd: mappedEnd,
-          clauseIds: [clause.clauseId],
-        });
-      } else {
-        lines.push({
-          text: wl.text,
-          sourceStart: null,
-          sourceEnd: null,
-          clauseIds: [clause.clauseId],
-        });
-      }
-    }
-  }
-  return lines;
+  return wrapTextWithOffsets(fullDisplayText, workColMaxWidthPt, fontPt, false).map((wl) => {
+    const mappedStart = bodyLen > 0 ? Math.max(0, Math.min(bodyLen, wl.start - prefixLen)) : null;
+    const mappedEnd =
+      mappedStart !== null ? Math.max(mappedStart, Math.min(bodyLen, wl.end - prefixLen)) : null;
+    return {
+      text: wl.text,
+      sourceStart: mappedStart,
+      sourceEnd: mappedEnd,
+      clauseIds: singleClauseIds,
+    };
+  });
 }
 
 function splitGroundableDirections(effortDirections: string, suggestions: string): string[] {
@@ -760,7 +662,7 @@ function splitGroundableDirections(effortDirections: string, suggestions: string
     }
   }
   if (items.length === 0) {
-    return ['持续围绕年度重点任务提升技术深度与交付质量。'];
+    return [];
   }
   return items.slice(0, 3);
 }
@@ -1127,7 +1029,7 @@ function buildOverviewSlides(
   };
   slide.tables.push(overviewTable);
 
-  // 下方 1pt 蓝色细框列出标志性成果（自动容量评估与续页）
+  // 下方 1pt 蓝色细框仅在存在真实标志性成果时输出，严禁输出空白占位句
   const flagshipParts: string[] = [];
   if (doc.flagshipSupportAchievements.trim()) {
     flagshipParts.push(`支撑类成果：${doc.flagshipSupportAchievements.trim()}`);
@@ -1136,7 +1038,8 @@ function buildOverviewSlides(
     flagshipParts.push(`技术类成果：${doc.flagshipTechAchievements.trim()}`);
   }
   if (flagshipParts.length === 0) {
-    flagshipParts.push('标志性成果：待补充核定支撑类与技术类代表成果。');
+    slides.push(slide);
+    return slides;
   }
   const flagshipText = flagshipParts.join('\n');
 
@@ -1277,31 +1180,15 @@ function buildBusinessSlidesForCategory(params: {
   } = params;
 
   const activeSegs = getCategoryActiveSegments(cat);
-  const effectiveSegs: FinalizedSegmentSnapshot[] =
-    activeSegs.length > 0
-      ? activeSegs
-      : [
-          {
-            segmentId: `cat${cat.categoryId}:adjustment-fallback`,
-            categoryId: cat.categoryId,
-            role: 'category_adjustment',
-            spanSignature: `cat${cat.categoryId}:adj`,
-            titlePrefix: '未列项调整工时',
-            resolvedBodyText: '',
-            renderedFullText: '未列项调整工时',
-            isCustomOverridden: false,
-            reconciledCentiDays: cat.nonProjectAdjustmentCentiDays || cat.reconciledCentiDays,
-            activeMonths: [],
-            clauses: [],
-            sourceSpanIds: [],
-          },
-        ];
+  if (activeSegs.length === 0) {
+    return [];
+  }
+  const effectiveSegs: FinalizedSegmentSnapshot[] = activeSegs;
 
-  const conclusionText = `${cat.categoryName}：核定工时 ${formatCentiDays(cat.reconciledCentiDays)} 天，有效事项 ${cat.validItemCount} 项${
-    cat.nonProjectAdjustmentCentiDays > 0
-      ? `（含调整 ${formatCentiDays(cat.nonProjectAdjustmentCentiDays)} 天）`
-      : ''
-  }。`;
+  const conclusionText =
+    cat.reconciledCentiDays > 0
+      ? `${cat.categoryName}：核定工时 ${formatCentiDays(cat.reconciledCentiDays)} 天，共 ${effectiveSegs.length} 条记录。`
+      : `${cat.categoryName}：共 ${effectiveSegs.length} 条记录。`;
 
   let conclusionFontPt = 22;
   let conclusionLines = wrapTextToLines(conclusionText, CONTENT_WIDTH_IN * PT_PER_IN, conclusionFontPt, true);
@@ -1321,8 +1208,8 @@ function buildBusinessSlidesForCategory(params: {
   const borderPt = BUSINESS_TABLE_BORDER_PT;
 
   const makeHeaderRow = (slideId: string): SlideTableRowSpec => {
-    const headerTexts = ['项目', '主要推进工作', '阶段状态', '核定工时'];
-    const headerAligns: Array<'left' | 'center'> = ['left', 'left', 'center', 'center'];
+    const headerTexts = ['序号', '工作内容'];
+    const headerAligns: Array<'left' | 'center'> = ['center', 'left'];
     const cells = headerTexts.map((txt, idx) =>
       makeCell({
         text: txt,
@@ -1349,30 +1236,6 @@ function buildBusinessSlidesForCategory(params: {
   const workMaxWidthPt = colWidths[1] * PT_PER_IN - 2 * padX * PT_PER_IN - borderPt;
   const bodyLineHeightPt = bodyFontPt * BUSINESS_TABLE_LINE_HEIGHT_FACTOR;
   const rowChromePt = 2 * padY * PT_PER_IN + borderPt;
-
-  // 左下亮点框文本（自动在 18 -> 16 -> 14pt 之间调整以防溢出）
-  const highlightRaw = buildCategoryHighlightText(cat, effectiveSegs, flagshipIds);
-  const hlInnerWidthPt = (BUSINESS_HIGHLIGHT_BOX.wIn - 2 * HIGHLIGHT_PAD_X_IN) * PT_PER_IN;
-  const hlMaxLinesFor = (fontPt: number) =>
-    Math.max(1, Math.floor((BUSINESS_HIGHLIGHT_BOX.hIn * PT_PER_IN - 2 * HIGHLIGHT_PAD_Y_IN * PT_PER_IN) / (fontPt * 1.25)));
-
-  let hlFontPt = 18;
-  let hlLines = wrapTextToLines(highlightRaw, hlInnerWidthPt, hlFontPt, false);
-  if (hlLines.length > hlMaxLinesFor(18)) {
-    hlFontPt = 16;
-    hlLines = wrapTextToLines(highlightRaw, hlInnerWidthPt, hlFontPt, false);
-  }
-  if (hlLines.length > hlMaxLinesFor(16)) {
-    hlFontPt = 14;
-    hlLines = wrapTextToLines(highlightRaw, hlInnerWidthPt, hlFontPt, false);
-  }
-  const hlCap = hlMaxLinesFor(hlFontPt);
-  if (hlLines.length > hlCap) {
-    hlLines = hlLines.slice(0, hlCap);
-    capacityWarnings.push(
-      `分类“${cat.fullLabel}”左下亮点框摘要超出 14pt 容量上限，已保留前 ${hlCap} 行（完整正文均在表格中无损呈现）。`,
-    );
-  }
 
   const categorySlides: SlideSpec[] = [];
   let currentSlide: SlideSpec | null = null;
@@ -1418,25 +1281,6 @@ function buildBusinessSlidesForCategory(params: {
       }),
     );
 
-    slide.textBlocks.push(
-      makeTextBlock({
-        blockId: `${slideId}:highlight`,
-        role: 'highlight',
-        text: hlLines.join('\n'),
-        lines: hlLines,
-        rect: { ...BUSINESS_HIGHLIGHT_BOX },
-        fontPt: hlFontPt,
-        lineHeightFactor: 1.25,
-        colorHex: PPT_BRAND_COLORS.navy,
-        fillHex: PPT_BRAND_COLORS.surfaceAlt,
-        borderHex: PPT_BRAND_COLORS.skyLine,
-        borderPt: 1,
-        padXIn: HIGHLIGHT_PAD_X_IN,
-        align: 'left',
-        valign: 'middle',
-      }),
-    );
-
     currentSlide = slide;
     currentHeaderRow = headerRow;
     currentDataRows = [];
@@ -1466,29 +1310,17 @@ function buildBusinessSlidesForCategory(params: {
 
   openNewSlide();
 
-  for (const seg of effectiveSegs) {
-    if (!seg.segmentId.endsWith(':adjustment-fallback')) {
-      includedSegmentIds.push(seg.segmentId);
-    }
+  for (let segIdx = 0; segIdx < effectiveSegs.length; segIdx += 1) {
+    const seg = effectiveSegs[segIdx];
+    includedSegmentIds.push(seg.segmentId);
 
-    const rawTitle = getSegmentTitle(seg);
-    const phaseText = getSegmentPhaseText(seg);
-    const hoursText = `${formatCentiDays(seg.reconciledCentiDays)}天`;
-
-    // 根据详述版/简报版选择分句与工作行
-    let workLines: DisplaySourceLine[];
-    if (density === 'briefing') {
-      const selected = selectBriefingClauses(seg, flagshipIds);
-      if (!seg.segmentId.endsWith(':adjustment-fallback')) {
-        selectedClauseIdsBySegment[seg.segmentId] = selected.map((c) => c.clauseId);
-      }
-      workLines = buildDisplayLinesForBriefing(seg, selected, workMaxWidthPt, bodyFontPt);
-    } else {
-      if (!seg.segmentId.endsWith(':adjustment-fallback')) {
-        selectedClauseIdsBySegment[seg.segmentId] = seg.clauses.map((c) => c.clauseId);
-      }
-      workLines = buildDisplayLinesForComprehensive(seg, workMaxWidthPt, bodyFontPt);
-    }
+    const rawTitle = String(segIdx + 1);
+    selectedClauseIdsBySegment[seg.segmentId] = seg.clauses.map((c) => c.clauseId);
+    const workLines: DisplaySourceLine[] = buildDisplayLinesForComprehensive(
+      seg,
+      workMaxWidthPt,
+      bodyFontPt,
+    );
 
     const titleFullLines = wrapTextToLines(rawTitle, titleMaxWidthPt, bodyFontPt, true);
     const contTag = '（续）';
@@ -1532,7 +1364,7 @@ function buildBusinessSlidesForCategory(params: {
             bold: true,
             colorHex: PPT_BRAND_COLORS.navy,
             fillHex: rowFill,
-            align: 'left',
+            align: 'center',
             valign: 'top',
             sourceSegmentId: seg.segmentId,
             isContinuation: !isFirstRowOfSeg,
@@ -1552,36 +1384,6 @@ function buildBusinessSlidesForCategory(params: {
             sourceSegmentId: seg.segmentId,
             sourceClauseIds: rowClauseIds,
             sourceRange: rowSourceRange ?? undefined,
-            isContinuation: !isFirstRowOfSeg,
-          }),
-          makeCell({
-            text: phaseText,
-            colWidthIn: colWidths[2],
-            padXIn: padX,
-            borderPt,
-            fontPt: 13,
-            lineHeightFactor: BUSINESS_TABLE_LINE_HEIGHT_FACTOR,
-            colorHex: PPT_BRAND_COLORS.muted,
-            fillHex: rowFill,
-            align: 'center',
-            valign: 'middle',
-            sourceSegmentId: seg.segmentId,
-            isContinuation: !isFirstRowOfSeg,
-          }),
-          makeCell({
-            text: isFirstRowOfSeg ? hoursText : '—',
-            lines: [isFirstRowOfSeg ? hoursText : '—'],
-            colWidthIn: colWidths[3],
-            padXIn: padX,
-            borderPt,
-            fontPt: 13,
-            lineHeightFactor: BUSINESS_TABLE_LINE_HEIGHT_FACTOR,
-            bold: isFirstRowOfSeg,
-            colorHex: isFirstRowOfSeg ? PPT_BRAND_COLORS.navy : PPT_BRAND_COLORS.subtle,
-            fillHex: rowFill,
-            align: 'center',
-            valign: 'middle',
-            sourceSegmentId: seg.segmentId,
             isContinuation: !isFirstRowOfSeg,
           }),
         ];
@@ -1683,7 +1485,7 @@ function buildBusinessSlidesForCategory(params: {
           bold: true,
           colorHex: PPT_BRAND_COLORS.navy,
           fillHex: PPT_BRAND_COLORS.surface,
-          align: 'left',
+          align: 'center',
           valign: 'top',
           sourceSegmentId: seg.segmentId,
           isContinuation: !isFirstRowOfSeg,
@@ -1703,36 +1505,6 @@ function buildBusinessSlidesForCategory(params: {
           sourceSegmentId: seg.segmentId,
           sourceClauseIds: rowClauseIds,
           sourceRange: rowSourceRange ?? undefined,
-          isContinuation: !isFirstRowOfSeg,
-        }),
-        makeCell({
-          text: phaseText,
-          colWidthIn: colWidths[2],
-          padXIn: padX,
-          borderPt,
-          fontPt: 13,
-          lineHeightFactor: BUSINESS_TABLE_LINE_HEIGHT_FACTOR,
-          colorHex: PPT_BRAND_COLORS.muted,
-          fillHex: PPT_BRAND_COLORS.surface,
-          align: 'center',
-          valign: 'middle',
-          sourceSegmentId: seg.segmentId,
-          isContinuation: !isFirstRowOfSeg,
-        }),
-        makeCell({
-          text: isFirstRowOfSeg ? hoursText : '—',
-          lines: [isFirstRowOfSeg ? hoursText : '—'],
-          colWidthIn: colWidths[3],
-          padXIn: padX,
-          borderPt,
-          fontPt: 13,
-          lineHeightFactor: BUSINESS_TABLE_LINE_HEIGHT_FACTOR,
-          bold: isFirstRowOfSeg,
-          colorHex: isFirstRowOfSeg ? PPT_BRAND_COLORS.navy : PPT_BRAND_COLORS.subtle,
-          fillHex: PPT_BRAND_COLORS.surface,
-          align: 'center',
-          valign: 'middle',
-          sourceSegmentId: seg.segmentId,
           isContinuation: !isFirstRowOfSeg,
         }),
       ];
@@ -1796,11 +1568,14 @@ function computeRangeFromDisplayLines(
 
 function buildSummarySlides(
   doc: FinalizedDocument,
-  motto: NextYearMotto,
+  motto: NextYearMotto | '',
   capacityWarnings: string[],
 ): SlideSpec[] {
-  const evalText = doc.selfEvaluation.trim() || '全年按计划稳步推进各项工作，保质保量完成阶段目标。';
+  const evalText = doc.selfEvaluation.trim();
   const directions = splitGroundableDirections(doc.effortDirections, doc.suggestions);
+  if (!evalText && directions.length === 0) {
+    return [];
+  }
   const dirText = directions.map((d, i) => `${i + 1}）${d}`).join('\n');
 
   const slide: SlideSpec = {
@@ -1945,21 +1720,23 @@ function buildSummarySlides(
   }
 
   const lastSlide = slides[slides.length - 1];
-  lastSlide.textBlocks.push(
-    makeTextBlock({
-      blockId: 'summary:motto',
-      role: 'motto',
-      text: motto,
-      lines: wrapTextToLines(motto, CONTENT_WIDTH_IN * PT_PER_IN, 26, true),
-      rect: { xIn: MARGIN_X_IN, yIn: mottoYIn, wIn: CONTENT_WIDTH_IN, hIn: 0.62 },
-      fontPt: 26,
-      lineHeightFactor: 1.2,
-      bold: true,
-      colorHex: PPT_BRAND_COLORS.focalRed,
-      align: 'center',
-      valign: 'middle',
-    }),
-  );
+  if (motto.trim().length > 0) {
+    lastSlide.textBlocks.push(
+      makeTextBlock({
+        blockId: 'summary:motto',
+        role: 'motto',
+        text: motto,
+        lines: wrapTextToLines(motto, CONTENT_WIDTH_IN * PT_PER_IN, 26, true),
+        rect: { xIn: MARGIN_X_IN, yIn: mottoYIn, wIn: CONTENT_WIDTH_IN, hIn: 0.62 },
+        fontPt: 26,
+        lineHeightFactor: 1.2,
+        bold: true,
+        colorHex: PPT_BRAND_COLORS.focalRed,
+        align: 'center',
+        valign: 'middle',
+      }),
+    );
+  }
 
   return slides;
 }
@@ -2072,13 +1849,13 @@ export function buildSlideDeckFromDocument(
   finalized: FinalizedDocument,
   options?: {
     pptDensity?: PptDensityOption;
-    nextYearMotto?: NextYearMotto;
+    nextYearMotto?: NextYearMotto | '';
     optionsRevision?: number;
   },
 ): SlideDeckCompiled {
-  const density: PptDensityOption = options?.pptDensity ?? 'comprehensive';
-  const nextYearMotto: NextYearMotto =
-    options?.nextYearMotto ?? (finalized.nextYearMotto || DEFAULT_NEXT_YEAR_MOTTO);
+  const density: PptDensityOption = 'comprehensive';
+  const nextYearMotto: NextYearMotto | '' =
+    options?.nextYearMotto ?? finalized.nextYearMotto ?? '';
   const optionsRevision = options?.optionsRevision ?? 0;
 
   const capacityWarnings: string[] = [];
@@ -2103,8 +1880,7 @@ export function buildSlideDeckFromDocument(
       skippedZeroCategoryIds.push(cat.categoryId);
       continue;
     }
-    includedCategoryIds.push(cat.categoryId);
-    const sectionCode = String(includedCategoryIds.length).padStart(2, '0');
+    const sectionCode = String(businessSlidesByCategory.length + 1).padStart(2, '0');
     const slides = buildBusinessSlidesForCategory({
       cat,
       sectionCode,
@@ -2114,6 +1890,11 @@ export function buildSlideDeckFromDocument(
       includedSegmentIds,
       capacityWarnings,
     });
+    if (slides.length === 0) {
+      skippedZeroCategoryIds.push(cat.categoryId);
+      continue;
+    }
+    includedCategoryIds.push(cat.categoryId);
     businessSlidesByCategory.push({
       categoryId: cat.categoryId,
       label: cat.fullLabel,
@@ -2124,8 +1905,8 @@ export function buildSlideDeckFromDocument(
 
   const summarySlides = buildSummarySlides(finalized, nextYearMotto, capacityWarnings);
 
-  // 先确定目录页数，再回填全部页码与目录跳转引用
-  const totalTocEntries = 1 + businessSlidesByCategory.length + 1;
+  // 先确定目录页数，再回填全部页码与目录跳转引用（省略空白 summary 页及「末」目录项）
+  const totalTocEntries = 1 + businessSlidesByCategory.length + (summarySlides.length > 0 ? 1 : 0);
   const tocPageCount = Math.max(1, Math.ceil(totalTocEntries / 10));
 
   let cursor = 1 + tocPageCount + 1; // cover (1) + toc (tocPageCount)
@@ -2148,12 +1929,14 @@ export function buildSlideDeckFromDocument(
     cursor += group.slides.length;
   }
 
-  const summaryStartPage = cursor;
-  tocEntries.push({
-    code: '末',
-    label: '总结评价与来年展望',
-    targetSlideNumber: summaryStartPage,
-  });
+  if (summarySlides.length > 0) {
+    const summaryStartPage = cursor;
+    tocEntries.push({
+      code: '末',
+      label: '总结评价与来年展望',
+      targetSlideNumber: summaryStartPage,
+    });
+  }
 
   const tocSlides = buildTocSlides(tocEntries);
   const allSlides: SlideSpec[] = [
@@ -2173,16 +1956,13 @@ export function buildSlideDeckFromDocument(
     appendFooterAndPageNumber(slide, footerText, slide.pageType === 'cover');
   }
 
-  const summaryNote =
-    density === 'briefing'
-      ? `简报版：按定稿顺序选取完整分句要点，完整保留手改段落、标志性成果与核定数字（共涵盖 ${includedCategoryIds.length} 类、${includedSegmentIds.length} 项记录）。`
-      : `详述版：按定稿顺序完整纳入全部非空业务正文，不按固定字数截尾（共涵盖 ${includedCategoryIds.length} 类、${includedSegmentIds.length} 项记录）。`;
+  const summaryNote = `完整版：按原始顺序无损纳入全部非空业务记录，自动续页（共涵盖 ${includedCategoryIds.length} 类、${includedSegmentIds.length} 条记录）。`;
 
   return {
     documentRevision: finalized.documentRevision,
     optionsRevision,
     density,
-    nextYearMotto,
+    nextYearMotto: (nextYearMotto || DEFAULT_NEXT_YEAR_MOTTO) as NextYearMotto,
     widthEmu: SLIDE_WIDTH_EMU,
     heightEmu: SLIDE_HEIGHT_EMU,
     widthPt: SLIDE_WIDTH_PT,
@@ -2193,7 +1973,7 @@ export function buildSlideDeckFromDocument(
     slides: allSlides,
     scope: {
       density,
-      nextYearMotto,
+      nextYearMotto: (nextYearMotto || DEFAULT_NEXT_YEAR_MOTTO) as NextYearMotto,
       includedCategoryIds,
       skippedZeroCategoryIds,
       includedSegmentIds,

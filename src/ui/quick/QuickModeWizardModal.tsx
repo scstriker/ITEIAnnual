@@ -66,8 +66,7 @@ export const PPT_DENSITY_OPTIONS: ReadonlyArray<{
   label: string;
   description: string;
 }> = [
-  { value: 'comprehensive', label: '详述版', description: '完整覆盖全部入选业务正文，必要时自动续页' },
-  { value: 'briefing', label: '简报版', description: '按定稿顺序选取核心要点与核定数字' },
+  { value: 'comprehensive', label: '完整版', description: '完整覆盖全部入选业务正文，必要时自动续页' },
 ];
 
 export const SELF_EVAL_TAG_OPTIONS: ReadonlyArray<{
