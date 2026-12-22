@@ -487,11 +487,19 @@ export function App(props: AppProps = {}): JSX.Element {
         const existingConflictHashes = new Set(conflictQueueRef.current.map((c) => c.incomingReport.fileHash).filter(Boolean));
         if (res.isolatedFiles.length > 0) setIsolatedFiles((p) => [...p, ...res.isolatedFiles]);
         if (res.acceptedReports.length > 0) {
+          const liveIdentity = workspaceIdentityRef.current;
+          const remoteAdvanced = Boolean(
+            liveIdentity
+            && lastSyncedUploadRevRef.current?.identity === liveIdentity
+            && activePartitionRef.current.state.revision > lastSyncedUploadRevRef.current.revision,
+          );
           const remoteReports = activePartitionRef.current.state.bundle?.reports ?? [];
           const baseMap = new Map<number, MonthlyReportParsed>();
           for (const r of remoteReports) baseMap.set(r.month, r);
-          for (const r of pendingReportsRef.current) {
-            if (!baseMap.has(r.month)) baseMap.set(r.month, r);
+          if (!remoteAdvanced) {
+            for (const r of pendingReportsRef.current) {
+              if (!baseMap.has(r.month)) baseMap.set(r.month, r);
+            }
           }
           let didAddAccepted = false;
           for (const r of res.acceptedReports) {
@@ -649,7 +657,7 @@ export function App(props: AppProps = {}): JSX.Element {
         }
       }
     } catch (err) {
-      if (!fence || fence.isValid()) setActionError(ensureErrorText(err instanceof Error ? err.message : String(err)));
+      if (!fence ? preFlushFence.isValid() : fence.isValid()) setActionError(ensureErrorText(err instanceof Error ? err.message : String(err)));
     } finally { setBusyExport(null); }
   }, [accountScope, activeBundle, activeYearKey, captureFence, effectiveMeta, pptOpts, quickSel, selectedYear, session]);
 

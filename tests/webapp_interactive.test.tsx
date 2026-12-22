@@ -837,6 +837,108 @@ describe('Interactive Dual-Mode Workbench Flows (§7.2 Migrated Regressions)', (
     }
   });
 
+  it('[P1-3 Batch 4 Fix] does not resurrect a month deleted by another tab while local upload is mid-parse', async () => {
+    installInMemoryIdbV2();
+    const restoreBc = installHubBroadcastChannel();
+    try {
+      const f1 = await makeCustomWorkbookFile({
+        filename: '2026年1月_林远航.xlsx',
+        periodHeader: '2026年1月工作考评表',
+        employeeName: '林远航',
+        entries: { 1: { content: '【项目甲】一月工作 - 10', days: 10 } },
+      });
+      const f2 = await makeCustomWorkbookFile({
+        filename: '2026年2月_林远航.xlsx',
+        periodHeader: '2026年2月工作考评表',
+        employeeName: '林远航',
+        entries: { 1: { content: '【项目甲】二月工作 - 12', days: 12 } },
+      });
+      const f3 = await makeCustomWorkbookFile({
+        filename: '2026年3月_林远航.xlsx',
+        periodHeader: '2026年3月工作考评表',
+        employeeName: '林远航',
+        entries: { 1: { content: '【项目甲】三月工作 - 8', days: 8 } },
+      });
+      const f1Buf = new Uint8Array(await f1.arrayBuffer());
+
+      const { container } = render(<App />);
+      await waitFor(() => expect(screen.getByRole('button', { name: /高级模式/ })).toBeTruthy());
+      const batchInput = container.querySelector('input[type="file"][multiple]') as HTMLInputElement;
+
+      // 1. Tab A uploads M1 and M2 (rev 1 -> 2)
+      fireEvent.change(batchInput, { target: { files: [f1] } });
+      await waitFor(() => expect(screen.getByText(/已传 1 个月，共 10 天/)).toBeTruthy());
+      fireEvent.change(batchInput, { target: { files: [f2] } });
+      await waitFor(() => expect(screen.getByText(/已传 2 个月，共 22 天/)).toBeTruthy());
+
+      // 2. Intercept inspectMonthlyUploadBatch so M3 hangs mid-parse
+      const realInspect = ingestMod.inspectMonthlyUploadBatch;
+      let releaseMidParse!: () => void;
+      const midParseStarted = new Promise<void>((resolve) => {
+        vi.spyOn(ingestMod, 'inspectMonthlyUploadBatch').mockImplementationOnce(async (inputs, opts) => {
+          const out = await realInspect(inputs, opts);
+          resolve();
+          await new Promise<void>((r) => { releaseMidParse = r; });
+          return out;
+        });
+      });
+
+      fireEvent.change(batchInput, { target: { files: [f3] } });
+      await midParseStarted;
+
+      // 3. While M3 is mid-parse, Tab B deletes M2 (commits rev 3 with [M1] only) and broadcasts PARTITION_UPDATED(rev 3)
+      const inspOnly1 = await realInspect([{ filename: f1.name, buffer: f1Buf }], { selectedYear: 2026 });
+      const bundleOnly1 = assembleIngestionBundleFromReports(inspOnly1.acceptedReports, { targetYear: 2026 });
+      const rev3 = await commitYearPartitionCas({
+        accountScope: 'local-offline',
+        yearKey: 'year:2026',
+        expectedSessionEpoch: 0,
+        expectedRevision: 2,
+        sourcesPatch: {
+          sourceEmployeeName: '林远航',
+          filesByMonth: {
+            1: {
+              month: 1, filename: f1.name, buffer: f1Buf,
+              fileHash: computeBufferContentHash(f1Buf), confirmedMonth: 1,
+              monthSource: 'sheet_period', sourceEmployeeName: '林远航', sourceYear: 2026,
+            },
+          },
+        },
+        statePatch: { employeeName: '林远航', bundle: bundleOnly1 },
+      });
+      expect(rev3.ok).toBe(true);
+      if (!rev3.ok) throw new Error('expected rev 3');
+
+      const peerBc = new BroadcastChannel('itei_annual_account_sync_v1');
+      peerBc.postMessage({
+        type: 'PARTITION_UPDATED',
+        accountScope: 'local-offline',
+        dbInstanceId: rev3.dbInstanceId,
+        yearKey: 'year:2026',
+        sessionEpoch: 0,
+        revision: rev3.stateRecord.revision,
+        documentRevision: rev3.stateRecord.documentRevision,
+        optionsRevision: rev3.stateRecord.optionsRevision,
+        senderId: 'peer_tab_b_del',
+      } satisfies AccountSyncEvent);
+      peerBc.close();
+      await new Promise((r) => setTimeout(r, 30));
+
+      // 4. Release M3 parse -> MUST commit [M1, M3] (18 days), MUST NOT resurrect deleted M2!
+      releaseMidParse();
+
+      await waitFor(() => expect(screen.getByText(/已传 2 个月，共 18 天/)).toBeTruthy());
+      const afterMerge = await loadYearPartitionV2('local-offline', 'year:2026');
+      expect(afterMerge.status).toBe('ok');
+      if (afterMerge.status === 'ok') {
+        expect(Object.keys(afterMerge.partition?.sources?.filesByMonth ?? {}).sort()).toEqual(['1', '3']);
+        expect(afterMerge.partition?.state.bundle?.reports.map((r) => r.month).sort((a, b) => a - b)).toEqual([1, 3]);
+      }
+    } finally {
+      restoreBc();
+    }
+  });
+
   it('[S01/U02 / §7.2] runs full <App /> quick mode 5-step lock with real IDB v2, Esc collapse -> resume -> finalize read-only QuickResultView', async () => {
     installInMemoryIdbV2();
     const fileMar = await makeCustomWorkbookFile({
