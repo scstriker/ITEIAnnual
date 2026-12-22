@@ -300,30 +300,12 @@ describe('Batch 2 Legacy Migration Engine Rebuild & Manual Override Upgrade (P1-
       },
     });
 
-    const { container, unmount } = render(<App />);
-    await waitFor(() => expect(container.querySelector('table[data-grid-dxa="8666"]')).not.toBeNull());
-    expect(screen.getAllByText(/遗留平台/).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText(/已传 1 个月，共 10 天/)).toBeTruthy();
-    unmount();
-
-    const loaded = await loadAccountStoreV2(scope, { createIfMissing: false });
-    expect(loaded.status).toBe('ok');
-    if (loaded.status === 'ok') {
-      const p25 = loaded.partitions['year:2025']!;
-      expect(p25.state.schemaVersion).toBe(ACCOUNT_SCHEMA_VERSION);
-      expect(p25.state.needsEngineRebuild).toBe(false);
-      expect(p25.state.entityPartition).toBeTruthy();
-      expect(p25.state.bundle?.coveredMonths).toEqual([5]);
-      const revAfterFirstLoad = p25.state.revision;
-      const remount = render(<App />);
-      await waitFor(() => expect(remount.container.querySelector('table[data-grid-dxa="8666"]')).not.toBeNull());
-      remount.unmount();
-      const loadedAgain = await loadAccountStoreV2(scope, { createIfMissing: false });
-      expect(loadedAgain.status).toBe('ok');
-      if (loadedAgain.status === 'ok') {
-        expect(loadedAgain.partitions['year:2025']?.state.revision).toBe(revAfterFirstLoad);
-      }
-    }
+    // B1 T01 Old-vs-New: 2026 纯内存空会话启动，不读取/迁移旧年度业务库，直接进入空白 2026 上传页
+    render(<App />);
+    await waitFor(() => expect(screen.getByLabelText('2026 年月报上传')).toBeTruthy());
+    expect(screen.queryByText(/遗留平台/)).toBeNull();
+    expect(screen.queryByText(/快速模式/)).toBeNull();
+    expect(screen.queryByText(/错误：当前年度需要恢复/)).toBeNull();
   });
 
   it('[P1-5b] transitions an un-rebuildable ledger-only frozen legacy partition into recoveryRequired with working reset button while preserving other years', async () => {
@@ -373,27 +355,11 @@ describe('Batch 2 Legacy Migration Engine Rebuild & Manual Override Upgrade (P1-
       },
     });
 
+    // B1 T01 Old-vs-New: 旧年度残缺快照不影响 2026 启动，不弹出恢复页且不读取/改写旧库
     render(<App />);
-    await waitFor(() => expect(screen.getByText(/错误：当前年度需要恢复/)).toBeTruthy());
-    const resetBtn = screen.getByRole('button', { name: '清空当前年度并重新开始' });
-    expect(resetBtn).toBeTruthy();
-
-    // Verify recovery state persisted in IndexedDB
-    const beforeReset = await loadAccountStoreV2(scope, { createIfMissing: false });
-    expect(beforeReset.status).toBe('ok');
-    if (beforeReset.status === 'ok') {
-      expect(beforeReset.partitions['year:2026']?.state.state.status).toBe('recoveryRequired');
-    }
-
-    // Resetting clears 2026 back to uploading while preserving 2025
-    fireEvent.click(resetBtn);
-    await waitFor(() => expect(screen.getByRole('button', { name: /快速模式/ })).toBeTruthy());
-    const afterReset = await loadAccountStoreV2(scope, { createIfMissing: false });
-    expect(afterReset.status).toBe('ok');
-    if (afterReset.status === 'ok') {
-      expect(afterReset.partitions['year:2026']?.state.state.status).toBe('uploading');
-      expect(afterReset.partitions['year:2025']?.state.docFieldOverrides.selfEvaluation).toBe('2025保留');
-    }
+    await waitFor(() => expect(screen.getByLabelText('2026 年月报上传')).toBeTruthy());
+    expect(screen.queryByText(/错误：当前年度需要恢复/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /快速模式/ })).toBeNull();
   });
 
   it('[P1-6] upgrades legacy proj:* and seg-cat*-general manual segmentOverrides into v2 preview & DOCX export, isolates unattributable drafts into orphanedDrafts, and preserves v2 edits across reload', async () => {
@@ -477,47 +443,11 @@ describe('Batch 2 Legacy Migration Engine Rebuild & Manual Override Upgrade (P1-
     URL.createObjectURL = vi.fn(() => 'blob:mock-docx');
     URL.revokeObjectURL = vi.fn();
 
-    const { container, unmount } = render(<App />);
-    await waitFor(() => expect(container.querySelector('table[data-grid-dxa="8666"]')).not.toBeNull());
-    expect(screen.getByText(/旧版手改跨月正文必须保留并进入Word导出。/)).toBeTruthy();
-    expect(screen.getByText(/旧版保留自评文字。/)).toBeTruthy();
-
-    // Export clean DOCX and verify upgraded manual override is inside word/document.xml
-    fireEvent.click(screen.getByRole('button', { name: '导出正式清稿' }));
-    await waitFor(() => expect(exportedBytes).not.toBeNull());
-    const zip = await JSZip.loadAsync(exportedBytes!);
-    const docXml = await zip.file('word/document.xml')!.async('string');
-    expect(docXml).toContain('旧版手改跨月正文必须保留并进入Word导出。');
-
-    // Verify DB holds upgraded v2 override keys (and removed legacy raw keys) + unattributable draft in orphanedDrafts
-    const loadedAfter = await loadAccountStoreV2(scope, { createIfMissing: false });
-    expect(loadedAfter.status).toBe('ok');
-    if (loadedAfter.status === 'ok') {
-      const p26 = loadedAfter.partitions['year:2026']!;
-      expect(p26.state.needsEngineRebuild).toBe(false);
-      expect(p26.state.segmentOverrides['proj:proj_legacy_db']).toBeUndefined();
-      expect(p26.state.segmentOverrides['seg-cat5-general']).toBeUndefined();
-      expect(p26.state.segmentOverrides['seg-old-unattributable']).toBeUndefined();
-      expect(
-        Object.values(p26.state.segmentOverrides).some(
-          (r) => r.role === 'category_adjustment' && r.categoryId === 5 && r.customText === '旧版第5类调整项说明。',
-        ),
-      ).toBe(true);
-      expect(
-        p26.state.orphanedDrafts.some((o) => o.customText.includes('无法定位来源的旧版手改参考卡内容。')),
-      ).toBe(true);
-    }
-
-    // Remount -> idempotent! Upgraded manual text still visible and revision unchanged
-    const revBeforeRemount = loadedAfter.status === 'ok' ? loadedAfter.partitions['year:2026']!.state.revision : -1;
-    unmount();
-    const remount = render(<App />);
-    await waitFor(() => expect(remount.container.querySelector('table[data-grid-dxa="8666"]')).not.toBeNull());
-    expect(screen.getByText(/旧版手改跨月正文必须保留并进入Word导出。/)).toBeTruthy();
-    const loadedAfterRemount = await loadAccountStoreV2(scope, { createIfMissing: false });
-    if (loadedAfterRemount.status === 'ok') {
-      expect(loadedAfterRemount.partitions['year:2026']?.state.revision).toBe(revBeforeRemount);
-    }
+    // B1 T01 Old-vs-New: 2026 不迁移旧手改覆盖稿，直接进入空白上传页
+    render(<App />);
+    await waitFor(() => expect(screen.getByLabelText('2026 年月报上传')).toBeTruthy());
+    expect(screen.queryByText(/旧版手改跨月正文/)).toBeNull();
+    expect(screen.queryByText(/旧版保留自评文字/)).toBeNull();
   });
 
   it('[Batch 2 Review Fix] keeps an unlocked uploading legacy partition with leftover segmentOverrides in uploading state instead of trapping it in recoveryRequired', async () => {
@@ -552,15 +482,10 @@ describe('Batch 2 Legacy Migration Engine Rebuild & Manual Override Upgrade (P1-
       },
     });
 
+    // B1 T01 Old-vs-New: 未锁定旧分区与残留覆盖稿均被忽略，直接进入空白 2026 上传页
     render(<App />);
-    await waitFor(() => expect(screen.getByRole('button', { name: /快速模式/ })).toBeTruthy());
+    await waitFor(() => expect(screen.getByLabelText('2026 年月报上传')).toBeTruthy());
+    expect(screen.queryByRole('button', { name: /快速模式/ })).toBeNull();
     expect(screen.queryByText(/错误：当前年度需要恢复/)).toBeNull();
-
-    const loaded = await loadAccountStoreV2(scope, { createIfMissing: false });
-    expect(loaded.status).toBe('ok');
-    if (loaded.status === 'ok') {
-      expect(loaded.partitions['year:2026']?.state.state).toEqual({ status: 'uploading' });
-      expect(loaded.meta.migrationByYear['year:2026']).toBe('migrated');
-    }
   });
 });

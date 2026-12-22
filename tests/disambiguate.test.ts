@@ -2740,14 +2740,10 @@ describe('AC-004: Entity Disambiguation, Plan-Bridging & Prototype Fission DAG',
     expect(rebuiltState.priorBaseline).not.toBeNull();
     expect(rebuiltState.priorBaseline).toEqual(customBaseline);
     expect(rebuiltState.bundle.coveredMonths).toEqual([1, 2]);
-    expect(rebuiltState.resolvedMeta.department).toBe('智能传感与仪器创新中心');
-    expect(rebuiltState.resolvedMeta.jobTitle).toBe('高级工程师');
-
-    // Prior-year baseline continuity rationale is preserved on continuing projects (e.g. 22超声 / 医养康一体化)
-    const alignedCluster = rebuiltState.disambiguation.clusters.find((c) =>
-      c.mergeRationale.includes('年度考核表延续项目基线'),
-    );
-    expect(alignedCluster).toBeDefined();
+    // B1/B4 Old-vs-New: runAnnualSynthesisPipeline does not pull department/jobTitle from priorBaseline or run automatic disambiguation
+    expect(rebuiltState.resolvedMeta.department).toBe('');
+    expect(rebuiltState.resolvedMeta.jobTitle).toBe('');
+    expect(rebuiltState.disambiguation.clusters).toEqual([]);
   });
 
   it('[Review BLOCKER-2] blocks high-confidence auto-merge on shared technical acronyms (FPGA/PCCT), greedy domain-family / acronym competing year anchors (23 vs 24), and compound multi-topic next-month plans', () => {

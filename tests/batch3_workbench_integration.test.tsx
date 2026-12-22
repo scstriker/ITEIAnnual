@@ -841,8 +841,9 @@ describe('Batch 3 Pipeline & Session Persistence Integration (D02, D03, D04 & Hy
     ).toBe(true);
 
     // 4. Unattributable custom override is NEVER guessed by canonicalName onto '实验室门户升级', and IS preserved in orphanedDrafts!
+    // B4 T09 Old-vs-New: unmerged/untitled segment has titlePrefix === '', match via resolvedBodyText
     const cat6PortalSeg = rebuilt.finalizedDocument.categories[6].segments.find((s) =>
-      s.titlePrefix.includes('实验室门户升级'),
+      s.resolvedBodyText.includes('实验室门户升级'),
     )!;
     expect(cat6PortalSeg).toBeDefined();
     expect(cat6PortalSeg.isCustomOverridden).toBe(false);

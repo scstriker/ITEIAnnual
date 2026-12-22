@@ -828,9 +828,8 @@ describe('H02 End-to-End 1.25-Day Lossless Precision Across Matrix, Category, An
     expect(matrix.projectRows[0].monthlyCells[5].allocatedCentiDays).toBe(0);
     expect(formatDaysValue(matrix.totalAnnualDays)).toBe('1.25');
 
-    // 3. Synthesized document text & exported formal DOCX XML
-    expect(ledger.document.reportOverviewIntro).toContain('1.25');
-    expect(ledger.document.reportOverviewIntro).not.toContain('1.3');
+    // B4 T10 Old-vs-New: reportOverviewIntro stays '' unless explicitly overridden; 1.25 precision preserved in matrix, DOCX & PPTX
+    expect(ledger.document.reportOverviewIntro).toBe('');
     const docxBytes = await exportAnnualDocx(ledger, { trackChangesMode: false });
     const docxZip = await JSZip.loadAsync(docxBytes);
     const docXml = await docxZip.file('word/document.xml')!.async('string');
