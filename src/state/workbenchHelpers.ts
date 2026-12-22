@@ -231,8 +231,10 @@ export function computeNextFlagshipSelectionState(params: {
 
 export function getHighConfidenceQuickCandidateIds(
   disambiguation: DisambiguationResult | null | undefined,
+  rejectedCandidateIds?: ReadonlyArray<string>,
 ): string[] {
   const candidates = disambiguation?.mergeCandidates ?? [];
+  const rejectedSet = new Set(rejectedCandidateIds ?? []);
   const chosen: string[] = [];
   const blockedIds = new Set<string>();
   for (const cand of candidates) {
@@ -240,6 +242,7 @@ export function getHighConfidenceQuickCandidateIds(
       !cand.highConfidencePrecheck ||
       cand.isAmbiguousCompetingAnchor ||
       cand.conflictReasons.length > 0 ||
+      rejectedSet.has(cand.candidateId) ||
       blockedIds.has(cand.candidateId)
     ) {
       continue;

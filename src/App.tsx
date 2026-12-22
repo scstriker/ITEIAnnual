@@ -66,7 +66,7 @@ import { QuickModeWizardModal } from './ui/quick/QuickModeWizardModal';
 import { QuickResultView } from './ui/quick/QuickResultView';
 import { AdvancedPipelineHeader } from './ui/advanced/AdvancedPipelineHeader';
 import { ProjectReconcileMatrixView, type ManualMergeRequest } from './ui/advanced/ProjectReconcileMatrixView';
-import { WordFinalizeSplitView, type WordCoverEditableField, type WordEditableDocField } from './ui/advanced/WordFinalizeSplitView';
+import { WordFinalizeSplitView, type WordCoverEditableField, type WordEditableDocField, type WordExternalGuardAction } from './ui/advanced/WordFinalizeSplitView';
 import { PptDeliverableView } from './ui/advanced/PptDeliverableView';
 
 export { sanitizeSameOriginAuthPath };
@@ -111,6 +111,7 @@ export function App(props: AppProps = {}): JSX.Element {
   unassignedQueueRef.current = unassignedQueue;
   const conflictQueueRef = useRef<ConflictEntry[]>([]);
   conflictQueueRef.current = conflictQueue;
+  const wordGuardRef = useRef<((action: WordExternalGuardAction) => void) | null>(null);
   const workspaceIdentityRef = useRef<string | null>(null);
   const lastSyncedUploadRevRef = useRef<{ identity: string; revision: number } | null>(null);
   const pendingUploadCountRef = useRef(0);
@@ -303,12 +304,14 @@ export function App(props: AppProps = {}): JSX.Element {
     }
   }, [accountScope, activeBundle, activePartition.state, activeYearKey, documentRevision, effectiveMeta, quickSel, selectedYear, session.lockedTrackMode, sessionEpoch]);
 
-  // B7: 快速模式第 3 步首次进入时默认预勾选无歧义高置信项（用户确认前不改写 entityPartition）
+  // B7: 快速模式第 3 步首次进入时默认预勾选无歧义高置信项（排除已拒绝项，避免用户取消后返回第 3 步再次自动勾上）
   const activeQuickCandIds = useMemo(() => {
     if (quickPendingCandIds !== null) return quickPendingCandIds;
     if (!workbench) return [];
     const adopted = Object.keys(workbench.entityPartition.appliedCandidateSnapshots);
-    return adopted.length > 0 ? adopted : getHighConfidenceQuickCandidateIds(workbench.disambiguation);
+    return adopted.length > 0
+      ? adopted
+      : getHighConfidenceQuickCandidateIds(workbench.disambiguation, workbench.entityPartition.rejectedCandidateIds);
   }, [quickPendingCandIds, workbench]);
 
   const slideDeck = useMemo(() => {
@@ -584,36 +587,71 @@ export function App(props: AppProps = {}): JSX.Element {
     } finally { setIsLocking(false); }
   }, [activeBundle, activePartition.sources?.filesByMonth, conflictQueue.length, session, unassignedQueue.length]);
 
-  // B5/M1: 仅在需要 PPT/ZIP 时编译 SlideDeck；导出后检查 fence.isValid()；docx-clean 对齐 spinner
+  // B5/M1/P2-5: 导出前先等待待定修改落盘，按最新已提交状态重算文稿并捕获最新 fence，确保首导包含最新修改
   const runFencedExport = useCallback(async (kind: 'docx' | 'pptx' | 'zip') => {
-    if (!workbench) return;
-    const fence = captureFence({ requireDocumentRevision: true, requireOptionsRevision: kind !== 'docx' });
+    if (!activeBundle || !effectiveMeta) return;
+    const preFlushFence = captureFence();
     setBusyExport(kind === 'docx' ? 'docx-clean' : kind); setActionError(null);
+    let fence: CapturedSessionFence | null = null;
     try {
-      const names = buildSafeExportFilenames(workbench.finalizedDocument);
+      const flushRes = await session.flushPendingSave();
+      if (!preFlushFence.isValid()) return;
+      if (flushRes && !flushRes.ok) {
+        setActionError(ensureErrorText(flushRes.error ?? '待保存修改尚未完成提交，请重试。'));
+        return;
+      }
+      const liveStateRec = flushRes?.stateRecord ?? activePartitionRef.current.state;
+      const liveMeta = resolveEffectiveMeta(
+        activeBundle,
+        liveStateRec.meta,
+        selectedYear,
+        session.lockedTrackMode === 'quick' ? (liveStateRec.quickSelections?.jobTitleOverride ?? quickSel.jobTitleOverride) : undefined,
+      );
+      const liveWorkbench = computePartitionWorkbenchBundle({
+        accountScope: accountScope || 'local-offline',
+        yearKey: activeYearKey,
+        year: selectedYear,
+        sessionEpoch: liveStateRec.sessionEpoch,
+        bundle: activeBundle,
+        disambiguation: liveStateRec.disambiguation ?? liveStateRec.baseDisambiguation,
+        entityPartition: liveStateRec.entityPartition ?? null,
+        meta: liveMeta,
+        selectedOptions: liveStateRec.selectedOptions,
+        quickSelections: session.lockedTrackMode === 'quick' ? (liveStateRec.quickSelections ?? quickSel) : undefined,
+        docFieldOverrides: liveStateRec.docFieldOverrides,
+        segmentOverrides: liveStateRec.segmentOverrides,
+        documentRevision: liveStateRec.documentRevision,
+      });
+      const livePptOpts = liveStateRec.pptOptions ?? pptOpts;
+      fence = captureFence({ requireDocumentRevision: true, requireOptionsRevision: kind !== 'docx' });
+      const names = buildSafeExportFilenames(liveWorkbench.finalizedDocument);
       if (kind === 'docx') {
-        const bytes = await exportFinalizedDocx(workbench.finalizedDocument);
+        const bytes = await exportFinalizedDocx(liveWorkbench.finalizedDocument);
         const check = await session.verifyExportBeforeDownload(fence, 'docx');
         if (!check.ok) { if (fence.isValid()) setActionError(ensureErrorText(check.error)); return; }
         triggerBrowserDownload(bytes, names.docx, DOCX_MIME);
       } else {
-        const deck = slideDeck ?? buildSlideDeckFromDocument(workbench.finalizedDocument, { pptDensity: pptOpts.pptDensity, nextYearMotto: pptOpts.nextYearMotto, optionsRevision });
+        const deck = buildSlideDeckFromDocument(liveWorkbench.finalizedDocument, {
+          pptDensity: livePptOpts.pptDensity,
+          nextYearMotto: livePptOpts.nextYearMotto ?? DEFAULT_NEXT_YEAR_MOTTO,
+          optionsRevision: liveStateRec.optionsRevision,
+        });
         if (kind === 'pptx') {
           const bytes = await exportPptxFromSlideDeck(deck);
           const check = await session.verifyExportBeforeDownload(fence, 'pptx');
           if (!check.ok) { if (fence.isValid()) setActionError(ensureErrorText(check.error)); return; }
           triggerBrowserDownload(bytes, names.pptx, PPTX_MIME);
         } else {
-          const zip = await exportDeliverableBundleZip({ finalized: workbench.finalizedDocument, slideDeck: deck, docxFilename: names.docx, pptxFilename: names.pptx });
+          const zip = await exportDeliverableBundleZip({ finalized: liveWorkbench.finalizedDocument, slideDeck: deck, docxFilename: names.docx, pptxFilename: names.pptx });
           const check = await session.verifyExportBeforeDownload(fence, 'zip');
           if (!check.ok) { if (fence.isValid()) setActionError(ensureErrorText(check.error)); return; }
           triggerBrowserDownload(zip.zipBytes, names.zip, ZIP_MIME);
         }
       }
     } catch (err) {
-      if (fence.isValid()) setActionError(ensureErrorText(err instanceof Error ? err.message : String(err)));
+      if (!fence || fence.isValid()) setActionError(ensureErrorText(err instanceof Error ? err.message : String(err)));
     } finally { setBusyExport(null); }
-  }, [captureFence, optionsRevision, pptOpts, session, slideDeck, workbench]);
+  }, [accountScope, activeBundle, activeYearKey, captureFence, effectiveMeta, pptOpts, quickSel, selectedYear, session]);
 
   const execCommand = useCallback(async (cmd: Parameters<typeof session.commitYearCommand>[0], patch?: Parameters<typeof session.commitYearCommand>[1], opts?: Parameters<typeof session.commitYearCommand>[2]) => {
     const res = await session.commitYearCommand(cmd, patch, opts);
@@ -819,14 +857,59 @@ export function App(props: AppProps = {}): JSX.Element {
             isOpen={!collapsedLockedQuick} year={selectedYear} sourceEmployeeName={workbench.finalizedDocument.employeeName}
             step={yearState.step}
             onChangeStep={(s: QuickWizardStep) => {
-              if (yearState.step === 3 && s > 3 && activeQuickCandIds.length > 0) {
+              if (yearState.step === 3 && s > 3) {
                 let nextP = workbench.entityPartition;
+                const desiredSet = new Set(activeQuickCandIds);
+                for (const appliedId of Object.keys(nextP.appliedCandidateSnapshots)) {
+                  if (desiredSet.has(appliedId)) continue;
+                  const rev = revertAdoptedCandidate(nextP, appliedId, activeBundle ?? undefined);
+                  if (rev.ok) {
+                    nextP = rev.partition;
+                  } else {
+                    setQuickError(ensureErrorText('取消归拢候选失败，请重试。'));
+                    return;
+                  }
+                }
                 for (const cid of activeQuickCandIds) {
                   if (nextP.appliedCandidateSnapshots[cid]) continue;
                   const cand = mergeCandidates.find((c) => c.candidateId === cid);
-                  if (cand) { const r = adoptMergeCandidate(nextP, cand, { bundle: activeBundle ?? undefined }); if (r.ok) nextP = r.partition; }
+                  if (!cand) continue;
+                  const clearedP = nextP.rejectedCandidateIds.includes(cid)
+                    ? { ...nextP, rejectedCandidateIds: nextP.rejectedCandidateIds.filter((id) => id !== cid) }
+                    : nextP;
+                  const r = adoptMergeCandidate(clearedP, cand, { bundle: activeBundle ?? undefined });
+                  if (r.ok) {
+                    nextP = r.partition;
+                  } else {
+                    setQuickError(ensureErrorText(
+                      r.reason === 'hard_conflict'
+                        ? `存在身份硬冲突，无法归拢：${(r.details ?? []).join('；')}`
+                        : r.reason === 'ambiguous_competing_anchor'
+                          ? '存在互斥的竞争年份锚点，请只保留其中一项。'
+                          : '候选归拢失败，请核对后重试。',
+                    ));
+                    return;
+                  }
+                }
+                const uncheckedPrecheckIds = mergeCandidates
+                  .filter(
+                    (c) =>
+                      c.highConfidencePrecheck &&
+                      !c.isAmbiguousCompetingAnchor &&
+                      c.conflictReasons.length === 0 &&
+                      !desiredSet.has(c.candidateId) &&
+                      !nextP.rejectedCandidateIds.includes(c.candidateId),
+                  )
+                  .map((c) => c.candidateId);
+                if (uncheckedPrecheckIds.length > 0) {
+                  nextP = {
+                    ...nextP,
+                    rejectedCandidateIds: Array.from(new Set([...nextP.rejectedCandidateIds, ...uncheckedPrecheckIds])),
+                  };
                 }
                 if (nextP !== workbench.entityPartition) applyPartitionUpdate(nextP);
+                setQuickPendingCandIds(null);
+                setQuickError(null);
               }
               void execCommand({ type: 'QUICK_GO_TO_STEP', targetStep: s });
             }}
@@ -866,9 +949,22 @@ export function App(props: AppProps = {}): JSX.Element {
               coveredMonths={workbench.finalizedDocument.coveredMonths} missingMonths={workbench.finalizedDocument.missingMonths}
               totalAnnualCentiDays={workbench.finalizedDocument.totalAnnualCentiDays} year={selectedYear} employeeName={workbench.finalizedDocument.employeeName}
               canNavigateStep4={yearState.step === 4} canUndo={session.canUndo} canRedo={session.canRedo}
-              onSelectStep={(step: AdvancedPipelineStep) => void execCommand({ type: 'ADVANCED_GO_TO_STEP', targetStep: step })}
+              onSelectStep={(step: AdvancedPipelineStep) => {
+                if (yearState.step === 3 && step !== 3 && wordGuardRef.current) {
+                  if (step === 2) wordGuardRef.current({ kind: 'back_to_step2' });
+                  else if (step === 4) wordGuardRef.current({ kind: 'confirm_finalize_ppt' });
+                  return;
+                }
+                void execCommand({ type: 'ADVANCED_GO_TO_STEP', targetStep: step });
+              }}
               onUndo={() => void session.undo()} onRedo={() => void session.redo()} onRestartYear={async () => { await session.resetCurrentYear(); }}
-              onExportCleanDocx={yearState.step >= 3 ? () => void runFencedExport('docx') : undefined}
+              onExportCleanDocx={yearState.step >= 3 ? () => {
+                if (yearState.step === 3 && wordGuardRef.current) {
+                  wordGuardRef.current({ kind: 'export_docx' });
+                  return;
+                }
+                void runFencedExport('docx');
+              } : undefined}
               onExportPptx={yearState.step === 4 ? () => void runFencedExport('pptx') : undefined}
               onExportAllZip={yearState.step === 4 ? () => void runFencedExport('zip') : undefined} busyExport={busyExport}
             />
@@ -876,9 +972,30 @@ export function App(props: AppProps = {}): JSX.Element {
               <ProjectReconcileMatrixView
                 ledger={workbench.ledger} partitionState={workbench.entityPartition}
                 mergeCandidates={mergeCandidates} arbitrations={workbench.ledger.arbitrations}
-                onAdoptCandidate={(cid) => { const c = mergeCandidates.find((x) => x.candidateId === cid); if (c) { const r = adoptMergeCandidate(workbench.entityPartition, c, { bundle: activeBundle ?? undefined }); if (r.ok) applyPartitionUpdate(r.partition); } }}
+                onAdoptCandidate={(cid) => {
+                  const c = mergeCandidates.find((x) => x.candidateId === cid);
+                  if (!c) return;
+                  const clearedP = workbench.entityPartition.rejectedCandidateIds.includes(cid)
+                    ? { ...workbench.entityPartition, rejectedCandidateIds: workbench.entityPartition.rejectedCandidateIds.filter((id) => id !== cid) }
+                    : workbench.entityPartition;
+                  const r = adoptMergeCandidate(clearedP, c, { bundle: activeBundle ?? undefined });
+                  if (r.ok) {
+                    setActionError(null);
+                    applyPartitionUpdate(r.partition);
+                  } else {
+                    const reasonText =
+                      r.reason === 'cannot_link_blocked'
+                        ? '该候选包含曾拆散并禁止自动合并的项目对，请使用手工勾选合并。'
+                        : r.reason === 'hard_conflict'
+                          ? `存在身份硬冲突：${(r.details ?? []).join('；') || '请核对年份/编号/型号'}`
+                          : r.reason === 'ambiguous_competing_anchor'
+                            ? '与已采纳的互斥年份锚点冲突，请先撤回已采纳项后再采纳。'
+                            : '当前候选无法采纳，请刷新后重试。';
+                    setActionError(ensureErrorText(reasonText));
+                  }
+                }}
                 onRejectCandidate={(cid) => applyPartitionUpdate({ ...workbench.entityPartition, rejectedCandidateIds: Array.from(new Set([...workbench.entityPartition.rejectedCandidateIds, cid])) })}
-                onUnapplyCandidate={(cid) => { const r = revertAdoptedCandidate(workbench.entityPartition, cid, activeBundle ?? undefined); if (r.ok) applyPartitionUpdate(r.partition); }}
+                onUnapplyCandidate={(cid) => { const r = revertAdoptedCandidate(workbench.entityPartition, cid, activeBundle ?? undefined); if (r.ok) applyPartitionUpdate(r.partition); else setActionError(ensureErrorText('撤回合并失败：当前成员结构已发生变化，请手动核对。')); }}
                 onAdoptAllCandidates={() => applyPartitionUpdate(adoptAllRecommendedCandidates({ partition: workbench.entityPartition, candidates: mergeCandidates, bundle: activeBundle ?? undefined }).partition)}
                 onSelectArbitrationOption={(aid, oid) => { if (!activeBundle) return; const u = selectPartitionArbitrationOption({ partition: workbench.entityPartition, arbitrations: workbench.ledger.arbitrations, selectedOptions: activePartition.state.selectedOptions, confirmedArbitrations: activePartition.state.confirmedArbitrations, arbitrationId: aid, optionId: oid, bundle: activeBundle }); applyPartitionUpdate(u.partition, { selectedOptions: u.selectedOptions, confirmedArbitrations: u.confirmedArbitrations }); }}
                 onMergeEntities={(req: ManualMergeRequest) => { if (!activeBundle) return false; const r = manualMergeEntities(workbench.entityPartition, req.entityIds, activeBundle, { targetCanonicalName: req.targetCanonicalName, targetShortCode: req.targetShortCode, targetCategoryId: req.targetCategoryId }); if (r.ok) { applyPartitionUpdate(r.partition); return true; } if (r.error) setActionError(ensureErrorText(r.error)); return false; }}
@@ -902,6 +1019,7 @@ export function App(props: AppProps = {}): JSX.Element {
                 onExportDocx={() => void runFencedExport('docx')}
                 onConfirmFinalizePpt={() => void execCommand({ type: 'FINALIZE_ADVANCED_WORD', documentRevision: workbench.finalizedDocument.documentRevision })}
                 isBusy={busyExport !== null} errorMessage={actionError}
+                externalGuardRef={wordGuardRef}
               />
             ) : (
               <PptDeliverableView

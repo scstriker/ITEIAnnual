@@ -251,6 +251,72 @@ describe('src/core/workdays.ts — Boundary Conversion & Decimal Parsing (P0-05,
     expect(() => resolveCentiDaysFromNumberOrCenti(1.5, 2)).toThrow(/^错误：/);
     expect(() => resolveCentiDaysFromNumberOrCenti(undefined, -1)).toThrow(/^错误：/);
   });
+
+  it('avoids toFixed(6) truncation and double-rounding for numeric inputs and maxDays bounds (P2-6)', () => {
+    expect(toCentiDays(1.0049999)).toBe(100);
+    expect(parseDecimalWorkdaysToCentiDays(1.0049999)).toEqual({
+      kind: 'valid',
+      centiDays: 100,
+      isExplicitZero: false,
+      rawText: '1.0049999',
+      wasRounded: true,
+    });
+
+    const overBy1e7 = parseDecimalWorkdaysToCentiDays(31.0000001, { maxDays: 31 });
+    expect(overBy1e7.kind).toBe('invalid');
+    if (overBy1e7.kind === 'invalid') {
+      expect(overBy1e7.reason).toBe('out_of_range');
+    }
+
+    const tinyOverZero = parseDecimalWorkdaysToCentiDays(1e-7, { maxDays: 0 });
+    expect(tinyOverZero.kind).toBe('invalid');
+    if (tinyOverZero.kind === 'invalid') {
+      expect(tinyOverZero.reason).toBe('out_of_range');
+    }
+
+    expect(parseDecimalWorkdaysToCentiDays(1e-7)).toEqual({
+      kind: 'valid',
+      centiDays: 0,
+      isExplicitZero: false,
+      rawText: '1e-7',
+      wasRounded: true,
+    });
+
+    expect(toCentiDays(0.1 + 0.2)).toBe(30);
+    expect(toCentiDays(1.005)).toBe(101);
+
+    const overHighPrecisionMax = parseDecimalWorkdaysToCentiDays(10.0049999, {
+      maxDays: 10.0049998,
+    });
+    expect(overHighPrecisionMax.kind).toBe('invalid');
+    if (overHighPrecisionMax.kind === 'invalid') {
+      expect(overHighPrecisionMax.reason).toBe('out_of_range');
+    }
+
+    expect(parseDecimalWorkdaysToCentiDays('1.0049999')).toEqual({
+      kind: 'valid',
+      centiDays: 100,
+      isExplicitZero: false,
+      rawText: '1.0049999',
+      wasRounded: true,
+    });
+    expect(parseDecimalWorkdaysToCentiDays('31.0000001', { maxDays: 31 }).kind).toBe('invalid');
+    expect(parseDecimalWorkdaysToCentiDays('10.0049999', { maxDays: 10.0049998 }).kind).toBe(
+      'invalid',
+    );
+    expect(parseDecimalWorkdaysToCentiDays('10.0049999', { maxDays: 10.0049999 })).toEqual({
+      kind: 'valid',
+      centiDays: 1000,
+      isExplicitZero: false,
+      rawText: '10.0049999',
+      wasRounded: true,
+    });
+    expect(toCentiDays(1e12 + 0.01)).toBe(100000000000001);
+    expect(parseDecimalWorkdaysToCentiDays(1e12 + 0.004, { maxDays: 1e12 })).toMatchObject({
+      kind: 'invalid',
+      reason: 'out_of_range',
+    });
+  });
 });
 
 describe('src/core/workdays.ts — Hamilton Largest Remainder Method (P0-06, H03, H04)', () => {

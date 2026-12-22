@@ -1166,4 +1166,193 @@ describe('src/core/entityPartition.ts — Single-Authority EntityPartitionState 
     expect(restoredMdes).toBeDefined();
     expect(restoredMdes!.canonicalName).toBe('医疗器械产业数据系统（MDES）');
   });
+
+  it('P2-3: allows explicit single-item adoption of an unblocked competing anchor, blocks sibling while adopted, unlocks sibling after revert, skips both in batch accept, and still rejects real hard conflicts', () => {
+    const sYearless = makeActualSpan({
+      spanId: 'M01#h1#s_Sheet1#actual.B3.cat1.i0',
+      month: 1,
+      categoryId: 1,
+      itemIndex: 0,
+      titleHint: '医养康一体化',
+      cleanedText: '医养康一体化：梳理示范应用需求',
+      itemizedCentiDays: 300,
+      cellCentiDays: 300,
+    });
+    const s23 = makeActualSpan({
+      spanId: 'M02#h2#s_Sheet1#actual.B3.cat1.i0',
+      month: 2,
+      categoryId: 1,
+      itemIndex: 0,
+      titleHint: '23医养康一体化',
+      cleanedText: '23医养康一体化：开展结题资料整理',
+      itemizedCentiDays: 400,
+      cellCentiDays: 400,
+    });
+    const s24 = makeActualSpan({
+      spanId: 'M03#h3#s_Sheet1#actual.B3.cat1.i0',
+      month: 3,
+      categoryId: 1,
+      itemIndex: 0,
+      titleHint: '24医养康一体化',
+      cleanedText: '24医养康一体化：推进年度指标论证',
+      itemizedCentiDays: 500,
+      cellCentiDays: 500,
+    });
+
+    const reports = [
+      makeReport(1, { 1: 300 }, [sYearless]),
+      makeReport(2, { 1: 400 }, [s23]),
+      makeReport(3, { 1: 500 }, [s24]),
+    ];
+    const bundle: IngestionBundle = {
+      year: 2026,
+      employeeName: '林远航',
+      coveredMonths: [1, 2, 3],
+      missingMonths: [4, 5, 6, 7, 8, 9, 10, 11, 12],
+      reports,
+      sourceSpanIndex: buildSourceSpanIndex(reports),
+      allAnomalies: [],
+    };
+    const baseClusters: DisambiguatedCluster[] = [sYearless, s23, s24].map((sp, idx) => ({
+      projectId: `yyk_${idx + 1}`,
+      canonicalName: sp.extractedTitleHint ?? sp.cleanedText,
+      aliases: [sp.extractedTitleHint ?? sp.cleanedText],
+      primaryCategoryId: sp.categoryId,
+      observedCategories: [sp.categoryId],
+      childProjectIds: [],
+      confidence: 0.9,
+      actualSpans: [sp],
+      planBridgeSpans: [],
+      mergeRationale: '初始独立条目',
+    }));
+
+    const initialPart = createEntityPartitionFromDisambiguation({
+      bundle,
+      disambiguation: {
+        clusters: baseClusters,
+        baseClusters,
+        discardedSpanIds: [],
+        arbitrations: [],
+      },
+    });
+
+    // Competing candidates shaped identically to disambiguate.ts Generator C output
+    const candA: ProperNameMergeCandidate = {
+      candidateId: 'cand_yyk_23',
+      entityIds: ['yyk_1', 'yyk_2'],
+      memberSpanIds: [sYearless.spanId, s23.spanId],
+      planBridgeSpanIds: [],
+      leftLabel: '医养康一体化',
+      rightLabel: '23医养康一体化',
+      recommendedCanonicalName: '23医养康一体化',
+      recommendedCategoryId: 1,
+      observedCategories: [1],
+      confidence: 0.55,
+      highConfidencePrecheck: false,
+      isAmbiguousCompetingAnchor: true,
+      competingCandidateIds: ['cand_yyk_24'],
+      matchKinds: ['year_anchor_completion'],
+      rationale: '无年份专名同时命中 23 与 24 互斥年份锚点',
+      conflictReasons: ['无年份名称「医养康一体化」同时命中 23 与 24 互斥年份锚点'],
+      evidenceQuotes: [],
+    };
+    const candB: ProperNameMergeCandidate = {
+      candidateId: 'cand_yyk_24',
+      entityIds: ['yyk_1', 'yyk_3'],
+      memberSpanIds: [sYearless.spanId, s24.spanId],
+      planBridgeSpanIds: [],
+      leftLabel: '医养康一体化',
+      rightLabel: '24医养康一体化',
+      recommendedCanonicalName: '24医养康一体化',
+      recommendedCategoryId: 1,
+      observedCategories: [1],
+      confidence: 0.55,
+      highConfidencePrecheck: false,
+      isAmbiguousCompetingAnchor: true,
+      competingCandidateIds: ['cand_yyk_23'],
+      matchKinds: ['year_anchor_completion'],
+      rationale: '无年份专名同时命中 23 与 24 互斥年份锚点',
+      conflictReasons: ['无年份名称「医养康一体化」同时命中 23 与 24 互斥年份锚点'],
+      evidenceQuotes: [],
+    };
+
+    // 1. Batch accept MUST skip both competing anchors (even if highConfidencePrecheck is wrongly true)
+    const batchRes = adoptAllRecommendedCandidates({
+      partition: initialPart,
+      candidates: [
+        { ...candA, highConfidencePrecheck: true },
+        { ...candB, highConfidencePrecheck: true },
+      ],
+      bundle,
+    });
+    expect(batchRes.adoptedCandidateIds).toEqual([]);
+    expect(batchRes.skippedCandidateIds).toEqual(['cand_yyk_23', 'cand_yyk_24']);
+    expect(batchRes.partition.orderedEntityIds).toHaveLength(3);
+
+    // 2. Explicit single-item adopt of unblocked competing anchor A succeeds
+    const adoptA = adoptMergeCandidate(initialPart, candA, { bundle });
+    expect(adoptA.ok).toBe(true);
+    if (!adoptA.ok) return;
+    expect(adoptA.partition.orderedEntityIds).toHaveLength(2);
+
+    // 3. Competing sibling B is strictly rejected while A is adopted
+    const adoptBWhileAAdopted = adoptMergeCandidate(adoptA.partition, candB, { bundle });
+    expect(adoptBWhileAAdopted.ok).toBe(false);
+    if (!adoptBWhileAAdopted.ok) {
+      expect(adoptBWhileAAdopted.reason).toBe('ambiguous_competing_anchor');
+      expect(adoptBWhileAAdopted.details?.length).toBeGreaterThan(0);
+    }
+
+    // 4. Reverting A unlocks B so B can now be explicitly adopted
+    const revertedA = revertAdoptedCandidate(adoptA.partition, candA.candidateId, bundle);
+    expect(revertedA.ok).toBe(true);
+    if (!revertedA.ok) return;
+    expect(revertedA.partition.orderedEntityIds).toHaveLength(3);
+
+    const adoptBAfterRevert = adoptMergeCandidate(revertedA.partition, candB, { bundle });
+    expect(adoptBAfterRevert.ok).toBe(true);
+    if (!adoptBAfterRevert.ok) return;
+    expect(adoptBAfterRevert.partition.orderedEntityIds).toHaveLength(2);
+
+    // 5. Real internal hard-conflict candidate (23 vs 24 spans) is STILL rejected even if marked ambiguous
+    const realHardConflictCand: ProperNameMergeCandidate = {
+      candidateId: 'cand_yyk_23_24_bad',
+      entityIds: ['yyk_2', 'yyk_3'],
+      memberSpanIds: [s23.spanId, s24.spanId],
+      planBridgeSpanIds: [],
+      leftLabel: '23医养康一体化',
+      rightLabel: '24医养康一体化',
+      recommendedCanonicalName: '医养康一体化',
+      recommendedCategoryId: 1,
+      observedCategories: [1],
+      confidence: 0.4,
+      highConfidencePrecheck: false,
+      isAmbiguousCompetingAnchor: true,
+      competingCandidateIds: [],
+      matchKinds: ['edit_distance_proper_name'],
+      rationale: '错误硬冲突',
+      conflictReasons: ['立项年份冲突'],
+      evidenceQuotes: [],
+    };
+    const badRes = adoptMergeCandidate(initialPart, realHardConflictCand, { bundle });
+    expect(badRes.ok).toBe(false);
+    if (!badRes.ok) {
+      expect(badRes.reason).toBe('hard_conflict');
+    }
+
+    // 6. Non-ambiguous candidate carrying explicit conflictReasons is rejected even without bundle/slots
+    const reasonOnlyConflictCand: ProperNameMergeCandidate = {
+      ...candA,
+      candidateId: 'cand_reason_only_conflict',
+      isAmbiguousCompetingAnchor: false,
+      competingCandidateIds: [],
+      conflictReasons: ['核心业务关键字差异，禁止合并'],
+    };
+    const reasonOnlyRes = adoptMergeCandidate(initialPart, reasonOnlyConflictCand);
+    expect(reasonOnlyRes.ok).toBe(false);
+    if (!reasonOnlyRes.ok) {
+      expect(reasonOnlyRes.reason).toBe('hard_conflict');
+      expect(reasonOnlyRes.details).toEqual(['核心业务关键字差异，禁止合并']);
+    }
+  });
 });

@@ -159,7 +159,7 @@ function formatMonthSourceTag(source?: SourceMonthManifestEntry['monthSource']):
 }
 
 function isAcceptedExcelFile(file: File): boolean {
-  return /\.(xlsx|xls)$/i.test(file.name);
+  return /\.xlsx$/i.test(file.name);
 }
 
 export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.Element {
@@ -304,7 +304,7 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
     if (unassignedFiles.length > 0) return '存在待指派月份的文件，请先指派 1–12 月或移除后再锁定。';
     if (monthConflicts.length > 0) return '存在同月冲突文件，请先确认保留原文件或替换为新文件。';
     if (hasPendingSourceOps) return '当前仍有待完成的上传或核验操作，请稍候。';
-    if (coveredMonths.length === 0) return '请先上传至少 1 份月度工作考评表（.xlsx / .xls）。';
+    if (coveredMonths.length === 0) return '请先上传至少 1 份月度工作考评表（.xlsx）。';
     return null;
   }, [
     isReadingLocal,
@@ -347,8 +347,12 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
 
       try {
         for (const file of files) {
+          if (/\.xls$/i.test(file.name)) {
+            errors.push(`文件“${file.name}”为旧版 .xls 格式，请使用 Excel 另存为 .xlsx 后上传。`);
+            continue;
+          }
           if (!isAcceptedExcelFile(file)) {
-            errors.push(`文件“${file.name}”不是 Excel 月报格式（仅支持 .xlsx / .xls）。`);
+            errors.push(`文件“${file.name}”不是 .xlsx 月报格式，请上传有效的 .xlsx 文件。`);
             continue;
           }
           if (file.size > MAX_SINGLE_FILE_BYTES) {
@@ -569,7 +573,7 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
       <input
         ref={batchInputRef}
         type="file"
-        accept=".xlsx,.xls"
+        accept=".xlsx"
         multiple
         className="itei-q-hidden-input"
         aria-label="批量选择月度工作考评表"
@@ -578,7 +582,7 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
       <input
         ref={singleSlotInputRef}
         type="file"
-        accept=".xlsx,.xls"
+        accept=".xlsx"
         className="itei-q-hidden-input"
         aria-label="选择单月工作考评表"
         onChange={handleSingleSlotInputChange}

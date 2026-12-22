@@ -557,8 +557,18 @@ export function adoptMergeCandidate(
     identitySlotsBySpanId?: Record<SourceSpanId, IdentitySlots>;
   },
 ): AdoptCandidateResult {
-  if (candidate.isAmbiguousCompetingAnchor) {
-    return { ok: false, partition, reason: 'ambiguous_competing_anchor' };
+  const hasAdoptedCompetingSibling = candidate.competingCandidateIds.some(
+    (compId) =>
+      compId !== candidate.candidateId &&
+      partition.appliedCandidateSnapshots[compId] !== undefined,
+  );
+  if (hasAdoptedCompetingSibling) {
+    return {
+      ok: false,
+      partition,
+      reason: 'ambiguous_competing_anchor',
+      details: ['与已采纳的互斥候选冲突'],
+    };
   }
   if (partition.rejectedCandidateIds.includes(candidate.candidateId)) {
     return { ok: false, partition, reason: 'rejected_candidate' };
@@ -603,6 +613,14 @@ export function adoptMergeCandidate(
       partition,
       reason: 'hard_conflict',
       details: hardConflict.reasons,
+    };
+  }
+  if (!candidate.isAmbiguousCompetingAnchor && candidate.conflictReasons.length > 0) {
+    return {
+      ok: false,
+      partition,
+      reason: 'hard_conflict',
+      details: [...candidate.conflictReasons],
     };
   }
 
@@ -1114,7 +1132,11 @@ export function adoptAllRecommendedCandidates(params: {
   const blockedCompetingIds = new Set<string>();
 
   for (const cand of params.candidates) {
-    if (!cand.highConfidencePrecheck || cand.isAmbiguousCompetingAnchor) {
+    if (
+      !cand.highConfidencePrecheck ||
+      cand.isAmbiguousCompetingAnchor ||
+      cand.conflictReasons.length > 0
+    ) {
       skippedCandidateIds.push(cand.candidateId);
       continue;
     }

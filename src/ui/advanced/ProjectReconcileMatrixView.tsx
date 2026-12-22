@@ -103,7 +103,7 @@ function getCandidateHardConflictReasons(
       if (r.trim()) combined.add(r.trim());
     }
   }
-  if (Array.isArray(candidate.conflictReasons)) {
+  if (!candidate.isAmbiguousCompetingAnchor && Array.isArray(candidate.conflictReasons)) {
     for (const r of candidate.conflictReasons) {
       if (r.trim()) combined.add(r.trim());
     }
@@ -421,33 +421,108 @@ export function ProjectReconcileMatrixView(props: ProjectReconcileMatrixViewProp
     };
   }, [selectedRecords, cannotLinkSet, identitySlotsBySpanId, ledger.sourceSpanIndex]);
 
+  const blockedByAdoptedCompetingIds = useMemo(() => {
+    const appliedSnapshots = partitionState.appliedCandidateSnapshots ?? {};
+    const blocked = new Set<string>();
+    for (const candidate of mergeCandidates) {
+      if (appliedSnapshots[candidate.candidateId]) {
+        for (const compId of candidate.competingCandidateIds) {
+          if (compId !== candidate.candidateId) {
+            blocked.add(compId);
+          }
+        }
+      } else if (
+        candidate.competingCandidateIds.some(
+          (compId) => compId !== candidate.candidateId && Boolean(appliedSnapshots[compId]),
+        )
+      ) {
+        blocked.add(candidate.candidateId);
+      }
+    }
+    return blocked;
+  }, [mergeCandidates, partitionState.appliedCandidateSnapshots]);
+
   const candidateStates = useMemo(() => {
     return mergeCandidates.map((candidate) => {
       const isApplied = Boolean(partitionState.appliedCandidateSnapshots?.[candidate.candidateId]);
       const isRejected = rejectedSet.has(candidate.candidateId);
-      const conflictReasons = getCandidateHardConflictReasons(
-        candidate,
-        hardConflictReasonsByCandidateId,
+      const isBlockedByCompeting = !isApplied && blockedByAdoptedCompetingIds.has(candidate.candidateId);
+      const conflictReasonsSet = new Set(
+        getCandidateHardConflictReasons(candidate, hardConflictReasonsByCandidateId),
       );
+      const uniqueSpans = Array.from(new Set(candidate.memberSpanIds));
+
+      let isBlockedByCannotLink = false;
+      if (!isApplied && cannotLinkSet.size > 0 && uniqueSpans.length >= 2) {
+        for (let i = 0; i < uniqueSpans.length && !isBlockedByCannotLink; i += 1) {
+          for (let j = i + 1; j < uniqueSpans.length && !isBlockedByCannotLink; j += 1) {
+            if (cannotLinkSet.has(canonicalCannotLinkPair(uniqueSpans[i], uniqueSpans[j]))) {
+              isBlockedByCannotLink = true;
+            }
+          }
+        }
+      }
+
+      if (uniqueSpans.length >= 2) {
+        const slotsList: IdentitySlots[] = [];
+        for (const sid of uniqueSpans) {
+          if (identitySlotsBySpanId?.[sid]) {
+            slotsList.push(identitySlotsBySpanId[sid]);
+          } else {
+            const sp = ledger.sourceSpanIndex?.spansById[sid];
+            if (sp) {
+              slotsList.push(extractIdentitySlots(sp.cleanedText || sp.rawText));
+            }
+          }
+        }
+        if (slotsList.length >= 2) {
+          const identityCheck = checkGroupIdentityConflict(slotsList);
+          if (identityCheck.conflict) {
+            for (const r of identityCheck.reasons) {
+              if (r.trim()) conflictReasonsSet.add(r.trim());
+            }
+          }
+        }
+      }
+
+      const conflictReasons = Array.from(conflictReasonsSet);
       const hasHardConflict = conflictReasons.length > 0;
-      const canAdopt = !isApplied && !isRejected && !hasHardConflict && !candidate.isAmbiguousCompetingAnchor;
+      const canAdopt =
+        !isApplied &&
+        !isRejected &&
+        !hasHardConflict &&
+        !isBlockedByCompeting &&
+        !isBlockedByCannotLink;
       const canBatchAdopt =
         !isApplied &&
         !isRejected &&
         !hasHardConflict &&
         !candidate.isAmbiguousCompetingAnchor &&
-        candidate.competingCandidateIds.length === 0;
+        candidate.competingCandidateIds.length === 0 &&
+        !isBlockedByCompeting &&
+        !isBlockedByCannotLink;
       return {
         candidate,
         isApplied,
         isRejected,
+        isBlockedByCompeting,
+        isBlockedByCannotLink,
         conflictReasons,
         hasHardConflict,
         canAdopt,
         canBatchAdopt,
       };
     });
-  }, [mergeCandidates, partitionState.appliedCandidateSnapshots, rejectedSet, hardConflictReasonsByCandidateId]);
+  }, [
+    mergeCandidates,
+    partitionState.appliedCandidateSnapshots,
+    rejectedSet,
+    blockedByAdoptedCompetingIds,
+    hardConflictReasonsByCandidateId,
+    cannotLinkSet,
+    identitySlotsBySpanId,
+    ledger.sourceSpanIndex,
+  ]);
 
   const batchAdoptableCount = useMemo(
     () => candidateStates.filter((c) => c.canBatchAdopt).length,
@@ -691,7 +766,16 @@ export function ProjectReconcileMatrixView(props: ProjectReconcileMatrixViewProp
                 </div>
                 <ul className="itei-adv-suggestion-list">
                   {candidateStates.map(
-                    ({ candidate, isApplied, isRejected, conflictReasons, hasHardConflict, canAdopt }) => {
+                    ({
+                      candidate,
+                      isApplied,
+                      isRejected,
+                      isBlockedByCompeting,
+                      isBlockedByCannotLink,
+                      conflictReasons,
+                      hasHardConflict,
+                      canAdopt,
+                    }) => {
                       const targetCat = ITEI_CATEGORY_MAP[candidate.recommendedCategoryId];
                       return (
                         <li
@@ -709,6 +793,12 @@ export function ProjectReconcileMatrixView(props: ProjectReconcileMatrixViewProp
                               ) : null}
                               {candidate.isAmbiguousCompetingAnchor ? (
                                 <span className="itei-adv-tag is-warning">互斥锚点</span>
+                              ) : null}
+                              {isBlockedByCompeting ? (
+                                <span className="itei-adv-tag is-warning">与已采纳项互斥</span>
+                              ) : null}
+                              {!isApplied && isBlockedByCannotLink ? (
+                                <span className="itei-adv-tag is-warning">拆散禁重并</span>
                               ) : null}
                               {isApplied ? (
                                 <span className="itei-adv-tag is-success">已采纳</span>
@@ -739,6 +829,14 @@ export function ProjectReconcileMatrixView(props: ProjectReconcileMatrixViewProp
                                   禁止自动合并原因：{conflictReasons.join('；')}
                                 </span>
                               </div>
+                            ) : candidate.isAmbiguousCompetingAnchor &&
+                              candidate.conflictReasons.length > 0 ? (
+                              <div className="itei-adv-conflict-box" role="note">
+                                <IconAlertTriangle size={14} stroke={2} aria-hidden="true" />
+                                <span>
+                                  互斥锚点提示：{candidate.conflictReasons.join('；')}
+                                </span>
+                              </div>
                             ) : null}
 
                             {candidate.evidenceQuotes.length > 0 ? (
@@ -765,8 +863,18 @@ export function ProjectReconcileMatrixView(props: ProjectReconcileMatrixViewProp
                               <button
                                 type="button"
                                 className="itei-adv-btn itei-adv-btn-sm"
-                                disabled={hasHardConflict}
-                                title={hasHardConflict ? '存在硬冲突，禁止合并' : '重新采纳该候选'}
+                                disabled={
+                                  hasHardConflict || isBlockedByCompeting || isBlockedByCannotLink
+                                }
+                                title={
+                                  hasHardConflict
+                                    ? '存在硬冲突原因，禁止合并'
+                                    : isBlockedByCannotLink
+                                      ? '包含已拆散禁止自动合并的条目，请手工勾选合并'
+                                      : isBlockedByCompeting
+                                        ? '与已采纳的互斥候选冲突，请先撤回已采纳项'
+                                        : '重新采纳该候选'
+                                }
                                 onClick={() => onAdoptCandidate(candidate.candidateId)}
                               >
                                 采纳
@@ -780,9 +888,13 @@ export function ProjectReconcileMatrixView(props: ProjectReconcileMatrixViewProp
                                   title={
                                     hasHardConflict
                                       ? '存在硬冲突原因，禁止合并'
-                                      : candidate.isAmbiguousCompetingAnchor
-                                        ? '存在互斥年份锚点，请核对后手工勾选合并'
-                                        : '采纳该合并建议'
+                                      : isBlockedByCannotLink
+                                        ? '包含已拆散禁止自动合并的条目，请手工勾选合并'
+                                        : isBlockedByCompeting
+                                          ? '与已采纳的互斥候选冲突，请先撤回已采纳项'
+                                          : candidate.isAmbiguousCompetingAnchor
+                                            ? '存在互斥年份锚点，请核对后单选其中一项；采纳后互斥项将锁定'
+                                            : '采纳该合并建议'
                                   }
                                   onClick={() => onAdoptCandidate(candidate.candidateId)}
                                 >

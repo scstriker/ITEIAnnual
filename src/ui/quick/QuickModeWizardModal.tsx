@@ -224,11 +224,18 @@ export function QuickModeWizardModal(props: QuickModeWizardModalProps): JSX.Elem
   const blockedCandidateIds = useMemo(() => {
     const blocked = new Set<string>();
     for (const candidate of mergeCandidates) {
-      if (!adoptedSet.has(candidate.candidateId)) continue;
-      for (const compId of candidate.competingCandidateIds) {
-        if (compId !== candidate.candidateId) {
-          blocked.add(compId);
+      if (adoptedSet.has(candidate.candidateId)) {
+        for (const compId of candidate.competingCandidateIds) {
+          if (compId !== candidate.candidateId) {
+            blocked.add(compId);
+          }
         }
+      } else if (
+        candidate.competingCandidateIds.some(
+          (compId) => compId !== candidate.candidateId && adoptedSet.has(compId),
+        )
+      ) {
+        blocked.add(candidate.candidateId);
       }
     }
     return blocked;
@@ -586,7 +593,7 @@ export function QuickModeWizardModal(props: QuickModeWizardModalProps): JSX.Elem
                   专名异写候选归拢（{mergeCandidates.length} 项）
                 </h3>
                 <span className="itei-wizard-section-hint">
-                  已预选无歧义高置信项；竞争锚点或硬冲突项互斥，不可同时勾选
+                  已预选无歧义高置信项；竞争锚点仅可单选其一，硬冲突项禁选
                 </span>
               </div>
 
@@ -612,15 +619,16 @@ export function QuickModeWizardModal(props: QuickModeWizardModalProps): JSX.Elem
                 <div className="itei-arb-list">
                   {mergeCandidates.map((cand) => {
                     const isAdopted = adoptedSet.has(cand.candidateId);
+                    const isAmbiguous = cand.isAmbiguousCompetingAnchor;
+                    const hasHardConflict = !isAmbiguous && cand.conflictReasons.length > 0;
                     const isBlocked = !isAdopted && blockedCandidateIds.has(cand.candidateId);
-                    const hasHardConflict =
-                      cand.isAmbiguousCompetingAnchor || cand.conflictReasons.length > 0;
+                    const isDisabled = isBlocked || (!isAdopted && hasHardConflict);
                     const months = extractMonthsFromCandidate(cand);
                     const cls = [
                       'itei-arb-card',
                       isAdopted && 'is-selected',
-                      hasHardConflict && !isAdopted && 'is-conflict',
-                      isBlocked && 'is-disabled',
+                      (hasHardConflict || isAmbiguous) && !isAdopted && 'is-conflict',
+                      isDisabled && 'is-disabled',
                     ]
                       .filter(Boolean)
                       .join(' ');
@@ -639,11 +647,16 @@ export function QuickModeWizardModal(props: QuickModeWizardModalProps): JSX.Elem
                           </div>
 
                           <div className="itei-arb-options">
-                            {cand.highConfidencePrecheck && !hasHardConflict && (
+                            {cand.highConfidencePrecheck && !hasHardConflict && !isAmbiguous && (
                               <span className="itei-q-badge itei-q-badge-success">高置信推荐</span>
                             )}
-                            {cand.isAmbiguousCompetingAnchor && (
-                              <span className="itei-q-badge itei-q-badge-warning">竞争锚点互斥</span>
+                            {hasHardConflict && (
+                              <span className="itei-q-badge itei-q-badge-warning">硬冲突禁选</span>
+                            )}
+                            {isAmbiguous && (
+                              <span className="itei-q-badge itei-q-badge-warning">
+                                竞争锚点（只选其一）
+                              </span>
                             )}
                             {isBlocked && (
                               <span className="itei-q-badge itei-q-badge-warning">与已选建议互斥</span>
@@ -658,7 +671,8 @@ export function QuickModeWizardModal(props: QuickModeWizardModalProps): JSX.Elem
 
                         {cand.conflictReasons.length > 0 && (
                           <p className="itei-month-note">
-                            冲突提示：{cand.conflictReasons.join('；')}
+                            {hasHardConflict ? '冲突提示：' : '互斥提示：'}
+                            {cand.conflictReasons.join('；')}
                           </p>
                         )}
 
@@ -675,14 +689,20 @@ export function QuickModeWizardModal(props: QuickModeWizardModalProps): JSX.Elem
                             type="button"
                             role="checkbox"
                             aria-checked={isAdopted}
-                            disabled={isBlocked}
+                            disabled={isDisabled}
                             className={`itei-q-btn itei-q-btn-sm${
                               isAdopted ? ' itei-q-btn-primary' : ''
                             }`}
                             onClick={() => onToggleMergeCandidate(cand.candidateId, !isAdopted)}
                           >
                             {isAdopted && <IconCheck size={13} stroke={2} aria-hidden="true" />}
-                            {isAdopted ? '已选定归拢' : isBlocked ? '互斥禁选' : '采纳归拢'}
+                            {isAdopted
+                              ? '已选定归拢'
+                              : hasHardConflict
+                                ? '硬冲突禁选'
+                                : isBlocked
+                                  ? '互斥禁选'
+                                  : '采纳归拢'}
                           </button>
                         </div>
                       </article>

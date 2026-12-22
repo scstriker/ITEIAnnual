@@ -44,6 +44,11 @@ type ActiveEditTarget =
   | { kind: 'segment'; segmentId: string; clauseId: string | null }
   | { kind: 'docField'; field: WordEditableDocField };
 
+export type WordExternalGuardAction =
+  | { kind: 'back_to_step2' }
+  | { kind: 'export_docx' }
+  | { kind: 'confirm_finalize_ppt' };
+
 type PendingGuardAction =
   | { kind: 'select_clause'; segmentId: string; clauseId: string | null }
   | { kind: 'select_doc_field'; field: WordEditableDocField }
@@ -96,6 +101,8 @@ export interface WordFinalizeSplitViewProps {
   errorMessage?: string | null;
   /** 外部状态提示 */
   statusMessage?: string | null;
+  /** 供顶栏等外部操作复用内联未确认草稿拦截（P2-4） */
+  externalGuardRef?: React.MutableRefObject<((action: WordExternalGuardAction) => void) | null>;
 }
 
 const DOC_FIELD_LABELS: Record<WordEditableDocField, string> = {
@@ -230,6 +237,7 @@ export function WordFinalizeSplitView(props: WordFinalizeSplitViewProps): JSX.El
   const coverCancellingRef = useRef<boolean>(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const runGuardedActionRef = useRef<(action: PendingGuardAction) => void>(() => {});
   const prevWorkspaceKeyRef = useRef<string>(derivedWorkspaceKey);
 
   // 切换工作区时立即清理全部本地状态
@@ -420,6 +428,18 @@ export function WordFinalizeSplitView(props: WordFinalizeSplitViewProps): JSX.El
     }
     activateTargetDirect(action);
   };
+  runGuardedActionRef.current = runGuardedAction;
+
+  useEffect(() => {
+    const extRef = props.externalGuardRef;
+    if (!extRef) return;
+    extRef.current = (action: WordExternalGuardAction) => {
+      runGuardedActionRef.current(action);
+    };
+    return () => {
+      extRef.current = null;
+    };
+  }, [props.externalGuardRef]);
 
   const handleGuardConfirm = (): void => {
     const action = pendingGuard;

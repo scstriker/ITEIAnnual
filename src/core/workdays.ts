@@ -54,11 +54,53 @@ function splitUnsignedDecimalDigits(unsignedText: string): { intPart: string; fr
   return { intPart, fracPart };
 }
 
+function expandScientificToPlainDecimal(text: string): string {
+  const lower = text.toLowerCase();
+  const expIdx = lower.indexOf('e');
+  let mantissa = lower;
+  let exponent = 0;
+
+  if (expIdx >= 0) {
+    mantissa = lower.slice(0, expIdx);
+    exponent = Number(lower.slice(expIdx + 1));
+  }
+
+  const dotIdx = mantissa.indexOf('.');
+  const digits = dotIdx >= 0 ? mantissa.slice(0, dotIdx) + mantissa.slice(dotIdx + 1) : mantissa;
+  const intLen = dotIdx >= 0 ? dotIdx : mantissa.length;
+  const newDotPos = intLen + exponent;
+
+  let plain: string;
+  if (newDotPos <= 0) {
+    plain = `0.${'0'.repeat(-newDotPos)}${digits}`;
+  } else if (newDotPos >= digits.length) {
+    plain = `${digits}${'0'.repeat(newDotPos - digits.length)}`;
+  } else {
+    plain = `${digits.slice(0, newDotPos)}.${digits.slice(newDotPos)}`;
+  }
+
+  const cleanedDotIdx = plain.indexOf('.');
+  if (cleanedDotIdx < 0) {
+    const stripped = plain.replace(/^0+/, '');
+    return stripped.length > 0 ? stripped : '0';
+  }
+  const intPart = plain.slice(0, cleanedDotIdx).replace(/^0+/, '') || '0';
+  const fracPart = plain.slice(cleanedDotIdx + 1).replace(/0+$/, '');
+  return fracPart.length > 0 ? `${intPart}.${fracPart}` : intPart;
+}
+
+function floatToPlainDecimalString(num: number): string {
+  if (num === 0) {
+    return '0';
+  }
+  return expandScientificToPlainDecimal(num >= 1e11 ? String(num) : num.toPrecision(15));
+}
+
 function exceedsMaxDaysExact(intPart: string, fracPart: string, maxDays: number): boolean {
   if (!Number.isFinite(maxDays) || maxDays < 0 || maxDays > MAX_SAFE_DAYS_BOUND) {
     return maxDays < 0;
   }
-  const maxDecimalText = maxDays.toFixed(6);
+  const maxDecimalText = floatToPlainDecimalString(maxDays);
   const { intPart: maxInt, fracPart: maxFrac } = splitUnsignedDecimalDigits(maxDecimalText);
   const padLen = Math.max(fracPart.length, maxFrac.length, 2);
   const lhs = BigInt(intPart + fracPart.padEnd(padLen, '0'));
@@ -139,9 +181,14 @@ export function parseDecimalWorkdaysToCentiDays(
       };
     }
 
-    if (options?.maxDays !== undefined) {
+    if (
+      options?.maxDays !== undefined &&
+      Number.isFinite(options.maxDays) &&
+      options.maxDays >= 0 &&
+      options.maxDays <= MAX_SAFE_DAYS_BOUND
+    ) {
       const { intPart: maxInt, fracPart: maxFrac } = splitUnsignedDecimalDigits(
-        options.maxDays.toFixed(6),
+        floatToPlainDecimalString(options.maxDays),
       );
       const maxF1 = maxFrac[0] ?? '0';
       const maxF2 = maxFrac[1] ?? '0';
@@ -212,8 +259,8 @@ export function parseDecimalWorkdaysToCentiDays(
       };
     }
 
-    const fixed6 = raw.toFixed(6);
-    const parsed = parseDecimalWorkdaysToCentiDays(fixed6, options);
+    const plainDecimal = floatToPlainDecimalString(raw);
+    const parsed = parseDecimalWorkdaysToCentiDays(plainDecimal, options);
     if (parsed.kind !== 'valid') {
       return parsed.kind === 'invalid' ? { ...parsed, rawText } : parsed;
     }
@@ -238,7 +285,7 @@ export function toCentiDays(days: number): CentiDays {
   if (typeof days !== 'number' || !Number.isFinite(days) || days < 0 || days > MAX_SAFE_DAYS_BOUND) {
     throw new Error('错误：工时必须为非负有效数字。');
   }
-  const parsed = parseDecimalWorkdaysToCentiDays(days.toFixed(6));
+  const parsed = parseDecimalWorkdaysToCentiDays(floatToPlainDecimalString(days));
   if (parsed.kind !== 'valid' || !isNonNegativeCentiDays(parsed.centiDays)) {
     throw new Error('错误：工时必须为非负有效数字。');
   }
