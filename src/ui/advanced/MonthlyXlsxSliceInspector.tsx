@@ -1,10 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   IconAlertTriangle,
   IconChevronDown,
   IconChevronUp,
   IconFileSpreadsheet,
   IconInfoCircle,
+  IconX,
 } from '@tabler/icons-react';
 import {
   ITEI_CATEGORIES,
@@ -364,7 +365,9 @@ export function MonthlyXlsxSliceInspector(props: MonthlyXlsxSliceInspectorProps)
   const cCellRef = activeRecord?.cColCellRef ?? (activeRowNumber > 0 ? `C${activeRowNumber}` : '');
 
   const aCellText = activeRecord
-    ? (rawCells?.[aCellRef]?.trim() || ITEI_CATEGORY_MAP[activeRecord.originalCategoryId].monthlyLabel)
+    ? (activeRecord.rawAValue?.trim() ||
+        rawCells?.[aCellRef]?.trim() ||
+        ITEI_CATEGORY_MAP[activeRecord.originalCategoryId].monthlyLabel)
     : '';
   const bCellText = activeRecord
     ? (activeRecord.rawCellText || rawCells?.[bCellRef] || activeRecord.rawText)
@@ -706,8 +709,104 @@ export function MonthlyXlsxSliceInspector(props: MonthlyXlsxSliceInspectorProps)
         </div>
       </div>
 
-      {/* 下半区：固定编辑器插槽 */}
-      <div className="itei-inspector-editor-slot">{children}</div>
+      {/* 下半区：固定编辑器插槽（只读弹窗模式下不渲染） */}
+      {children ? <div className="itei-inspector-editor-slot">{children}</div> : null}
     </aside>
+  );
+}
+
+export interface MonthlyXlsxSliceModalProps {
+  open: boolean;
+  clause: ClauseProvenance | null;
+  segment: FinalizedSegmentSnapshot | null;
+  sourceSpanIndex?: SourceSpanIndex | null;
+  manifestEntriesByMonth?: Partial<Record<number, SourceMonthManifestEntry>>;
+  allocatedCentiDaysBySpanId?: Record<SourceSpanId, CentiDays>;
+  sourceUnavailableMessage?: string | null;
+  onClose: () => void;
+}
+
+/**
+ * T09: 只读模态 Excel 溯源弹窗。点击或按 Enter/Space 打开，Escape 或关闭按钮关闭。
+ */
+export function MonthlyXlsxSliceModal(props: MonthlyXlsxSliceModalProps): JSX.Element | null {
+  const {
+    open,
+    clause,
+    segment,
+    sourceSpanIndex = null,
+    manifestEntriesByMonth,
+    allocatedCentiDaysBySpanId,
+    sourceUnavailableMessage = null,
+    onClose,
+  } = props;
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    closeBtnRef.current?.focus();
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  if (!open) return null;
+
+  return (
+    <div
+      className="itei-slice-modal-backdrop"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
+    >
+      <div
+        className="itei-slice-modal-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="itei-slice-modal-title"
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            onClose();
+          }
+        }}
+      >
+        <div className="itei-slice-modal-head">
+          <h2 id="itei-slice-modal-title" className="itei-slice-modal-title">
+            <IconFileSpreadsheet size={16} stroke={2} aria-hidden="true" />
+            <span>原始月报溯源（只读）</span>
+          </h2>
+          <button
+            ref={closeBtnRef}
+            type="button"
+            className="itei-ws-btn itei-ws-btn-sm"
+            aria-label="关闭溯源弹窗"
+            onClick={onClose}
+          >
+            <IconX size={14} stroke={2} aria-hidden="true" />
+            <span>关闭</span>
+          </button>
+        </div>
+        <div className="itei-slice-modal-body">
+          <MonthlyXlsxSliceInspector
+            clause={clause}
+            segment={segment}
+            sourceSpanIndex={sourceSpanIndex}
+            manifestEntriesByMonth={manifestEntriesByMonth}
+            allocatedCentiDaysBySpanId={allocatedCentiDaysBySpanId}
+            sourceUnavailableMessage={sourceUnavailableMessage}
+          />
+        </div>
+      </div>
+    </div>
   );
 }

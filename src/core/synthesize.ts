@@ -41,6 +41,7 @@ import {
   resolveCentiDaysFromNumberOrCenti,
   toCentiDays,
 } from './workdays';
+import { stripExactMergeTitlePrefix } from './entityPartition';
 
 export interface SynthesisDocumentOptions {
   accountScope?: string;
@@ -982,7 +983,7 @@ function buildProjectProvenance(
     month: item.confirmedMonth,
     cellRef: item.cellRef,
     originalCategoryId: item.originalCategoryId,
-    quote: lintInstitutionalText(item.cleanedItemText || item.rawText).text,
+    quote: item.cleanedItemText || item.rawText,
   }));
 }
 
@@ -1196,22 +1197,17 @@ function buildRawConcatFallbackText(project: CanonicalProject): string {
     .sort((a, b) => a.month - b.month);
 
   if (cells.length === 0) {
-    return ensureSentencePeriod(
-      lintInstitutionalText(project.finalMilestoneSummary).text,
-    );
+    return project.finalMilestoneSummary;
   }
 
-  const parts = cells.map((c) => {
-    const cleaned = lintInstitutionalText(c.summaryText).text.replace(/[。；;]+$/, '');
-    return `${c.month}月：${cleaned}`;
-  });
-
-  return ensureSentencePeriod(parts.join('；'));
+  return cells.map((c) => c.summaryText).join('；');
 }
 
 interface BuiltClauseDraft {
   originKind: ClauseOriginKind;
   clauseText: string;
+  bodyStart: number;
+  bodyEnd: number;
   sourceSpanIds: SourceSpanId[];
   anchors: ClauseSourceAnchor[];
   lastMonth: number;
@@ -1230,6 +1226,8 @@ function finalizeClauseDrafts(
       clauseId: `cl:${role}:${draft.originKind}:${idx}:${anchorToken || spanSignature || 'none'}`,
       originKind: draft.originKind,
       clauseText: draft.clauseText,
+      bodyStart: draft.bodyStart,
+      bodyEnd: draft.bodyEnd,
       sourceSpanIds: [...draft.sourceSpanIds],
       anchors: draft.anchors.map((a) => ({ ...a })),
     };
@@ -1253,386 +1251,94 @@ function buildSynthesizedProjectProse(
   clauses: ClauseProvenance[];
   actualSpanIds: SourceSpanId[];
 } {
-  const { sourceSpanIndex, isScattered, proseVerbosity, applyLint } = params;
-  const role: SegmentRoleKind = isScattered ? 'scattered_item' : 'project';
+  const { sourceSpanIndex } = params;
+  const role: SegmentRoleKind = 'project';
   const resolvedItems = resolveProjectActualSpanItems(project, sourceSpanIndex);
   const actualSpanIds = Array.from(new Set(resolvedItems.map((it) => it.spanId)));
   const spanSignature = computeSpanSignature(actualSpanIds);
 
-  const orderedMonths = Array.from(
-    new Set(resolvedItems.map((it) => it.confirmedMonth)),
-  ).sort((a, b) => a - b);
-  const prevActiveMonthByMonth = new Map<number, number>();
-  for (let i = 1; i < orderedMonths.length; i += 1) {
-    prevActiveMonthByMonth.set(orderedMonths[i], orderedMonths[i - 1]);
-  }
-
-  const fullPreserveDrafts: BuiltClauseDraft[] = [];
-  const cleanedTextBySpanId = new Map<SourceSpanId, string>();
-
-  for (const item of resolvedItems) {
-    const unnumbered = stripLeadingListNumber(item.cleanedItemText || item.rawText);
-    const unprefixed = isScattered
-      ? unnumbered
-      : stripRedundantLeadingName(unnumbered, project);
-    const cleanedClause = applyLint(unprefixed).replace(/[。；;]+$/g, '').trim();
-    if (!cleanedClause) continue;
-    cleanedTextBySpanId.set(item.spanId, cleanedClause);
-
-    const anchor: ClauseSourceAnchor = {
-      spanId: item.spanId,
-      rawStart: item.rawStart,
-      rawEnd: item.rawEnd,
-    };
-
-    // Merge identical cleaned sentences across adjacent / consecutive active months within the SAME confirmed project
-    const prevActiveMonth = prevActiveMonthByMonth.get(item.confirmedMonth);
-    const adjacentMatch = fullPreserveDrafts.find(
-      (existing) =>
-        existing.clauseText === cleanedClause &&
-        item.confirmedMonth > existing.lastMonth &&
-        (item.confirmedMonth - existing.lastMonth <= 1 ||
-          existing.lastMonth === prevActiveMonth),
-    );
-
-    if (adjacentMatch) {
-      if (!adjacentMatch.sourceSpanIds.includes(item.spanId)) {
-        adjacentMatch.sourceSpanIds.push(item.spanId);
-      }
-      adjacentMatch.anchors.push(anchor);
-      adjacentMatch.lastMonth = item.confirmedMonth;
-    } else {
-      fullPreserveDrafts.push({
-        originKind: 'raw',
-        clauseText: cleanedClause,
-        sourceSpanIds: [item.spanId],
-        anchors: [anchor],
-        lastMonth: item.confirmedMonth,
-      });
-    }
-  }
-
-  if (fullPreserveDrafts.length === 0) {
-    const fallbackCore = applyLint(
-      isScattered
-        ? project.canonicalName
-        : stripRedundantLeadingName(
-            project.finalMilestoneSummary || `完成${project.canonicalName}年度既定工作任务`,
-            project,
-          ),
-    )
-      .replace(/[。；;]+$/g, '')
-      .trim();
-    const firstItem = resolvedItems[0];
-    fullPreserveDrafts.push({
-      originKind: 'synthesized',
-      clauseText: fallbackCore || project.canonicalName.trim(),
-      sourceSpanIds: firstItem ? [firstItem.spanId] : [],
-      anchors: firstItem
-        ? [{ spanId: firstItem.spanId, rawStart: firstItem.rawStart, rawEnd: firstItem.rawEnd }]
-        : [],
-      lastMonth: firstItem?.confirmedMonth ?? 1,
-    });
-  }
-
-  // Ensure verified latest metrics & deduplicated deliverables are not lost if absent from raw clauses
-  const joinedBeforeMetrics = fullPreserveDrafts.map((c) => c.clauseText).join('；');
-  const allMetrics = [...project.latestStateMetrics, ...project.accumulatedDeliverables];
-  for (const metric of allMetrics) {
-    const val = metric.valueText.trim();
-    if (!val) continue;
-    if (joinedBeforeMetrics.includes(val)) continue;
-    if (
-      metric.numericValue !== undefined &&
-      metric.unit &&
-      joinedBeforeMetrics.includes(`${metric.numericValue}${metric.unit}`)
-    ) {
-      continue;
-    }
-    const cleanMetric = applyLint(val).replace(/[。；;]+$/g, '').trim();
-    if (!cleanMetric || fullPreserveDrafts.some((c) => c.clauseText.includes(cleanMetric))) {
-      continue;
-    }
-    const mSpanId =
-      metric.sourceSpanId && !isPlanSpanId(metric.sourceSpanId, sourceSpanIndex)
-        ? metric.sourceSpanId
-        : actualSpanIds[actualSpanIds.length - 1];
-    const mRec = mSpanId ? sourceSpanIndex?.spansById[mSpanId] : undefined;
-    const mAnchor: ClauseSourceAnchor | undefined = mSpanId
-      ? {
-          spanId: mSpanId,
-          rawStart: mRec?.rawStart ?? 0,
-          rawEnd: mRec?.rawEnd ?? cleanMetric.length,
-        }
-      : undefined;
-    fullPreserveDrafts.push({
-      originKind: 'synthesized',
-      clauseText: cleanMetric,
-      sourceSpanIds: mSpanId ? [mSpanId] : [],
-      anchors: mAnchor ? [mAnchor] : [],
-      lastMonth: metric.month,
-    });
-  }
-
-  // Concise summary baseline (complete conclusion sentence preserving key metrics)
-  const rawMilestoneBase =
-    project.finalMilestoneSummary.trim() ||
-    fullPreserveDrafts[fullPreserveDrafts.length - 1].clauseText;
-  const strippedMilestone = isScattered
-    ? rawMilestoneBase
-    : stripRedundantLeadingName(rawMilestoneBase, project);
-  const cleanMilestone = applyLint(strippedMilestone).replace(/[。；;]+$/g, '').trim();
-  const missingFromMilestone = collectMissingMetricPhrases(cleanMilestone, allMetrics);
-  const firstConciseClause = cleanMilestone.split(/[；。]/)[0]?.trim() || cleanMilestone;
-  const topMetricNote = missingFromMilestone[0]
-    ? `（${applyLint(missingFromMilestone[0]).replace(/[。；;]+$/g, '')}）`
-    : '';
-  const allItemAnchors: ClauseSourceAnchor[] = resolvedItems.map((it) => ({
-    spanId: it.spanId,
-    rawStart: it.rawStart,
-    rawEnd: it.rawEnd,
-  }));
-
-  let activeDrafts: BuiltClauseDraft[] = fullPreserveDrafts;
-
-  if (proseVerbosity === 'phase_summary') {
-    const phaseGroups: Array<{
-      phase: string;
-      months: number[];
-      texts: string[];
-      sourceSpanIds: SourceSpanId[];
-      anchors: ClauseSourceAnchor[];
-      lastMonth: number;
-    }> = [];
-
-    for (const item of resolvedItems) {
-      const cleaned = cleanedTextBySpanId.get(item.spanId);
-      if (!cleaned) continue;
-      const itemPhase =
-        project.monthlyMatrix[item.confirmedMonth]?.phase ??
-        (item.confirmedMonth === orderedMonths[0]
-          ? project.startPhase
-          : project.currentPhase);
-      const lastGroup = phaseGroups[phaseGroups.length - 1];
-      if (lastGroup && lastGroup.phase === itemPhase) {
-        if (!lastGroup.months.includes(item.confirmedMonth)) {
-          lastGroup.months.push(item.confirmedMonth);
-        }
-        if (!lastGroup.texts.includes(cleaned)) {
-          lastGroup.texts.push(cleaned);
-        }
-        if (!lastGroup.sourceSpanIds.includes(item.spanId)) {
-          lastGroup.sourceSpanIds.push(item.spanId);
-        }
-        lastGroup.anchors.push({
-          spanId: item.spanId,
-          rawStart: item.rawStart,
-          rawEnd: item.rawEnd,
-        });
-        lastGroup.lastMonth = item.confirmedMonth;
-      } else {
-        phaseGroups.push({
-          phase: itemPhase,
-          months: [item.confirmedMonth],
-          texts: [cleaned],
-          sourceSpanIds: [item.spanId],
-          anchors: [
-            {
-              spanId: item.spanId,
-              rawStart: item.rawStart,
-              rawEnd: item.rawEnd,
-            },
-          ],
-          lastMonth: item.confirmedMonth,
-        });
-      }
-    }
-
-    if (phaseGroups.length > 0) {
-      activeDrafts = phaseGroups.map((g, idx) => {
-        const monthLabel = formatMonthSpanLabel(g.months);
-        const stageSummary = g.texts.join('，');
-        let stageClause =
-          phaseGroups.length > 1 || orderedMonths.length > 1
-            ? `${monthLabel}（${g.phase}阶段）${stageSummary}`
-            : `${g.phase}阶段：${stageSummary}`;
-        if (idx === phaseGroups.length - 1) {
-          const missingOnFinal = collectMissingMetricPhrases(stageClause, allMetrics)
-            .map((m) => applyLint(m).replace(/[。；;]+$/g, '').trim())
-            .filter(Boolean);
-          if (missingOnFinal.length > 0) {
-            stageClause = `${stageClause}（${missingOnFinal.join('，')}）`;
-          }
-        }
-        return {
-          originKind: 'synthesized' as const,
-          clauseText: stageClause,
-          sourceSpanIds: g.sourceSpanIds,
-          anchors: g.anchors,
-          lastMonth: g.lastMonth,
-        };
-      });
-    }
-  } else if (proseVerbosity === 'concise_exec') {
-    let execCore = `${firstConciseClause}${topMetricNote}`;
-    if (!isScattered && !execCore.includes('完成') && project.categoryId === 1) {
-      execCore = `${execCore}，完成年度节点任务`;
-    }
-    activeDrafts = [
-      {
-        originKind: 'synthesized',
-        clauseText: execCore,
-        sourceSpanIds: [...actualSpanIds],
-        anchors: allItemAnchors,
-        lastMonth: orderedMonths[orderedMonths.length - 1] ?? 1,
-      },
-    ];
-  }
-
-  const clauseDrafts = activeDrafts;
-
-  if (isScattered) {
-    const joinedBody = ensureSentencePeriod(
-      clauseDrafts.map((c) => c.clauseText).join('；'),
-    );
-    let conciseText = ensureSentencePeriod(`${firstConciseClause}${topMetricNote}`);
-    if (conciseText.length > joinedBody.length) {
-      conciseText = joinedBody;
-    }
+  // T09: 未合并项原样输出单段（不加编号、不加标题、不加月份、不改写标点或措辞）
+  const isMerged = resolvedItems.length > 1 || project.mergeTitle !== undefined;
+  if (!isMerged) {
+    const item = resolvedItems[0];
+    const bodyText = item ? (item.cleanedItemText || item.rawText) : project.canonicalName;
+    const drafts: BuiltClauseDraft[] = item
+      ? [
+          {
+            originKind: 'raw',
+            clauseText: bodyText,
+            bodyStart: 0,
+            bodyEnd: bodyText.length,
+            sourceSpanIds: [item.spanId],
+            anchors: [
+              {
+                spanId: item.spanId,
+                rawStart: item.rawStart,
+                rawEnd: item.rawEnd,
+              },
+            ],
+            lastMonth: item.confirmedMonth,
+          },
+        ]
+      : [];
     return {
       role,
       spanSignature,
       titlePrefix: '',
-      insertedFinalText: joinedBody,
-      conciseFinalText: conciseText,
-      clauses: finalizeClauseDrafts(clauseDrafts, role, spanSignature),
+      insertedFinalText: bodyText,
+      conciseFinalText: bodyText,
+      clauses: finalizeClauseDrafts(drafts, role, spanSignature),
       actualSpanIds,
     };
   }
 
-  switch (project.categoryId) {
-    case 1:
-    case 2: {
-      const label = (project.shortCode || project.canonicalName).trim();
-      const titlePrefix = `【${label}】`;
-      const joinedCore = clauseDrafts.map((c) => c.clauseText).join('；');
-      const insertedFinalText = `，${ensureSentencePeriod(joinedCore).replace(/^，+/, '')}`;
+  // T09/T13: 人工合并项：严格按 (month, rowNumber, itemIndex, spanId) 顺序拼接
+  // - mergeTitle 非空时加 【${mergeTitle}】，并仅剥离成员从第 0 字符起精确匹配的 `${title}：` / `${title}:`
+  // - mergeTitle 为空时不加前缀，不剥离任何原文前缀
+  // - 仅剥离成员末尾边界标点 [;；。.，,]+$，完整保留内部标点与换行符
+  // - 成员之间以「；」连接，段末以「。」收尾；不跨月去重
+  const trimmedTitle = (project.mergeTitle ?? '').trim();
+  const titlePrefix = trimmedTitle ? `【${trimmedTitle}】` : '';
+  const drafts: BuiltClauseDraft[] = [];
+  const parts: string[] = [];
+  let cursor = 0;
 
-      let conciseBody = `${firstConciseClause}${topMetricNote}`;
-      if (!conciseBody.includes('完成') && project.categoryId === 1) {
-        conciseBody = `${conciseBody}，完成年度节点任务`;
-      }
-      let conciseFinalText = `，${ensureSentencePeriod(conciseBody).replace(/^，+/, '')}`;
-      if (conciseFinalText.length > insertedFinalText.length) {
-        conciseFinalText = insertedFinalText;
-      }
-      return {
-        role,
-        spanSignature,
-        titlePrefix,
-        insertedFinalText,
-        conciseFinalText,
-        clauses: finalizeClauseDrafts(clauseDrafts, role, spanSignature),
-        actualSpanIds,
-      };
-    }
-
-    case 3:
-    case 4: {
-      const titlePrefix = `[${project.canonicalName.trim()}]：`;
-      const joinedCore = clauseDrafts.map((c) => c.clauseText).join('；');
-      const insertedFinalText = ensureSentencePeriod(joinedCore);
-      let conciseFinalText = ensureSentencePeriod(`${firstConciseClause}${topMetricNote}`);
-      if (conciseFinalText.length > insertedFinalText.length) {
-        conciseFinalText = insertedFinalText;
-      }
-      return {
-        role,
-        spanSignature,
-        titlePrefix,
-        insertedFinalText,
-        conciseFinalText,
-        clauses: finalizeClauseDrafts(clauseDrafts, role, spanSignature),
-        actualSpanIds,
-      };
-    }
-
-    case 7: {
-      const joinedCore = clauseDrafts.map((c) => c.clauseText).join('；');
-      const coreTitle = extractCoreStandardTitle(project.canonicalName);
-      const wrapped = ensureCat7Guillemets(project, joinedCore);
-      if (
-        wrapped.titlePrefix === '' &&
-        coreTitle &&
-        !/《[^》]+》/.test(joinedCore) &&
-        joinedCore.includes(coreTitle)
-      ) {
-        for (const draft of clauseDrafts) {
-          if (draft.clauseText.includes(coreTitle)) {
-            draft.clauseText = draft.clauseText.replace(coreTitle, `《${coreTitle}》`);
-            break;
-          }
-        }
-      }
-      const insertedFinalText = ensureSentencePeriod(
-        clauseDrafts.map((c) => c.clauseText).join('；'),
-      );
-      const conciseWrapped = ensureCat7Guillemets(
-        project,
-        `${firstConciseClause}${topMetricNote}`,
-      );
-      let conciseFinalText = ensureSentencePeriod(conciseWrapped.bodyText);
-      if (conciseFinalText.length > insertedFinalText.length) {
-        conciseFinalText = insertedFinalText;
-      }
-      return {
-        role,
-        spanSignature,
-        titlePrefix: wrapped.titlePrefix,
-        insertedFinalText,
-        conciseFinalText,
-        clauses: finalizeClauseDrafts(clauseDrafts, role, spanSignature),
-        actualSpanIds,
-      };
-    }
-
-    case 5:
-    case 6:
-    case 8:
-    default: {
-      const joinedCore = clauseDrafts.map((c) => c.clauseText).join('；');
-      const normName = project.canonicalName.trim().replace(/[。；;，,：:\s]/g, '');
-      const normBody = joinedCore.trim().replace(/[。；;，,：:\s]/g, '');
-      const isEcho =
-        clauseDrafts.length === 1 && normName.length > 0 && normBody === normName;
-      const titlePrefix = isEcho ? '' : `${project.canonicalName.trim()}：`;
-      if (
-        isEcho &&
-        !/^(?:完成|开展|推进|编制|整理|撰写|支撑|开发|合并)/.test(
-          clauseDrafts[0].clauseText.trim(),
-        )
-      ) {
-        clauseDrafts[0].clauseText = `完成${clauseDrafts[0].clauseText.trim()}`;
-      }
-      const effectiveJoined = clauseDrafts.map((c) => c.clauseText).join('；');
-      const insertedFinalText = ensureSentencePeriod(effectiveJoined);
-      let conciseFinalText = ensureSentencePeriod(
-        isEcho ? effectiveJoined : `${firstConciseClause}${topMetricNote}`,
-      );
-      if (conciseFinalText.length > insertedFinalText.length) {
-        conciseFinalText = insertedFinalText;
-      }
-      return {
-        role,
-        spanSignature,
-        titlePrefix,
-        insertedFinalText,
-        conciseFinalText,
-        clauses: finalizeClauseDrafts(clauseDrafts, role, spanSignature),
-        actualSpanIds,
-      };
-    }
+  for (const item of resolvedItems) {
+    const rawEntry = (item.cleanedItemText || item.rawText).trim();
+    const afterTitle = stripExactMergeTitlePrefix(rawEntry, trimmedTitle);
+    const strippedPart = afterTitle.replace(/[;；。.，,]+$/g, '').trim();
+    const partText = strippedPart || afterTitle || rawEntry;
+    const bodyStart = cursor;
+    const bodyEnd = bodyStart + partText.length;
+    parts.push(partText);
+    drafts.push({
+      originKind: 'raw',
+      clauseText: partText,
+      bodyStart,
+      bodyEnd,
+      sourceSpanIds: [item.spanId],
+      anchors: [
+        {
+          spanId: item.spanId,
+          rawStart: item.rawStart,
+          rawEnd: item.rawEnd,
+        },
+      ],
+      lastMonth: item.confirmedMonth,
+    });
+    cursor = bodyEnd + 1; // '；' separator length
   }
+
+  const insertedFinalText = parts.length > 0 ? `${parts.join('；')}。` : '';
+  return {
+    role,
+    spanSignature,
+    titlePrefix,
+    insertedFinalText,
+    conciseFinalText: insertedFinalText,
+    clauses: finalizeClauseDrafts(drafts, role, spanSignature),
+    actualSpanIds,
+  };
 }
 
 function buildProjectRationale(
@@ -2355,21 +2061,8 @@ export function synthesizeAssessmentDocument(
   const proseVerbosity: ProseVerbosityOption =
     quickSelections?.proseVerbosity ?? 'full_preserve';
 
-  const applyLint = (raw: string): string => {
-    const { text, fixes } = lintInstitutionalText(raw);
-    for (const f of fixes) {
-      const dup = allFixes.some(
-        (existing) =>
-          existing.original === f.original &&
-          existing.replacement === f.replacement &&
-          existing.reason === f.reason,
-      );
-      if (!dup) {
-        allFixes.push(f);
-      }
-    }
-    return text;
-  };
+  // T10: 禁用一切自动润色、敏感词改写或标点篡改；保持原文逐字输出
+  const applyLint = (raw: string): string => raw;
 
   const allProjectsById = new Map<string, CanonicalProject>();
   for (const p of ledgerCore.projects) {
@@ -2403,96 +2096,55 @@ export function synthesizeAssessmentDocument(
       ? docFieldOverrides.jobTitle!.trim()
       : (quickSelections?.jobTitleOverride?.trim() ?? ledgerCore.meta.jobTitle.trim());
 
-  // （一）1. 全所和部门重点工作目标：docFieldOverrides > meta override > llmPatch > synthesized
-  let goalsOverview: string;
-  if (hasExplicitDocFieldOverride(docFieldOverrides, 'goalsOverview')) {
-    goalsOverview = docFieldOverrides.goalsOverview!.trim();
-  } else {
-    const rawGoalsOverview =
-      (ledgerCore.meta.annualGoalsOverviewOverride?.trim()
-        ? ledgerCore.meta.annualGoalsOverviewOverride.trim()
-        : undefined) ??
-      (llmPatch?.goalsOverview?.trim() ? llmPatch.goalsOverview.trim() : undefined) ??
-      synthesizeGoalsOverview(ledgerCore, department, priorBaseline, roleFocus);
-    goalsOverview = applyLint(rawGoalsOverview);
-  }
+  // T10: 所有非执行章节严格留空（仅保留显式 docFieldOverrides），绝不生成预设模板文案或悬挂前缀
+  const goalsOverview = hasExplicitDocFieldOverride(docFieldOverrides, 'goalsOverview')
+    ? docFieldOverrides.goalsOverview!.trim()
+    : '';
 
-  // （一）2. 部门各项工作目标（1..7，0天类别置 ""，第8类固定 ""）
-  const rawCategoryGoals = synthesizeCategoryGoals(ledgerCore);
   const categoryGoals = {} as Record<ITEICategoryId, string>;
   for (const def of ITEI_CATEGORIES) {
     const goalKey = `categoryGoals:${def.id}`;
-    if (!def.includedInAnnualGoals) {
-      categoryGoals[def.id] = '';
-    } else if (hasExplicitDocFieldOverride(docFieldOverrides, goalKey)) {
-      categoryGoals[def.id] = docFieldOverrides[goalKey]!.trim();
-    } else {
-      categoryGoals[def.id] = rawCategoryGoals[def.id]
-        ? applyLint(rawCategoryGoals[def.id])
+    categoryGoals[def.id] =
+      def.includedInAnnualGoals && hasExplicitDocFieldOverride(docFieldOverrides, goalKey)
+        ? docFieldOverrides[goalKey]!.trim()
         : '';
-    }
   }
 
-  // （二）1. 总体概述
-  let reportOverviewIntro: string;
-  if (hasExplicitDocFieldOverride(docFieldOverrides, 'reportOverviewIntro')) {
-    reportOverviewIntro = docFieldOverrides.reportOverviewIntro!.trim();
-  } else {
-    const rawReportOverviewIntro =
-      (llmPatch?.reportOverviewIntro?.trim()
-        ? llmPatch.reportOverviewIntro.trim()
-        : undefined) ?? synthesizeReportOverviewIntro(ledgerCore, roleFocus);
-    reportOverviewIntro = applyLint(rawReportOverviewIntro);
-  }
+  const reportOverviewIntro = hasExplicitDocFieldOverride(
+    docFieldOverrides,
+    'reportOverviewIntro',
+  )
+    ? docFieldOverrides.reportOverviewIntro!.trim()
+    : '';
 
-  let reportOverviewPillars: string;
-  if (hasExplicitDocFieldOverride(docFieldOverrides, 'reportOverviewPillars')) {
-    reportOverviewPillars = docFieldOverrides.reportOverviewPillars!.trim();
-  } else {
-    const rawReportOverviewPillars =
-      (llmPatch?.reportOverviewPillars?.trim()
-        ? llmPatch.reportOverviewPillars.trim()
-        : undefined) ?? synthesizeReportOverviewPillars(ledgerCore, roleFocus);
-    reportOverviewPillars = applyLint(rawReportOverviewPillars);
-  }
+  const reportOverviewPillars = hasExplicitDocFieldOverride(
+    docFieldOverrides,
+    'reportOverviewPillars',
+  )
+    ? docFieldOverrides.reportOverviewPillars!.trim()
+    : '';
 
-  // （二）2. 标志性工作成果说明
-  let flagshipSupportAchievements: string;
-  if (hasExplicitDocFieldOverride(docFieldOverrides, 'flagshipSupportAchievements')) {
-    flagshipSupportAchievements = docFieldOverrides.flagshipSupportAchievements!.trim();
-  } else {
-    let rawSupportFlagship =
-      (llmPatch?.flagshipSupportAchievements?.trim()
-        ? llmPatch.flagshipSupportAchievements.trim()
-        : undefined) ?? synthesizeFlagshipSupport(ledgerCore, explicitFlagshipProjects);
-    if (!rawSupportFlagship.startsWith('（1）支撑类')) {
-      rawSupportFlagship = `（1）支撑类：${rawSupportFlagship}`;
-    }
-    flagshipSupportAchievements = applyLint(rawSupportFlagship);
-  }
+  const flagshipSupportAchievements = hasExplicitDocFieldOverride(
+    docFieldOverrides,
+    'flagshipSupportAchievements',
+  )
+    ? docFieldOverrides.flagshipSupportAchievements!.trim()
+    : '';
 
-  let flagshipTechAchievements: string;
-  if (hasExplicitDocFieldOverride(docFieldOverrides, 'flagshipTechAchievements')) {
-    flagshipTechAchievements = docFieldOverrides.flagshipTechAchievements!.trim();
-  } else {
-    let rawTechFlagship =
-      (llmPatch?.flagshipTechAchievements?.trim()
-        ? llmPatch.flagshipTechAchievements.trim()
-        : undefined) ?? synthesizeFlagshipTech(ledgerCore, explicitFlagshipProjects);
-    if (!rawTechFlagship.startsWith('（2）技术类')) {
-      rawTechFlagship = `（2）技术类：${rawTechFlagship}`;
-    }
-    flagshipTechAchievements = applyLint(rawTechFlagship);
-  }
+  const flagshipTechAchievements = hasExplicitDocFieldOverride(
+    docFieldOverrides,
+    'flagshipTechAchievements',
+  )
+    ? docFieldOverrides.flagshipTechAchievements!.trim()
+    : '';
 
-  // （二）3. 工作执行情况（8大类别导语与项目级段落）
+  // （二）3. 工作执行情况（8大类别导语与原样/人工合并段落）
   const categoryExecutionIntro: Partial<Record<ITEICategoryId, string>> = {};
   const categorySegments = {} as Record<ITEICategoryId, RevisionSegment[]>;
 
   for (const def of ITEI_CATEGORIES) {
     const cid = def.id;
     const catLedger = ledgerCore.categories[cid];
-    const catCenti = resolveCategoryReconciledCentiDays(catLedger);
     const introFieldKey = `categoryIntro:${cid}`;
     const hasDocIntroOverride = hasExplicitDocFieldOverride(docFieldOverrides, introFieldKey);
 
@@ -2506,134 +2158,35 @@ export function synthesizeAssessmentDocument(
       categoryId: cid,
     });
 
-    if (!catLedger || (catCenti <= 0 && catLedger.projects.length === 0)) {
-      if (hasDocIntroOverride) {
-        categoryExecutionIntro[cid] = docFieldOverrides[introFieldKey]!.trim();
-      } else if (introOverrideRec) {
-        categoryExecutionIntro[cid] = introOverrideRec.customText.trim();
-      }
-      // 0 天空类别严格留空：segments = []
-      categorySegments[cid] = [];
-      continue;
-    }
-
     if (hasDocIntroOverride) {
       categoryExecutionIntro[cid] = docFieldOverrides[introFieldKey]!.trim();
     } else if (introOverrideRec) {
       categoryExecutionIntro[cid] = introOverrideRec.customText.trim();
-    } else {
-      const intro = synthesizeCategoryIntro(catLedger, ledgerCore);
-      if (intro !== undefined) {
-        categoryExecutionIntro[cid] = applyLint(intro);
-      }
     }
 
-    if (catLedger.projects.length === 0) {
-      const fallbackSeg = buildFallbackNonProjectSegment(catLedger);
-      fallbackSeg.insertedFinalText = applyLint(fallbackSeg.insertedFinalText);
-      fallbackSeg.conciseFinalText = applyLint(fallbackSeg.conciseFinalText);
-      fallbackSeg.rawConcatFallbackText = applyLint(
-        fallbackSeg.rawConcatFallbackText,
-      );
-
-      const adjOverride = lookupExactSegmentOverride({
-        segmentOverrides: options?.segmentOverrides,
-        accountScope: options?.accountScope,
-        yearKey: options?.yearKey,
-        sessionEpoch: options?.sessionEpoch,
-        role: 'category_adjustment',
-        spanSignature: fallbackSeg.spanSignature ?? `cat_adj:${cid}`,
-        categoryId: cid,
-      });
-      if (adjOverride) {
-        const adjCenti =
-          resolveCentiDaysFromNumberOrCenti(
-            catLedger.nonProjectAdjustmentCentiDays,
-            catLedger.nonProjectDaysAdjustment,
-          ) ?? catCenti;
-        const warning = detectHoursConflictWarning(adjOverride.customText, adjCenti);
-        fallbackSeg.mode = 'custom';
-        fallbackSeg.hasCustomOverride = true;
-        fallbackSeg.customText = adjOverride.customText;
-        if (warning) {
-          fallbackSeg.hoursConflictWarning = warning;
-        }
-        fallbackSeg.clauses = buildCustomOverrideClauses({
-          customText: adjOverride.customText,
-          autoClauses: fallbackSeg.clauses ?? [],
-          segmentSourceSpanIds: [],
-          role: 'category_adjustment',
-          spanSignature: fallbackSeg.spanSignature ?? `cat_adj:${cid}`,
-        });
-      }
-
-      categorySegments[cid] = [fallbackSeg];
+    // T10: 无实际条目时严格留空，不生成「未列明具体项目的核定调整工时」等占位段
+    if (!catLedger || catLedger.projects.length === 0) {
+      categorySegments[cid] = [];
       continue;
     }
 
-    let scatteredCounter = 0;
     categorySegments[cid] = catLedger.projects.map((project, idx) => {
-      const isScattered = Boolean(options?.scatteredProjectIds?.has(project.projectId));
-      const listIndexLabel = isScattered ? `（${(scatteredCounter += 1)}）` : undefined;
-
       const synthesizedProse = buildSynthesizedProjectProse(project, {
         sourceSpanIndex: ledgerCore.sourceSpanIndex,
-        isScattered,
+        isScattered: false,
         proseVerbosity,
         applyLint,
       });
-      const llmRewrite = llmPatch?.projectRewrites?.[project.projectId];
-
-      const rawDeletedEarly =
-        llmRewrite?.deletedEarlyText !== undefined
-          ? llmRewrite.deletedEarlyText
-          : buildDeletedEarlyText(project);
-      const deletedEarlyText = rawDeletedEarly
-        ? applyLint(rawDeletedEarly)
-        : undefined;
-
-      const hasLlmInsert = Boolean(llmRewrite?.insertedFinalText?.trim());
-      const insertedFinalText = hasLlmInsert
-        ? applyLint(llmRewrite!.insertedFinalText)
-        : synthesizedProse.insertedFinalText;
-
-      const conciseFinalText = applyLint(
-        llmRewrite?.conciseFinalText?.trim()
-          ? llmRewrite.conciseFinalText
-          : synthesizedProse.conciseFinalText,
-      );
-
-      const rawConcatFallbackText = applyLint(
-        buildRawConcatFallbackText(project),
-      );
-
-      let autoClauses = synthesizedProse.clauses;
-      if (hasLlmInsert) {
-        const llmCore = insertedFinalText.replace(/^，+/, '').replace(/[。；;]+$/g, '').trim();
-        autoClauses = [
-          {
-            clauseId: `cl:${synthesizedProse.role}:synthesized:0:${synthesizedProse.spanSignature || project.projectId}`,
-            originKind: 'synthesized',
-            clauseText: llmCore,
-            sourceSpanIds: [...synthesizedProse.actualSpanIds],
-            anchors: synthesizedProse.clauses.flatMap((c) => c.anchors),
-          },
-        ];
-      }
-
+      const insertedFinalText = synthesizedProse.insertedFinalText;
+      const conciseFinalText = synthesizedProse.conciseFinalText;
+      const rawConcatFallbackText = buildRawConcatFallbackText(project);
+      const autoClauses = synthesizedProse.clauses;
       const provenance = buildProjectProvenance(project, ledgerCore.sourceSpanIndex);
       const aliasesMerged = Array.from(
         new Set(project.aliases.map((a) => a.trim()).filter(Boolean)),
       );
       const phaseBadge = buildPhaseBadge(project);
-      const rationale = applyLint(
-        buildProjectRationale(
-          project,
-          allProjectsById,
-          Boolean(deletedEarlyText),
-          llmRewrite?.rationale,
-        ),
-      );
+      const rationale = buildProjectRationale(project, allProjectsById, false);
 
       const matchedOverride = lookupExactSegmentOverride({
         segmentOverrides: options?.segmentOverrides,
@@ -2666,9 +2219,7 @@ export function synthesizeAssessmentDocument(
           categoryId: cid,
           role: synthesizedProse.role,
           spanSignature: synthesizedProse.spanSignature,
-          ...(listIndexLabel ? { listIndexLabel } : {}),
           titlePrefix: synthesizedProse.titlePrefix,
-          deletedEarlyText,
           insertedFinalText,
           conciseFinalText,
           rawConcatFallbackText,
@@ -2690,13 +2241,11 @@ export function synthesizeAssessmentDocument(
         categoryId: cid,
         role: synthesizedProse.role,
         spanSignature: synthesizedProse.spanSignature,
-        ...(listIndexLabel ? { listIndexLabel } : {}),
         titlePrefix: synthesizedProse.titlePrefix,
-        deletedEarlyText,
         insertedFinalText,
         conciseFinalText,
         rawConcatFallbackText,
-        mode: deletedEarlyText ? 'pending' : 'accepted',
+        mode: 'accepted',
         clauses: autoClauses,
         provenance,
         aliasesMerged,
@@ -2706,55 +2255,16 @@ export function synthesizeAssessmentDocument(
     });
   }
 
-  // （三）自我评价及努力方向 & （四）意见建议
-  const defaultSelfEval =
-    '本人在年度工作执行中注重质量、关键节点与证据可追溯性；在科研课题推进过程中，能够将可靠性分析、数据处理与工程实现相结合，形成可复用的研究方法与技术工具；在行业与政策支撑材料编制方面，能够快速把握业务需求、系统组织数据证据链并高效完成多轮迭代修改；在数字化平台与工具链建设方面，坚持以“业务可用、数据闭环”为导向推进系统研发与持续演进，有效促进团队知识沉淀与整体科研效率提升。';
-
-  const defaultEffort =
-    '一是进一步提升科研成果的高水平发表与转化应用能力，强化高价值专利、学术论文与技术标准成果的系统布局；二是加强跨部门、跨单位需求对接与前期口径澄清，减少过程返工并提升成果一次交付通过率；三是推动已研发的产业数据系统与科研辅助工具从“可用原型”向“稳定工程化平台”演进，持续补齐自动化测试、权限审计、安全运维与数据治理能力；四是强化多线并行任务下的关键路径统筹，确保重点专项与平台建设资源投入最优。';
-
-  const defaultSuggestions =
-    '建议在部门及全所层面进一步推进产业数据底座、文档知识归档检索与AI科研辅助等共性基础能力平台化建设与规范共享，提升跨课题协同复用效率，降低科研人员重复性事务负担。';
-
-  let selfEvaluation: string;
-  if (hasExplicitDocFieldOverride(docFieldOverrides, 'selfEvaluation')) {
-    selfEvaluation = docFieldOverrides.selfEvaluation!.trim();
-  } else {
-    const baseSelfEval =
-      ledgerCore.meta.selfEvaluationOverride?.trim() ||
-      llmPatch?.selfEvaluation?.trim() ||
-      priorBaseline?.selfEvaluationSample?.trim() ||
-      synthesizeSelfEvaluationWithTags(defaultSelfEval, quickSelections?.selfEvalTags);
-    selfEvaluation = applyLint(baseSelfEval);
-  }
-
-  let effortDirections: string;
-  if (hasExplicitDocFieldOverride(docFieldOverrides, 'effortDirections')) {
-    effortDirections = docFieldOverrides.effortDirections!.trim();
-  } else {
-    const baseEffort =
-      ledgerCore.meta.effortDirectionsOverride?.trim() ||
-      llmPatch?.effortDirections?.trim() ||
-      priorBaseline?.effortDirectionsSample?.trim() ||
-      synthesizeEffortDirectionsWithPresets(
-        defaultEffort,
-        quickSelections?.selfEvalTags,
-        quickSelections?.nextYearMotto,
-      );
-    effortDirections = applyLint(baseEffort);
-  }
-
-  let suggestions: string;
-  if (hasExplicitDocFieldOverride(docFieldOverrides, 'suggestions')) {
-    suggestions = docFieldOverrides.suggestions!.trim();
-  } else {
-    suggestions = applyLint(
-      ledgerCore.meta.suggestionsOverride?.trim() ||
-        llmPatch?.suggestions?.trim() ||
-        priorBaseline?.suggestionsSample?.trim() ||
-        defaultSuggestions,
-    );
-  }
+  // （三）自我评价及努力方向 & （四）意见建议 — T10 严格留空（仅显式覆写时输出）
+  const selfEvaluation = hasExplicitDocFieldOverride(docFieldOverrides, 'selfEvaluation')
+    ? docFieldOverrides.selfEvaluation!.trim()
+    : '';
+  const effortDirections = hasExplicitDocFieldOverride(docFieldOverrides, 'effortDirections')
+    ? docFieldOverrides.effortDirections!.trim()
+    : '';
+  const suggestions = hasExplicitDocFieldOverride(docFieldOverrides, 'suggestions')
+    ? docFieldOverrides.suggestions!.trim()
+    : '';
 
   const doc: SynthesizedAssessmentDoc = {
     coverYear,
@@ -2890,6 +2400,8 @@ export function buildFinalizedDocument(
         clauseId: cl.clauseId,
         originKind: cl.originKind,
         clauseText: cl.clauseText,
+        ...(cl.bodyStart !== undefined ? { bodyStart: cl.bodyStart } : {}),
+        ...(cl.bodyEnd !== undefined ? { bodyEnd: cl.bodyEnd } : {}),
         sourceSpanIds: [...cl.sourceSpanIds],
         anchors: cl.anchors.map((a) => ({
           spanId: a.spanId,
@@ -2974,7 +2486,7 @@ export function buildFinalizedDocument(
     selfEvaluation: doc.selfEvaluation,
     effortDirections: doc.effortDirections,
     suggestions: doc.suggestions,
-    nextYearMotto: options?.quickSelections?.nextYearMotto ?? DEFAULT_NEXT_YEAR_MOTTO,
+    nextYearMotto: options?.quickSelections?.nextYearMotto ?? '',
   };
 
   return deepFreezeSnapshot(snapshot);

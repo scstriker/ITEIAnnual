@@ -181,7 +181,18 @@ function buildRunProperties(opts?: {
 }
 
 function buildTextRun(text: string, opts?: { szHalfPt?: number; bold?: boolean }): string {
-  return `<w:r>${buildRunProperties(opts)}<w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r>`;
+  const rPr = buildRunProperties(opts);
+  if (!text.includes('\n')) {
+    return `<w:r>${rPr}<w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r>`;
+  }
+  const lines = text.split('\n');
+  const inner = lines
+    .map(
+      (line, idx) =>
+        `${idx > 0 ? '<w:br/>' : ''}<w:t xml:space="preserve">${escapeXml(line)}</w:t>`,
+    )
+    .join('');
+  return `<w:r>${rPr}${inner}</w:r>`;
 }
 
 /**
@@ -254,7 +265,8 @@ function buildIndentedBodyParagraphs(rawText: string | undefined | null): string
 
 function ensurePrefixedFlagshipText(text: string, prefixLabel: '（1）支撑类：' | '（2）技术类：'): string {
   const trimmed = (text ?? '').trim();
-  if (!trimmed) return prefixLabel;
+  // T10/T12-Word: 标志性成果留空时不输出悬空前缀
+  if (!trimmed) return '';
   const normalizedCheck = trimmed.replace(/^\((\d)\)/, '（$1）');
   if (normalizedCheck.startsWith(prefixLabel.slice(0, 5))) {
     return trimmed;
@@ -1432,26 +1444,26 @@ function buildLedgerExecutionParagraphs(params: {
     const catId: ITEICategoryId = cat.id;
     const catDays = Number(ledger.categories[catId]?.reconciledDays ?? 0);
     const catCenti = ledger.categories[catId]?.reconciledCentiDays;
+    const segments = doc.categorySegments?.[catId] ?? [];
+    const positiveHours = (catCenti !== undefined ? catCenti : catDays) > 0;
 
-    if ((catCenti !== undefined ? catCenti : catDays) <= 0) {
-      // E-10 红线：0 天类别仅保留加粗分类标题，绝不写 "（0天）"，绝不写 "无"
-      reportParas.push(buildTableTextParagraph(cat.fullLabel, { align: 'left', bold: true }));
+    // T12-Word/T14: 0 天类别不输出“（0天）”，但仍须完整渲染跨栏合并至本栏的正文段落
+    reportParas.push(
+      buildTableTextParagraph(
+        positiveHours ? `${cat.fullLabel}（${formatDays(catDays, catCenti)}天）` : cat.fullLabel,
+        { align: 'left', bold: true },
+      ),
+    );
+
+    if (!positiveHours && segments.length === 0) {
       continue;
     }
-
-    reportParas.push(
-      buildTableTextParagraph(`${cat.fullLabel}（${formatDays(catDays, catCenti)}天）`, {
-        align: 'left',
-        bold: true,
-      })
-    );
 
     const intro = doc.categoryExecutionIntro?.[catId];
     if (intro && intro.trim().length > 0) {
       reportParas.push(...buildIndentedBodyParagraphs(intro));
     }
 
-    const segments = doc.categorySegments?.[catId] ?? [];
     for (const seg of segments) {
       reportParas.push(
         renderRevisionSegmentParagraph({
@@ -1493,18 +1505,17 @@ function buildFinalizedExecutionParagraphs(finalized: FinalizedDocument): string
     const centi: CentiDays =
       resolveCentiDaysFromNumberOrCenti(block.reconciledCentiDays, 0) ?? 0;
 
-    if (centi <= 0) {
-      // 0 天类别仅保留加粗分类标题，绝不写 "（0天）"，绝不写 "无"
-      reportParas.push(buildTableTextParagraph(block.fullLabel, { align: 'left', bold: true }));
+    // T12-Word/T14: 0 天类别不输出“（0天）”，但仍须完整渲染跨栏合并至本栏的正文段落
+    reportParas.push(
+      buildTableTextParagraph(
+        centi > 0 ? `${block.fullLabel}（${formatCentiDays(centi)}天）` : block.fullLabel,
+        { align: 'left', bold: true },
+      ),
+    );
+
+    if (centi <= 0 && block.segments.length === 0) {
       continue;
     }
-
-    reportParas.push(
-      buildTableTextParagraph(`${block.fullLabel}（${formatCentiDays(centi)}天）`, {
-        align: 'left',
-        bold: true,
-      })
-    );
 
     const intro =
       block.introText !== undefined
@@ -1628,7 +1639,7 @@ export async function exportFinalizedDocx(
   const employeeName = finalized.employeeName ?? '';
   const department = finalized.department ?? '';
   const jobTitle = finalized.jobTitle ?? '';
-  const authorName = employeeName.trim() || 'ITEIAnnual';
+  const authorName = '';
   const exportedAtIso = normalizeIsoTimestamp(options?.exportedAtIso);
 
   const reportExecutionParagraphs = buildFinalizedExecutionParagraphs(finalized);
@@ -1673,10 +1684,7 @@ export async function exportAnnualDocx(
   const department = ledger.document.department || ledger.meta.department || '';
   const jobTitle = ledger.document.jobTitle || ledger.meta.jobTitle || '';
 
-  const authorName =
-    (options?.authorName && options.authorName.trim().length > 0
-      ? options.authorName.trim()
-      : employeeName) || 'ITEIAnnual';
+  const authorName = (options?.authorName ?? '').trim();
   const exportedAtIso = normalizeIsoTimestamp(options?.exportedAtIso);
 
   const rawAttachments = ledger.meta.attachments ?? [];

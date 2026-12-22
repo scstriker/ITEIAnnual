@@ -36,6 +36,7 @@ import {
   adoptAllRecommendedCandidates,
   changeEntityCategory,
   computeArbitrationEvidenceFingerprint,
+  createAtomicEntityPartition,
   createEntityPartitionFromDisambiguation,
   manualMergeEntities,
   pruneInvalidatedArbitrationSelections,
@@ -1032,9 +1033,8 @@ export async function rebuildMigratedPartitionWithEngine(
 export async function runAnnualSynthesisPipeline(
   options: PipelineBuildOptions,
 ): Promise<PipelineStageState> {
-  const priorBaseline = options.priorDocxBuffer
-    ? await parsePriorAnnualDocx(options.priorDocxBuffer)
-    : (options.priorBaseline ?? null);
+  // B4 统一入口：不读取/解析旧年度 Word 作为文案或消歧种子；仅保留显式传入的 priorBaseline 兼容引用
+  const priorBaseline = options.priorBaseline ?? null;
 
   const targetYear =
     typeof options.metaOverrides?.year === 'number' &&
@@ -1047,10 +1047,14 @@ export async function runAnnualSynthesisPipeline(
     seedReports: options.seedReports,
   });
 
-  let disambiguation = disambiguateProjects(bundle, priorBaseline);
-  if (options.llmDisambiguationPatch) {
-    disambiguation = applyLlmDisambiguationPatch(disambiguation, options.llmDisambiguationPatch);
-  }
+  // B4 统一入口：主流程跳过消歧、推荐与自动合并，直接建立 1:1 原子实体分区
+  const disambiguation: DisambiguationResult = {
+    clusters: [],
+    baseClusters: [],
+    discardedSpanIds: [],
+    arbitrations: [],
+    mergeCandidates: [],
+  };
 
   const resolvedMeta: UserMetaSupplement = {
     year: targetYear || bundle.year || 2026,
@@ -1067,32 +1071,9 @@ export async function runAnnualSynthesisPipeline(
     attachments: options.metaOverrides?.attachments,
   };
 
-  let entityPartition: EntityPartitionState;
-  let effectiveSelectedOptions = options.selectedArbitrationOptions;
-
-  if (options.entityPartition) {
-    entityPartition = options.entityPartition;
-  } else {
-    const partitionSeedDisambig: DisambiguationResult = options.llmDisambiguationPatch
-      ? { ...disambiguation, baseClusters: disambiguation.clusters }
-      : disambiguation;
-    entityPartition = createEntityPartitionFromDisambiguation({
-      bundle,
-      disambiguation: partitionSeedDisambig,
-    });
-    if (options.adoptRecommendedCandidates) {
-      const adopted = adoptAllRecommendedCandidates({
-        partition: entityPartition,
-        candidates: disambiguation.mergeCandidates ?? [],
-        arbitrations: disambiguation.arbitrations,
-        selectedOptions: effectiveSelectedOptions,
-        bundle,
-        identitySlotsBySpanId: disambiguation.identitySlotsBySpanId,
-      });
-      entityPartition = adopted.partition;
-      effectiveSelectedOptions = adopted.selectedOptions;
-    }
-  }
+  const entityPartition: EntityPartitionState =
+    options.entityPartition ?? createAtomicEntityPartition(bundle);
+  const effectiveSelectedOptions = options.selectedArbitrationOptions;
 
   const recomputed = recomputeWorkbenchFromPartition({
     bundle,

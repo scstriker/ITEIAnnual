@@ -2078,7 +2078,7 @@ export function buildSlideDeckFromDocument(
 ): SlideDeckCompiled {
   const density: PptDensityOption = options?.pptDensity ?? 'comprehensive';
   const nextYearMotto: NextYearMotto =
-    options?.nextYearMotto ?? finalized.nextYearMotto ?? DEFAULT_NEXT_YEAR_MOTTO;
+    options?.nextYearMotto ?? (finalized.nextYearMotto || DEFAULT_NEXT_YEAR_MOTTO);
   const optionsRevision = options?.optionsRevision ?? 0;
 
   const capacityWarnings: string[] = [];

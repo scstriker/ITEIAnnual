@@ -137,6 +137,8 @@ export interface ClauseProvenance {
   clauseId: string;
   originKind: ClauseOriginKind;
   clauseText: string;
+  bodyStart?: number;
+  bodyEnd?: number;
   sourceSpanIds: SourceSpanId[];
   anchors: ClauseSourceAnchor[];
 }
@@ -772,7 +774,7 @@ export interface FinalizedDocument {
   selfEvaluation: string;
   effortDirections: string;
   suggestions: string;
-  nextYearMotto: NextYearMotto;
+  nextYearMotto: NextYearMotto | '';
 }
 
 // ============================================================================

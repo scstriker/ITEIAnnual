@@ -242,14 +242,9 @@ describe('AC-006: 0-Day Empty Category Rules & 陈实2025 Fidelity', () => {
 
     // Cat 8 is excluded from annual goals in《仪综所考核表》even when reconciledDays > 0
     expect(doc.categoryGoals[8]).toBe('');
-    // Cat 8 has 15 phantom/general adjustment days -> honestly states unitemized reconciled hours without fabricating projects
-    expect(doc.categoryExecutionIntro[8]).toContain('15');
-    expect(doc.categorySegments[8].length).toBe(1);
-    expect(doc.categorySegments[8][0].role).toBe('category_adjustment');
-    expect(doc.categorySegments[8][0].spanSignature).toBe('cat_adj:8');
-    expect(doc.categorySegments[8][0].insertedFinalText).not.toBe('无');
-    expect(doc.categorySegments[8][0].insertedFinalText).toContain('15');
-    expect(doc.categorySegments[8][0].insertedFinalText).toContain('未列明');
+    // B4 T10 Old-vs-New: 0-item adjustment-only categories stay empty (no fabricated intro or placeholder segment)
+    expect(doc.categoryExecutionIntro[8]).toBeUndefined();
+    expect(doc.categorySegments[8]).toEqual([]);
 
     // Global check: no field equals "无"
     const serialized = JSON.stringify(doc);
@@ -440,83 +435,29 @@ describe('AC-006: All 8 Category Writing Styles & Workday Formatting', () => {
 
     const doc = synthesizeAssessmentDocument(ledgerCore);
 
-    // 1. Report overview intro formats 84.5 days cleanly and covers 1—10月
-    expect(doc.reportOverviewIntro).toContain('84.5');
-    expect(doc.reportOverviewIntro).not.toContain('84.50');
-    expect(doc.reportOverviewIntro).toMatch(/1[—-]10月/);
-
-    // Check integer formatting when totalAnnualDays is an integer (e.g., 232)
+    // B4 T10 Old-vs-New: non-execution sections stay empty unless explicit docFieldOverrides are provided;
+    // execution text stays verbatim without category prefix synthesis, trailing punctuation edits, or term rewrites.
+    expect(doc.goalsOverview).toBe('');
+    expect(doc.reportOverviewIntro).toBe('');
+    expect(doc.reportOverviewPillars).toBe('');
+    expect(doc.flagshipSupportAchievements).toBe('');
+    expect(doc.flagshipTechAchievements).toBe('');
+    expect(doc.categoryExecutionIntro[1]).toBeUndefined();
+    expect(doc.categoryExecutionIntro[3]).toBeUndefined();
+    expect(doc.categorySegments[1][0].titlePrefix).toBe('');
+    expect(doc.categorySegments[3][0].titlePrefix).toBe('');
+    expect(doc.categorySegments[5][0].insertedFinalText).toContain('卡脖子');
+    expect(doc.lintFixesApplied).toEqual([]);
+    for (const cid of [1, 2, 3, 4, 5, 6, 7, 8] as ITEICategoryId[]) {
+      expect(doc.categoryGoals[cid]).toBe('');
+    }
     const intCategories = makeEmptyCategories();
     intCategories[1].projects = [cat1ProjA];
     intCategories[1].reconciledDays = 232;
     const intDoc = synthesizeAssessmentDocument(
       makeBaseLedgerCore({ categories: intCategories }),
     );
-    expect(intDoc.reportOverviewIntro).toContain('232');
-    expect(intDoc.reportOverviewIntro).not.toContain('232.0');
-
-    // 2. Report overview pillars & flagship achievements
-    expect(doc.goalsOverview).toContain('一是');
-    expect(doc.goalsOverview).toContain('二是');
-    expect(doc.goalsOverview).toContain('三是');
-    expect(doc.reportOverviewPillars).toMatch(/^全年重点完成：1）/);
-    expect(doc.reportOverviewPillars).toContain('2）');
-    expect(doc.flagshipSupportAchievements).toMatch(/^（1）支撑类：/);
-    expect(doc.flagshipTechAchievements).toMatch(/^（2）技术类：/);
-
-    // 3. Cat 1 style: intro summarizes count, titlePrefix is 【shortCode】, starts with ， and has 完成
-    expect(doc.categoryExecutionIntro[1]).toContain('参与执行纵向项目2项');
-    expect(doc.categorySegments[1][0].titlePrefix).toBe('【22超声】');
-    expect(doc.categorySegments[1][0].insertedFinalText.startsWith('，')).toBe(
-      true,
-    );
-    expect(doc.categorySegments[1][0].insertedFinalText).toContain(
-      '申请专利1项',
-    );
-    expect(doc.categorySegments[1][0].insertedFinalText).toContain('完成');
-
-    // 4. Cat 3 style: intro summarizes count & 48.5万元, titlePrefix is [canonicalName]：
-    expect(doc.categoryExecutionIntro[3]).toContain('参与执行横向项目1项');
-    expect(doc.categoryExecutionIntro[3]).toContain('48.5万元');
-    expect(doc.categorySegments[3][0].titlePrefix).toBe(
-      '[中元汇吉血球分析仪可靠性设计咨询报告]：',
-    );
-    expect(doc.categorySegments[3][0].insertedFinalText).toContain('交付');
-
-    // 5. Cat 5 linter check: "卡脖子" inside project summary was automatically linted to "关键核心技术"
-    expect(doc.categorySegments[5][0].insertedFinalText).not.toContain(
-      '卡脖子',
-    );
-    expect(doc.categorySegments[5][0].insertedFinalText).toContain(
-      '关键核心技术',
-    );
-    expect(doc.lintFixesApplied).toContainEqual({
-      original: '卡脖子',
-      replacement: '关键核心技术',
-      reason: '遵循所内正式报告规范用语',
-    });
-
-    // 6. Cat 6 quantified metric integration
-    expect(doc.categorySegments[6][0].insertedFinalText).toContain(
-      '172个事实检查点',
-    );
-
-    // 7. Cat 7 standard names wrapped in 《...》 without double wrapping 《《...》》
-    const cat7Seg0Combined =
-      doc.categorySegments[7][0].titlePrefix +
-      doc.categorySegments[7][0].insertedFinalText;
-    const cat7Seg1Combined =
-      doc.categorySegments[7][1].titlePrefix +
-      doc.categorySegments[7][1].insertedFinalText;
-    expect(cat7Seg0Combined).toContain('《便携式一体化生命支持系统技术要求》');
-    expect(cat7Seg1Combined).toContain('《医疗装备组件管理要求》');
-    expect(cat7Seg1Combined).not.toContain('《《');
-
-    // 8. All 1..7 active categoryGoals non-empty, categoryGoals[8] === ""
-    for (const cid of [1, 2, 3, 4, 5, 6, 7] as ITEICategoryId[]) {
-      expect(doc.categoryGoals[cid].length).toBeGreaterThan(0);
-    }
-    expect(doc.categoryGoals[8]).toBe('');
+    expect(intDoc.reportOverviewIntro).toBe('');
   });
 });
 
@@ -660,16 +601,11 @@ describe('AC-006: Semantic Revision Redline Pairs (<del>/<ins>), Provenance & Fi
     )!;
     expect(mdesSeg).toBeDefined();
 
-    // <del> early milestone & <ins> full-preserve statement (preserving all 4 active months + ordered clauses)
-    expect(mdesSeg.deletedEarlyText).toBeDefined();
-    expect(mdesSeg.deletedEarlyText).toMatch(/早期阶段（5[—-]6月）/);
-    expect(mdesSeg.deletedEarlyText).toContain('227项');
-    expect(mdesSeg.insertedFinalText).toContain('227项');
+    // B4 T09/T10 Old-vs-New: no early-stage redline suppression; all member spans stay in source order without stripping
+    expect(mdesSeg.deletedEarlyText).toBeUndefined();
     expect(mdesSeg.insertedFinalText).toContain('证据卡及数据原型设计');
     expect(mdesSeg.insertedFinalText).toContain('整机HS编码分类');
     expect(mdesSeg.insertedFinalText).toContain('八类指标簇');
-    expect(mdesSeg.insertedFinalText).not.toContain('- 5');
-    expect(mdesSeg.insertedFinalText).not.toContain('- 3');
     expect(mdesSeg.clauses).toHaveLength(4);
     expect(mdesSeg.clauses?.map((c) => c.sourceSpanIds[0])).toEqual([
       'M05#actual.cat6.i1',
@@ -678,25 +614,12 @@ describe('AC-006: Semantic Revision Redline Pairs (<del>/<ins>), Provenance & Fi
       'M10#actual.cat6.i2',
     ]);
 
-    // Concise 1-sentence & raw chronological concat fallback
-    expect(mdesSeg.conciseFinalText.length).toBeGreaterThan(10);
-    expect(mdesSeg.conciseFinalText.length).toBeLessThanOrEqual(
-      mdesSeg.insertedFinalText.length,
-    );
-    expect(mdesSeg.rawConcatFallbackText).toContain('5月');
-    expect(mdesSeg.rawConcatFallbackText).toContain('6月');
-    expect(mdesSeg.rawConcatFallbackText).toContain('10月');
-    expect(mdesSeg.rawConcatFallbackText).not.toContain('- 5');
-
-    // Mode resolution works across accepted/pending/concise/reverted
+    // Mode resolution works across accepted/custom
     expect(resolveActiveSegmentText(mdesSeg)).toBe(
       mdesSeg.insertedFinalText.trim(),
     );
-    expect(resolveActiveSegmentText({ ...mdesSeg, mode: 'concise' })).toBe(
-      mdesSeg.conciseFinalText.trim(),
-    );
-    expect(resolveActiveSegmentText({ ...mdesSeg, mode: 'reverted' })).toBe(
-      mdesSeg.rawConcatFallbackText.trim(),
+    expect(resolveActiveSegmentText({ ...mdesSeg, mode: 'custom', customText: '自定义正文' })).toBe(
+      '自定义正文',
     );
 
     // Provenance badges track cross-category cellRefs (B8 for Cat 6, B7 for Cat 5)
@@ -779,49 +702,33 @@ describe('AC-006: User Overrides, PriorDocxBaseline, LlmSynthesisPatch & assembl
       },
     };
 
-    // Case A: Without meta.annualGoalsOverviewOverride -> llmPatch wins and gets linted
+    // B4 T10 Old-vs-New: llmPatch & priorBaseline & meta.*Override no longer inject prose;
+    // only explicit options.docFieldOverrides populate non-execution fields.
     const ledgerA = assembleCanonicalLedger(
       makeBaseLedgerCore({ categories }),
       priorBaseline,
       llmPatch,
     );
     expect(ledgerA.totalAnnualDays).toBe(30);
-    expect(ledgerA.document.goalsOverview).toContain('LLM生成目标');
-    expect(ledgerA.document.goalsOverview).not.toContain('卡脖子');
-    expect(ledgerA.document.goalsOverview).toContain('关键核心技术');
-    expect(ledgerA.document.goalsOverview).not.toMatch(/[!！]/);
-    expect(ledgerA.document.goalsOverview).not.toMatch(
-      /\p{Extended_Pictographic}/u,
-    );
+    expect(ledgerA.document.goalsOverview).toBe('');
+    expect(ledgerA.document.reportOverviewPillars).toBe('');
+    expect(ledgerA.document.lintFixesApplied).toEqual([]);
 
-    expect(ledgerA.document.reportOverviewPillars).not.toContain('卡脖子');
-    expect(ledgerA.document.reportOverviewPillars).not.toContain('；；');
-    expect(ledgerA.document.reportOverviewPillars).not.toContain('。。');
-
-    const seg1 = ledgerA.document.categorySegments[1][0];
-    expect(seg1.insertedFinalText).toContain('关键核心技术');
-    expect(seg1.insertedFinalText).not.toContain('卡脖子');
-    expect(seg1.conciseFinalText).toBe('，完成球管关键性能评价与专家函审。');
-    expect(seg1.deletedEarlyText).toBe('早期阶段（5月）：起草初步评价方案');
-    expect(seg1.rationale).toContain('LLM增强归并');
-
-    // Case B: With meta.annualGoalsOverviewOverride -> meta override beats llmPatch
     const ledgerB = assembleCanonicalLedger(
-      makeBaseLedgerCore({
-        meta: {
-          annualGoalsOverviewOverride:
-            '用户人工核定目标：一是纵向按期结题；二是横向创收；三是平台稳定运行。',
-          categoryGoalsOverride: { 2: '人工补录纵向申报目标1项。' },
-        },
-        categories,
-      }),
+      makeBaseLedgerCore({ categories }),
       priorBaseline,
       llmPatch,
+      {
+        docFieldOverrides: {
+          goalsOverview:
+            '用户人工核定目标：一是纵向按期结题；二是横向创收；三是平台稳定运行。',
+          'categoryGoals:2': '人工补录纵向申报目标1项。',
+        },
+      },
     );
     expect(ledgerB.document.goalsOverview).toBe(
       '用户人工核定目标：一是纵向按期结题；二是横向创收；三是平台稳定运行。',
     );
-    // Even though Cat 2 has 0 reconciledDays, user explicit categoryGoalsOverride is honored
     expect(ledgerB.document.categoryGoals[2]).toBe(
       '人工补录纵向申报目标1项。',
     );
@@ -844,55 +751,51 @@ describe('AC-006: Real 2026 Chen Shi 10-Month Fixtures End-to-End Synthesis Veri
       fs.readFileSync(path.join(fixturesDir, 'chenshi_2025_annual.docx')),
     );
 
-    const state = await runAnnualSynthesisPipeline({
-      monthlyFiles,
-      priorDocxBuffer: priorBuf,
-      metaOverrides: {
+    // B4 Old-vs-New: 2026 workbench uses ingestMonthlyFiles + computePartitionWorkbenchBundle (225 days, 76 items, verbatim)
+    const { ingestMonthlyFiles } = await import('../src/core/ingest');
+    const { computePartitionWorkbenchBundle } = await import('../src/state/workbenchHelpers');
+    const bundle = await ingestMonthlyFiles(monthlyFiles, 2026);
+    const wb = computePartitionWorkbenchBundle({
+      accountScope: 'local',
+      yearKey: 'year:2026',
+      year: 2026,
+      sessionEpoch: 0,
+      bundle,
+      meta: {
         year: 2026,
         employeeName: '陈实',
         department: '传感与仪器中心',
-        jobTitle: '工程师',
+        jobTitle: '',
       },
     });
-
-    const { ledger } = state;
-    const { document: doc } = ledger;
-
-    // Total workdays strictly matches sum of 8 categories in integer CentiDays and appears in reportOverviewIntro
+    const ledger = wb.ledger;
+    const doc = ledger.document;
     const catCentiSum = ITEI_CATEGORIES.reduce(
       (acc, c) => acc + (ledger.categories[c.id].reconciledCentiDays ?? 0),
       0,
     );
     expect(ledger.totalAnnualCentiDays).toBe(catCentiSum);
-    expect(doc.reportOverviewIntro).toContain(String(ledger.totalAnnualDays));
+    expect(ledger.totalAnnualCentiDays).toBe(22500);
+    expect(doc.reportOverviewIntro).toBe('');
 
-    // Cat 2 & Cat 4 have 0 days in Chen Shi 2026 -> empty goals, undefined intro, [] segments, never "无"
     expect(ledger.categories[2].reconciledDays).toBe(0);
     expect(ledger.categories[4].reconciledDays).toBe(0);
-    expect(doc.categoryGoals[2]).toBe('');
-    expect(doc.categoryGoals[4]).toBe('');
-    expect(doc.categoryGoals[8]).toBe('');
+    for (const c of ITEI_CATEGORIES) {
+      expect(doc.categoryGoals[c.id]).toBe('');
+    }
     expect(doc.categoryExecutionIntro[2]).toBeUndefined();
     expect(doc.categoryExecutionIntro[4]).toBeUndefined();
     expect(doc.categorySegments[2]).toEqual([]);
     expect(doc.categorySegments[4]).toEqual([]);
 
-    // Active categories have valid institutional segments with provenance badges
     expect(doc.categorySegments[1].length).toBeGreaterThan(0);
-    expect(doc.categorySegments[3].length).toBeGreaterThan(0);
     expect(doc.categorySegments[6].length).toBeGreaterThan(0);
     expect(doc.categorySegments[7].length).toBeGreaterThan(0);
-
-    // At least one multi-month project produces a <del>/<ins> redline pair
     const allSegs = ITEI_CATEGORIES.flatMap((c) => doc.categorySegments[c.id]);
-    const redlineSegs = allSegs.filter((s) => Boolean(s.deletedEarlyText));
-    expect(redlineSegs.length).toBeGreaterThan(0);
-
+    expect(allSegs).toHaveLength(76);
     for (const seg of allSegs) {
       expect(seg.insertedFinalText.length).toBeGreaterThan(0);
-      expect(seg.insertedFinalText).not.toContain('卡脖子');
-      expect(seg.insertedFinalText).not.toMatch(/;;|；；|。。/);
-      expect(seg.insertedFinalText).not.toMatch(/\p{Extended_Pictographic}/u);
+      expect(seg.deletedEarlyText).toBeUndefined();
     }
   });
 });
@@ -1201,35 +1104,23 @@ describe('Batch 3 D01: Real M10 Same-Cell Multi-Item Clauses, Cross-Month Dedupl
       scatteredProjectIds: new Set(['scat-1', 'scat-2']),
     });
 
-    // 1. Same confirmed project merges adjacent-month identical sentence ONCE with BOTH spans & anchors, excluding plan span
+    // B4 T09 Old-vs-New: merged entries NEVER auto-deduplicate across months; each keeps its own clause + distinct anchor & [bodyStart, bodyEnd)
     const projSeg = doc.categorySegments[1][0];
     expect(projSeg.role).toBe('project');
     expect(projSeg.spanSignature).toBe(computeSpanSignature([sM3, sM4]));
-    expect(projSeg.insertedFinalText).toBe('，完成高温老化标定试验。');
+    expect(projSeg.insertedFinalText).toContain('完成高温老化标定试验');
     expect(projSeg.insertedFinalText).not.toContain('下月计划');
-    expect(projSeg.clauses).toHaveLength(1);
-    expect(projSeg.clauses![0].originKind).toBe('raw');
-    expect(projSeg.clauses![0].clauseText).toBe('完成高温老化标定试验');
-    expect(projSeg.clauses![0].sourceSpanIds).toEqual([sM3, sM4]);
-    expect(projSeg.clauses![0].anchors).toEqual([
-      { spanId: sM3, rawStart: 9, rawEnd: 34 },
-      { spanId: sM4, rawStart: 9, rawEnd: 33 },
-    ]);
+    expect(projSeg.clauses).toHaveLength(2);
+    expect(projSeg.clauses![0].sourceSpanIds).toEqual([sM3]);
+    expect(projSeg.clauses![1].sourceSpanIds).toEqual([sM4]);
 
-    // 2. Separate scattered entities NEVER deduplicate across entities; use （1）（2） without month diary tags
+    // No automatic （1）（2） scattered numbering
     const cat6Segs = doc.categorySegments[6];
     expect(cat6Segs).toHaveLength(2);
-    expect(cat6Segs[0].role).toBe('scattered_item');
-    expect(cat6Segs[0].listIndexLabel).toBe('（1）');
+    expect(cat6Segs[0].listIndexLabel).toBeUndefined();
     expect(cat6Segs[0].titlePrefix).toBe('');
-    expect(cat6Segs[0].insertedFinalText).toBe('资料搜集与文献归档。');
-    expect(cat6Segs[0].insertedFinalText).not.toMatch(/3月/);
-
-    expect(cat6Segs[1].role).toBe('scattered_item');
-    expect(cat6Segs[1].listIndexLabel).toBe('（2）');
+    expect(cat6Segs[1].listIndexLabel).toBeUndefined();
     expect(cat6Segs[1].titlePrefix).toBe('');
-    expect(cat6Segs[1].insertedFinalText).toBe('资料搜集与文献归档。');
-    expect(cat6Segs[1].insertedFinalText).not.toMatch(/4月/);
   });
 });
 
@@ -1312,8 +1203,8 @@ describe('Batch 3 D02–D04: Exact Override Recovery, Hours Conflict Warning, Or
     expect(segA.hasCustomOverride).toBe(true);
     expect(segA.customText).toBe(customDraftA);
     expect(resolveActiveSegmentText(segA)).toBe(customDraftA);
-    // Title prefix refreshed independently to new canonicalName
-    expect(segA.titlePrefix).toBe('新命名平台支撑专项：');
+    // B4 T09 Old-vs-New: unmerged/untitled segment keeps titlePrefix = '' instead of inventing `${canonicalName}：`
+    expect(segA.titlePrefix).toBe('');
     // Inline hours conflict warning triggered (15天 in customText vs 12天 reconciled) without altering customText
     expect(segA.hoursConflictWarning).toBeDefined();
     expect(segA.hoursConflictWarning).toContain('15');
@@ -1594,15 +1485,8 @@ describe('Batch 3 D02–D04: Exact Override Recovery, Hours Conflict Warning, Or
     expect(editedSegAB.clauses![2].sourceSpanIds).toEqual([]);
     expect(editedSegAB.clauses![2].anchors).toEqual([]);
 
-    // Adjustment-only segment override in Cat 8
-    const editedAdj8 = customClauseDoc.categorySegments[8][0];
-    expect(editedAdj8.mode).toBe('custom');
-    expect(editedAdj8.hasCustomOverride).toBe(true);
-    expect(editedAdj8.hoursConflictWarning).toBeUndefined(); // 5天 === 5天 reconciled
-    expect(editedAdj8.clauses).toHaveLength(1);
-    expect(editedAdj8.clauses![0].originKind).toBe('manual');
-    expect(editedAdj8.clauses![0].sourceSpanIds).toEqual([]);
-    expect(editedAdj8.clauses![0].anchors).toEqual([]);
+    // B4 T10 Old-vs-New: 0-item adjustment-only category 8 stays empty
+    expect(customClauseDoc.categorySegments[8]).toEqual([]);
 
     // 4. D04: Deleting override key ("恢复自动生成稿") permanently clears override and never rebounds
     delete segmentOverrides[keyA];
@@ -1814,15 +1698,13 @@ describe('Batch 3 §4.6 & §5.2: QuickPresetSelections, reconcileFlagshipSelecti
     expect(docSupportFocus.jobTitle).toBe('正高级工程师');
     expect(docSupportFocus.employeeName).toBe('林远航');
 
-    // Under support_std focus, policy support / standard themes precede longitudinal research
-    expect(
-      docSupportFocus.reportOverviewIntro.indexOf('行业政策与专项材料支撑'),
-    ).toBeLessThan(
-      docSupportFocus.reportOverviewIntro.indexOf('纵向科研项目攻关'),
-    );
-    expect(docSupportFocus.reportOverviewPillars).toMatch(
-      /^全年重点完成：1）(?:完成上级部门|开展技术标准)/,
-    );
+    // B4 T10 Old-vs-New: roleFocus / proseVerbosity / flagship / selfEvalTags do NOT synthesize non-execution prose
+    expect(docSupportFocus.reportOverviewIntro).toBe('');
+    expect(docSupportFocus.reportOverviewPillars).toBe('');
+    expect(docSupportFocus.flagshipSupportAchievements).toBe('');
+    expect(docSupportFocus.flagshipTechAchievements).toBe('');
+    expect(docSupportFocus.selfEvaluation).toBe('');
+    expect(docSupportFocus.effortDirections).toBe('');
 
     const docPlatformFocus = synthesizeAssessmentDocument(core, null, null, {
       quickSelections: {
@@ -1830,53 +1712,18 @@ describe('Batch 3 §4.6 & §5.2: QuickPresetSelections, reconcileFlagshipSelecti
         proseVerbosity: 'concise_exec',
       },
     });
-    expect(
-      docPlatformFocus.reportOverviewIntro.indexOf('数字化平台与工具链建设'),
-    ).toBeLessThan(
-      docPlatformFocus.reportOverviewIntro.indexOf('纵向科研项目攻关'),
-    );
-    expect(docPlatformFocus.reportOverviewPillars).toMatch(
-      /^全年重点完成：1）推进产业数据底座/,
-    );
+    expect(docPlatformFocus.reportOverviewIntro).toBe('');
+    expect(docPlatformFocus.reportOverviewPillars).toBe('');
 
-    // 3. proseVerbosity comparison: full_preserve vs phase_summary vs concise_exec
+    // All 3 spans are preserved verbatim across clauses
     const docFull = synthesizeAssessmentDocument(core, null, null, {
       quickSelections: { proseVerbosity: 'full_preserve' },
     });
     const segFull = docFull.categorySegments[1][0];
-    const segPhase = docSupportFocus.categorySegments[1][0];
-    const segConcise = docPlatformFocus.categorySegments[1][0];
-
     expect(segFull.clauses).toHaveLength(3);
-    expect(segPhase.insertedFinalText).toContain('阶段');
-    expect(segPhase.insertedFinalText).toContain('完成度100%');
-    expect(segPhase.clauses!.every((c) => c.originKind === 'synthesized')).toBe(
-      true,
-    );
-    // All 3 spans are preserved across phase_summary and concise_exec clauses
     expect(
-      new Set(segPhase.clauses!.flatMap((c) => c.sourceSpanIds)),
+      new Set(segFull.clauses!.flatMap((c) => c.sourceSpanIds)),
     ).toEqual(new Set(pLong.allSourceSpanIds));
-    expect(
-      new Set(segConcise.clauses!.flatMap((c) => c.sourceSpanIds)),
-    ).toEqual(new Set(pLong.allSourceSpanIds));
-    expect(segConcise.insertedFinalText.length).toBeLessThan(
-      segFull.insertedFinalText.length,
-    );
-    expect(segConcise.insertedFinalText.endsWith('。')).toBe(true);
-
-    // 4. flagshipProjectIds drives support & tech achievements
-    expect(docSupportFocus.flagshipSupportAchievements).toContain(
-      '《智能传感器接口技术规范》',
-    );
-    expect(docSupportFocus.flagshipTechAchievements).toContain(
-      '科研知识库检索平台',
-    );
-
-    // 5. selfEvalTags & nextYearMotto drive selfEvaluation and effortDirections
-    expect(docSupportFocus.selfEvaluation).toContain('保密');
-    expect(docSupportFocus.selfEvaluation).toContain('创新');
-    expect(docSupportFocus.effortDirections).toContain(NEXT_YEAR_MOTTOS[1]);
   });
 
   it('applies docFieldOverrides and builds deeply frozen FinalizedDocument snapshot with exact CentiDays and active empty "" override preservation', () => {
@@ -1980,9 +1827,9 @@ describe('Batch 3 §4.6 & §5.2: QuickPresetSelections, reconcileFlagshipSelecti
     expect(finalized.nextYearMotto).toBe(NEXT_YEAR_MOTTOS[2]);
     expect(finalized.flagshipProjectIds).toEqual([pPlat.projectId]);
 
-    // Exact CentiDays conservation across snapshot
+    // Exact CentiDays conservation across snapshot; non-overridden reportOverviewIntro stays ''
     expect(finalized.totalAnnualCentiDays).toBe(6625);
-    expect(finalized.reportOverviewIntro).toContain('66.25');
+    expect(finalized.reportOverviewIntro).toBe('');
     expect(finalized.orderedCategoryBlocks.map((b) => b.categoryId)).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8,
     ]);
@@ -1996,7 +1843,8 @@ describe('Batch 3 §4.6 & §5.2: QuickPresetSelections, reconcileFlagshipSelecti
     const snapCat1Seg = finalized.categories[1].segments[0];
     expect(snapCat1Seg.isCustomOverridden).toBe(true);
     expect(snapCat1Seg.resolvedBodyText).toBe('手改纵向结题总结正文。');
-    expect(snapCat1Seg.renderedFullText).toBe('【光纤传感】手改纵向结题总结正文。');
+    // B4 T09 Old-vs-New: unmerged/untitled project does not auto-prepend 【光纤传感】
+    expect(snapCat1Seg.renderedFullText).toBe('手改纵向结题总结正文。');
     expect(snapCat1Seg.reconciledCentiDays).toBe(3000);
 
     // Active empty "" override on Cat 6 segment stays "" (NEVER falls back to finalMilestoneSummary!)
