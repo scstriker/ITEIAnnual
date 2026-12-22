@@ -14,11 +14,13 @@ import {
   type PptDensityOption,
   type QuickPresetSelections,
   type QuickWizardStep,
+  type YearKey,
 } from './core/contract';
 import {
   assembleIngestionBundleFromReports,
   computeFileBufferHash,
   inspectMonthlyUploadBatch,
+  isPlaceholderEmployeeName,
   rebindParsedReportMonth,
   type DuplicateUploadRecord,
 } from './core/ingest';
@@ -42,10 +44,11 @@ import { exportDeliverableBundleZip } from './exporters/zipExporter';
 import {
   createDefaultPptDisplayOptions,
   createDefaultQuickPresetSelections,
+  parseYearFromYearKey,
   type PersistedSegmentOverride,
   type PersistedSourceMonthRecord,
 } from './core/accountStore';
-import { sanitizeSameOriginAuthPath } from './state/sessionFence';
+import { sanitizeSameOriginAuthPath, type CapturedSessionFence } from './state/sessionFence';
 import { useAnnualSession } from './state/useAnnualSession';
 import {
   DOCX_MIME, PPTX_MIME, ZIP_MIME,
@@ -86,6 +89,7 @@ export function App(props: AppProps = {}): JSX.Element {
   const [duplicateFiles, setDuplicateFiles] = useState<DuplicateUploadRecord[]>([]);
   const [isolatedFiles, setIsolatedFiles] = useState<IsolatedUploadRecord[]>([]);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [isReadingUpload, setIsReadingUpload] = useState(false);
   const [isParsingUpload, setIsParsingUpload] = useState(false);
   const [isLocking, setIsLocking] = useState(false);
   const [isFinalizingQuick, setIsFinalizingQuick] = useState(false);
@@ -100,33 +104,114 @@ export function App(props: AppProps = {}): JSX.Element {
 
   const fileInputsByHashRef = useRef<Map<string, MonthlyFileInput>>(new Map());
   const pendingReportsRef = useRef<MonthlyReportParsed[]>([]);
+  const activePartitionRef = useRef(activePartition);
+  activePartitionRef.current = activePartition;
+  const unassignedQueueRef = useRef<UnassignedEntry[]>([]);
+  unassignedQueueRef.current = unassignedQueue;
+  const conflictQueueRef = useRef<ConflictEntry[]>([]);
+  conflictQueueRef.current = conflictQueue;
+  const workspaceIdentityRef = useRef<string | null>(null);
+  const lastSyncedUploadRevRef = useRef<{ identity: string; revision: number } | null>(null);
   const pendingUploadCountRef = useRef(0);
   const uploadSerialRef = useRef<Promise<void>>(Promise.resolve());
-  const syncPendingReports = useCallback((next: MonthlyReportParsed[]) => {
+  const syncPendingReports = useCallback((next: MonthlyReportParsed[], targetYearKey: string = activeYearKey) => {
     pendingReportsRef.current = next;
-    setPendingState({ yearKey: activeYearKey, reports: next });
+    setPendingState({ yearKey: targetYearKey, reports: next });
   }, [activeYearKey]);
 
-  // B2/B8: 切年/换号/重置/完成水合时恢复或清空 uploading 态报告与缓存
+  const hydrateFileInputsFromSources = useCallback((filesByMonth?: Partial<Record<number, PersistedSourceMonthRecord>> | null) => {
+    if (!filesByMonth) return;
+    for (const rec of Object.values(filesByMonth)) {
+      if (rec?.fileHash && rec.buffer?.byteLength && !fileInputsByHashRef.current.has(rec.fileHash)) {
+        fileInputsByHashRef.current.set(rec.fileHash, {
+          filename: rec.filename,
+          buffer: new Uint8Array(rec.buffer),
+          targetMonth: rec.targetMonth ?? rec.confirmedMonth,
+          lastModified: rec.lastModified,
+        });
+      }
+    }
+  }, []);
+
+  // B2/B8: 仅在账号/年度/代次真正变化时清空队列与错误，避免水合完成瞬间清掉在途上传队列
   useEffect(() => {
-    const initialReports = yearState.status === 'uploading' ? (activePartition.state.bundle?.reports ?? []) : [];
-    syncPendingReports(initialReports);
-    setUnassignedQueue([]); setConflictQueue([]); setDuplicateFiles([]); setIsolatedFiles([]);
-    setUploadError(null); setActionError(null); setQuickError(null);
-    setCollapsedLockedQuick(false); setInvalidatedFlagshipWarnings([]);
-    setQuickPendingCandIds(null); setHydratedBundle(null);
-    fileInputsByHashRef.current = new Map();
-    if (activePartition.sources?.filesByMonth) {
-      for (const rec of Object.values(activePartition.sources.filesByMonth)) {
-        if (rec?.fileHash && rec.buffer?.byteLength) {
-          fileInputsByHashRef.current.set(rec.fileHash, {
-            filename: rec.filename, buffer: new Uint8Array(rec.buffer),
-            targetMonth: rec.targetMonth ?? rec.confirmedMonth, lastModified: rec.lastModified,
-          });
+    const identity = `${accountScope ?? ''}|${activeYearKey}|e${sessionEpoch}`;
+    const identityChanged = workspaceIdentityRef.current !== identity;
+    if (identityChanged) {
+      workspaceIdentityRef.current = identity;
+      lastSyncedUploadRevRef.current = null;
+      const initialReports = yearState.status === 'uploading' ? (activePartition.state.bundle?.reports ?? []) : [];
+      syncPendingReports(initialReports, activeYearKey);
+      setUnassignedQueue([]); setConflictQueue([]); setDuplicateFiles([]); setIsolatedFiles([]);
+      setUploadError(null); setActionError(null); setQuickError(null);
+      setCollapsedLockedQuick(false); setInvalidatedFlagshipWarnings([]);
+      setQuickPendingCandIds(null); setHydratedBundle(null);
+      fileInputsByHashRef.current = new Map();
+      hydrateFileInputsFromSources(activePartition.sources?.filesByMonth);
+      if (isHydrated && yearState.status === 'uploading') {
+        lastSyncedUploadRevRef.current = { identity, revision: activePartition.state.revision };
+      }
+    } else if (isHydrated) {
+      hydrateFileInputsFromSources(activePartition.sources?.filesByMonth);
+      if (yearState.status === 'uploading' && pendingUploadCountRef.current === 0 && !lastSyncedUploadRevRef.current) {
+        const remoteReports = activePartition.state.bundle?.reports ?? [];
+        if (remoteReports.length > 0 || pendingReportsRef.current.length === 0) {
+          syncPendingReports(remoteReports, activeYearKey);
         }
+        lastSyncedUploadRevRef.current = { identity, revision: activePartition.state.revision };
       }
     }
   }, [accountScope, activeYearKey, sessionEpoch, isHydrated]);
+
+  // P1-3: uploading 态感知远端分区版本更新，同步 pendingReportsRef、fileInputsByHashRef 与待处理队列
+  useEffect(() => {
+    hydrateFileInputsFromSources(activePartition.sources?.filesByMonth);
+    if (!isHydrated || yearState.status !== 'uploading') return;
+    const identity = `${accountScope ?? ''}|${activeYearKey}|e${sessionEpoch}`;
+    const rev = activePartition.state.revision;
+    if (lastSyncedUploadRevRef.current?.identity === identity && lastSyncedUploadRevRef.current.revision === rev) {
+      return;
+    }
+    if (pendingUploadCountRef.current > 0) return;
+
+    const remoteReports = activePartition.state.bundle?.reports ?? [];
+    syncPendingReports(remoteReports, activeYearKey);
+    const remoteHashes = new Set(remoteReports.map((r) => r.fileHash).filter(Boolean));
+    const remoteByMonth = new Map(remoteReports.map((r) => [r.month, r]));
+    if (remoteHashes.size > 0) {
+      setUnassignedQueue((prev) => {
+        const next = prev.filter((u) => !u.report.fileHash || !remoteHashes.has(u.report.fileHash));
+        return next.length === prev.length ? prev : next;
+      });
+    }
+    setConflictQueue((prev) => {
+      let changed = false;
+      const next: ConflictEntry[] = [];
+      for (const entry of prev) {
+        if (entry.incomingReport.fileHash && remoteHashes.has(entry.incomingReport.fileHash)) {
+          changed = true;
+          continue;
+        }
+        const liveRemote = remoteByMonth.get(entry.item.month);
+        if (liveRemote && liveRemote.fileHash !== entry.item.existingHash) {
+          changed = true;
+          next.push({
+            ...entry,
+            item: {
+              ...entry.item,
+              existingFilename: liveRemote.filename,
+              existingHash: liveRemote.fileHash,
+              existingPeriodText: liveRemote.periodText,
+            },
+          });
+        } else {
+          next.push(entry);
+        }
+      }
+      return changed ? next : prev;
+    });
+    lastSyncedUploadRevRef.current = { identity, revision: rev };
+  }, [accountScope, activePartition.sources, activePartition.state.bundle, activePartition.state.revision, activeYearKey, hydrateFileInputsFromSources, isHydrated, isParsingUpload, sessionEpoch, syncPendingReports, yearState.status]);
 
   // B8: 仅依赖稳定 captureFence，绝不因 session 对象引用变化无限重解析
   useEffect(() => {
@@ -148,7 +233,12 @@ export function App(props: AppProps = {}): JSX.Element {
   const activeBundle = useMemo<IngestionBundle | null>(() => {
     if (yearState.status === 'uploading') {
       const safeReports = pendingReports.filter((r) => !r.yearHint || r.yearHint === selectedYear);
-      return safeReports.length === 0 ? null : assembleIngestionBundleFromReports(safeReports, { targetYear: selectedYear });
+      if (safeReports.length === 0) return null;
+      try {
+        return assembleIngestionBundleFromReports(safeReports, { targetYear: selectedYear });
+      } catch {
+        return null;
+      }
     }
     return activePartition.state.bundle ?? hydratedBundle;
   }, [activePartition.state.bundle, hydratedBundle, pendingReports, selectedYear, yearState.status]);
@@ -226,37 +316,129 @@ export function App(props: AppProps = {}): JSX.Element {
     [activePartition.state, pptOpts, quickSel, session, workbench],
   );
 
-  // B3: 统一持久化上传态源变更（删末月显式清空 bundle 与 sourcesPatch）
-  const commitUploadingReports = useCallback(async (nextReports: MonthlyReportParsed[]) => {
-    const sorted = [...nextReports].sort((a, b) => a.month - b.month);
-    syncPendingReports(sorted);
-    if (sorted.length === 0) {
-      await session.commitSourcesInUploading({ sourceEmployeeName: '', filesByMonth: {} }, { employeeName: '', bundle: null });
-      return;
+  // P1-7: 统一汇总 pendingReports + unassignedQueue + conflictQueue 的人员基线
+  const getLockedEmployeeBaseline = useCallback((confirmedReports: MonthlyReportParsed[]): string | null => {
+    const candidates: MonthlyReportParsed[] = [
+      ...confirmedReports,
+      ...unassignedQueueRef.current.map((u) => u.report),
+      ...conflictQueueRef.current.map((c) => c.incomingReport),
+    ];
+    for (const r of candidates) {
+      const name = (r.employeeName || '').trim();
+      if (name && !isPlaceholderEmployeeName(name)) return name;
     }
-    const nextBundle = assembleIngestionBundleFromReports(sorted, { targetYear: selectedYear });
+    return null;
+  }, []);
+
+  // B3/P1-2/P1-3/P1-7: 先做隔离校验，显式绑定目标年度与 fence，拒绝过期本地视图覆写远端新增月份
+  const commitUploadingReports = useCallback(async (
+    nextReports: MonthlyReportParsed[],
+    opts?: {
+      targetYearKey?: YearKey;
+      expectedSessionEpoch?: number;
+      fence?: CapturedSessionFence;
+      allowStaleBaseSync?: boolean;
+    },
+  ): Promise<boolean> => {
+    const targetYearKey = opts?.targetYearKey ?? activeYearKey;
+    const targetYear = parseYearFromYearKey(targetYearKey);
+    if (opts?.fence && !opts.fence.isValid()) return false;
+
+    const livePartition = activePartitionRef.current;
+    const liveIdentity = workspaceIdentityRef.current;
+    if (
+      !opts?.allowStaleBaseSync &&
+      liveIdentity &&
+      lastSyncedUploadRevRef.current?.identity === liveIdentity &&
+      livePartition.state.revision > lastSyncedUploadRevRef.current.revision
+    ) {
+      const remoteReports = livePartition.state.bundle?.reports ?? [];
+      syncPendingReports(remoteReports, targetYearKey);
+      lastSyncedUploadRevRef.current = { identity: liveIdentity, revision: livePartition.state.revision };
+      setUploadError('错误：其他标签页已更新月报清单，已同步为最新状态，请确认后再操作。');
+      return false;
+    }
+
+    const sorted = [...nextReports].sort((a, b) => a.month - b.month);
+    const commitOptions = {
+      targetYearKey,
+      expectedAccountScope: opts?.fence?.snapshot.accountScope ?? undefined,
+      expectedDbInstanceId: opts?.fence?.snapshot.dbInstanceId,
+      expectedSessionEpoch: opts?.expectedSessionEpoch ?? opts?.fence?.snapshot.sessionEpoch,
+      expectedWorkspaceEpoch: opts?.fence?.snapshot.workspaceEpoch,
+      fence: opts?.fence,
+    };
+
+    if (sorted.length === 0) {
+      const res = await session.commitSourcesInUploading(
+        { sourceEmployeeName: '', filesByMonth: {} },
+        { employeeName: '', bundle: null },
+        commitOptions,
+      );
+      if (!res.ok) {
+        if (res.reason !== 'fence_invalid') setUploadError(ensureErrorText(res.error ?? '保存上传记录失败'));
+        return false;
+      }
+      syncPendingReports([], targetYearKey);
+      if (res.stateRecord && workspaceIdentityRef.current) {
+        lastSyncedUploadRevRef.current = { identity: workspaceIdentityRef.current, revision: res.stateRecord.revision };
+      }
+      return true;
+    }
+
+    let nextBundle: IngestionBundle;
+    try {
+      nextBundle = assembleIngestionBundleFromReports(sorted, { targetYear });
+    } catch (err) {
+      setUploadError(ensureErrorText(err instanceof Error ? err.message : String(err)));
+      return false;
+    }
+
     const built = buildPersistedSourcesByMonth(sorted, fileInputsByHashRef.current);
-    const filesByMonth: Partial<Record<number, PersistedSourceMonthRecord>> = { ...(activePartition.sources?.filesByMonth ?? {}) };
+    const filesByMonth: Partial<Record<number, PersistedSourceMonthRecord>> = { ...(livePartition.sources?.filesByMonth ?? {}) };
     for (const k of Object.keys(filesByMonth)) {
       if (!sorted.some((r) => r.month === Number(k))) delete filesByMonth[Number(k)];
     }
     Object.assign(filesByMonth, built);
+
     const res = await session.commitSourcesInUploading(
       { sourceEmployeeName: nextBundle.employeeName || '', filesByMonth },
       { employeeName: nextBundle.employeeName || '', bundle: nextBundle },
+      commitOptions,
     );
-    if (!res.ok) setUploadError(ensureErrorText(res.error ?? '保存上传记录失败'));
-  }, [activePartition.sources?.filesByMonth, selectedYear, session, syncPendingReports]);
+    if (!res.ok) {
+      if (res.reason !== 'fence_invalid') setUploadError(ensureErrorText(res.error ?? '保存上传记录失败'));
+      return false;
+    }
+    syncPendingReports(sorted, targetYearKey);
+    if (res.stateRecord && workspaceIdentityRef.current) {
+      lastSyncedUploadRevRef.current = { identity: workspaceIdentityRef.current, revision: res.stateRecord.revision };
+    }
+    return true;
+  }, [activeYearKey, session, syncPendingReports]);
 
-  // B4: 串行解析队列 + 完整 fence.isValid() 校验 + 不缓存隔离文件
-  const handleUploadFiles = useCallback(async (files: MonthlyFileInput[]) => {
+  // B4/P1-2/P1-3/P1-7: 复用选文件时捕获的 fence，解析前后双重校验，并与远端新增月份合并避免覆盖
+  const handleUploadFiles = useCallback(async (files: MonthlyFileInput[], preCapturedFence?: CapturedSessionFence | null) => {
     if (yearState.status !== 'uploading' || files.length === 0) return;
+    const fence = preCapturedFence ?? captureFence();
+    if (!fence.isValid()) return;
+    const targetYearKey = fence.snapshot.yearKey;
+    const targetYear = parseYearFromYearKey(targetYearKey);
+
     setUploadError(null); pendingUploadCountRef.current += 1; setIsParsingUpload(true);
-    const fence = captureFence();
     const task = uploadSerialRef.current.then(async () => {
       try {
         if (!fence.isValid()) return;
-        const res = await inspectMonthlyUploadBatch(files, { selectedYear, existingReports: pendingReportsRef.current });
+        const existingBaseline: MonthlyReportParsed[] = [
+          ...pendingReportsRef.current,
+          ...unassignedQueueRef.current.map((u) => u.report),
+        ];
+        const lockedEmployeeName = getLockedEmployeeBaseline(pendingReportsRef.current);
+        const res = await inspectMonthlyUploadBatch(files, {
+          selectedYear: targetYear,
+          existingReports: existingBaseline,
+          lockedEmployeeName,
+        });
         if (!fence.isValid()) return;
         const inputByHash = new Map<string, MonthlyFileInput>();
         for (const f of files) {
@@ -266,12 +448,67 @@ export function App(props: AppProps = {}): JSX.Element {
         for (const rep of [...res.acceptedReports, ...res.unassignedReports, ...res.monthConflicts.map((c) => c.incomingReport)]) {
           if (rep.fileHash && inputByHash.has(rep.fileHash)) fileInputsByHashRef.current.set(rep.fileHash, inputByHash.get(rep.fileHash)!);
         }
-        if (res.duplicateFiles.length > 0) setDuplicateFiles((p) => [...p, ...res.duplicateFiles]);
+        const extraDuplicates: DuplicateUploadRecord[] = [];
+        const extraConflicts: ConflictEntry[] = [];
+        const existingConflictHashes = new Set(conflictQueueRef.current.map((c) => c.incomingReport.fileHash).filter(Boolean));
         if (res.isolatedFiles.length > 0) setIsolatedFiles((p) => [...p, ...res.isolatedFiles]);
         if (res.acceptedReports.length > 0) {
-          const map = new Map<number, MonthlyReportParsed>(pendingReportsRef.current.map((r) => [r.month, r]));
-          for (const r of res.acceptedReports) map.set(r.month, r);
-          await commitUploadingReports(Array.from(map.values()));
+          const remoteReports = activePartitionRef.current.state.bundle?.reports ?? [];
+          const baseMap = new Map<number, MonthlyReportParsed>();
+          for (const r of remoteReports) baseMap.set(r.month, r);
+          for (const r of pendingReportsRef.current) {
+            if (!baseMap.has(r.month)) baseMap.set(r.month, r);
+          }
+          let didAddAccepted = false;
+          for (const r of res.acceptedReports) {
+            if (r.fileHash && existingConflictHashes.has(r.fileHash)) {
+              extraDuplicates.push({
+                filename: r.filename,
+                fileHash: r.fileHash,
+                matchedFilename: r.filename,
+                matchedMonth: r.month,
+              });
+              continue;
+            }
+            const existing = baseMap.get(r.month);
+            if (existing && existing.fileHash && existing.fileHash === r.fileHash) {
+              extraDuplicates.push({
+                filename: r.filename,
+                fileHash: r.fileHash,
+                matchedFilename: existing.filename,
+                matchedMonth: existing.month,
+              });
+            } else if (existing && existing.fileHash !== r.fileHash) {
+              extraConflicts.push({
+                incomingReport: r,
+                incomingInput: r.fileHash ? inputByHash.get(r.fileHash) : undefined,
+                item: {
+                  id: `c-sync-${r.month}-${r.fileHash ?? Date.now()}`,
+                  month: r.month,
+                  existingFilename: existing.filename,
+                  incomingFilename: r.filename,
+                  existingHash: existing.fileHash,
+                  incomingHash: r.fileHash,
+                  existingPeriodText: existing.periodText,
+                  incomingPeriodText: r.periodText,
+                },
+              });
+            } else {
+              baseMap.set(r.month, r);
+              didAddAccepted = true;
+            }
+          }
+          if (didAddAccepted) {
+            await commitUploadingReports(Array.from(baseMap.values()), {
+              targetYearKey,
+              expectedSessionEpoch: fence.snapshot.sessionEpoch,
+              fence,
+              allowStaleBaseSync: true,
+            });
+          }
+        }
+        if (res.duplicateFiles.length > 0 || extraDuplicates.length > 0) {
+          setDuplicateFiles((p) => [...p, ...res.duplicateFiles, ...extraDuplicates]);
         }
         if (res.unassignedReports.length > 0) {
           setUnassignedQueue((prev) => [...prev, ...res.unassignedReports.map((rep, i) => ({
@@ -279,11 +516,11 @@ export function App(props: AppProps = {}): JSX.Element {
             item: { id: `u-${rep.fileHash ?? Date.now()}-${prev.length + i}`, filename: rep.filename, fileHash: rep.fileHash, reason: '未识别出明确考评月份，请人工指定 1—12 月或移除。', inferredSheetMonth: rep.inferredSheetMonth, inferredFilenameMonth: rep.inferredFilenameMonth, report: rep },
           }))]);
         }
-        if (res.monthConflicts.length > 0) {
+        if (res.monthConflicts.length > 0 || extraConflicts.length > 0) {
           setConflictQueue((prev) => [...prev, ...res.monthConflicts.map((c, i) => ({
             incomingReport: c.incomingReport, incomingInput: c.incomingReport.fileHash ? inputByHash.get(c.incomingReport.fileHash) : undefined,
             item: { id: `c-${c.month}-${c.incomingReport.fileHash ?? Date.now()}-${prev.length + i}`, month: c.month, existingFilename: c.existingReport.filename, incomingFilename: c.incomingReport.filename, existingHash: c.existingReport.fileHash, incomingHash: c.incomingReport.fileHash, existingPeriodText: c.existingReport.periodText, incomingPeriodText: c.incomingReport.periodText },
-          }))]);
+          })), ...extraConflicts]);
         }
       } catch (err) {
         if (fence.isValid()) setUploadError(ensureErrorText(err instanceof Error ? err.message : String(err)));
@@ -294,7 +531,7 @@ export function App(props: AppProps = {}): JSX.Element {
     });
     uploadSerialRef.current = task.catch(() => {});
     await task;
-  }, [captureFence, commitUploadingReports, selectedYear, yearState.status]);
+  }, [captureFence, commitUploadingReports, getLockedEmployeeBaseline, yearState.status]);
 
   // B2: 锁定复用已持久化源字节，返回 boolean 告知确认层是否成功
   const handleConfirmLock = useCallback(async (mode: LockedTrackMode): Promise<boolean> => {
@@ -427,6 +664,7 @@ export function App(props: AppProps = {}): JSX.Element {
         saveStatus={session.saveStatus} onRetrySave={() => void session.retryFailedSave()}
         sessionSummary={summaryLine} trackLabel={trackLabel}
         canResetYear={yearState.status !== 'advancedLocked' && (yearState.status !== 'uploading' || pendingReports.length > 0)}
+        disableYearSwitch={isParsingUpload || isReadingUpload || isLocking || isFinalizingQuick || busyExport !== null}
         onResetCurrentYear={async () => { await session.resetCurrentYear(); }}
       />
       {session.conflictDraft ? (
@@ -462,25 +700,80 @@ export function App(props: AppProps = {}): JSX.Element {
             duplicateFiles={duplicateFiles} isolatedFiles={isolatedFiles}
             unassignedFiles={unassignedQueue.map((u) => u.item)} monthConflicts={conflictQueue.map((c) => c.item)}
             uploadError={uploadError} isLocking={isLocking}
-            hasPendingSourceOps={isParsingUpload || unassignedQueue.length > 0 || conflictQueue.length > 0}
-            onUploadFiles={(files) => void handleUploadFiles(files)}
-            onRemoveMonth={(m) => void commitUploadingReports(pendingReportsRef.current.filter((r) => r.month !== m))}
+            hasPendingSourceOps={isParsingUpload || isReadingUpload || unassignedQueue.length > 0 || conflictQueue.length > 0}
+            onCaptureUploadFence={captureFence}
+            onReadingStateChange={setIsReadingUpload}
+            onUploadFiles={(files, fence) => void handleUploadFiles(files, fence)}
+            onRemoveMonth={(m) => {
+              const fence = captureFence();
+              const base = activePartitionRef.current.state.bundle?.reports ?? pendingReportsRef.current;
+              void commitUploadingReports(base.filter((r) => r.month !== m), {
+                targetYearKey: fence.snapshot.yearKey,
+                expectedSessionEpoch: fence.snapshot.sessionEpoch,
+                fence,
+              });
+            }}
             onAssignUnassignedFile={(id, targetMonth) => {
               const found = unassignedQueue.find((u) => u.item.id === id); if (!found) return;
-              const rebound = rebindParsedReportMonth(found.report, targetMonth, selectedYear, 'slot');
-              setUnassignedQueue((p) => p.filter((u) => u.item.id !== id));
-              const existing = pendingReportsRef.current.find((r) => r.month === targetMonth);
+              const fence = captureFence();
+              const targetYear = parseYearFromYearKey(fence.snapshot.yearKey);
+              const base = activePartitionRef.current.state.bundle?.reports ?? pendingReportsRef.current;
+              const rebound = rebindParsedReportMonth(found.report, targetMonth, targetYear, 'slot');
+              const existing = base.find((r) => r.month === targetMonth);
               if (existing && existing.fileHash !== rebound.fileHash) {
-                setConflictQueue((p) => [...p, { incomingReport: rebound, incomingInput: found.input, item: { id: `c-assign-${targetMonth}-${Date.now()}`, month: targetMonth, existingFilename: existing.filename, incomingFilename: rebound.filename, existingHash: existing.fileHash, incomingHash: rebound.fileHash, existingPeriodText: existing.periodText, incomingPeriodText: rebound.periodText } }]);
+                try {
+                  assembleIngestionBundleFromReports([...base, rebound], { targetYear });
+                } catch (err) {
+                  setUploadError(ensureErrorText(err instanceof Error ? err.message : String(err)));
+                  return;
+                }
+                setUnassignedQueue((p) => p.filter((u) => u.item.id !== id));
+                setConflictQueue((p) => {
+                  if (p.some((c) => c.item.month === targetMonth && c.incomingReport.fileHash === rebound.fileHash)) {
+                    return p;
+                  }
+                  return [...p, { incomingReport: rebound, incomingInput: found.input, item: { id: `c-assign-${targetMonth}-${rebound.fileHash ?? Date.now()}-${p.length}`, month: targetMonth, existingFilename: existing.filename, incomingFilename: rebound.filename, existingHash: existing.fileHash, incomingHash: rebound.fileHash, existingPeriodText: existing.periodText, incomingPeriodText: rebound.periodText } }];
+                });
               } else {
-                void commitUploadingReports([...pendingReportsRef.current.filter((r) => r.month !== targetMonth), rebound]);
+                void commitUploadingReports([...base.filter((r) => r.month !== targetMonth), rebound], {
+                  targetYearKey: fence.snapshot.yearKey,
+                  expectedSessionEpoch: fence.snapshot.sessionEpoch,
+                  fence,
+                }).then((ok) => {
+                  if (ok) setUnassignedQueue((p) => p.filter((u) => u.item.id !== id));
+                });
               }
             }}
             onRemoveUnassignedFile={(id) => setUnassignedQueue((p) => p.filter((u) => u.item.id !== id))}
             onResolveMonthConflict={(cid, dec) => {
               const found = conflictQueue.find((c) => c.item.id === cid); if (!found) return;
-              setConflictQueue((p) => p.filter((c) => c.item.id !== cid));
-              if (dec === 'replace') void commitUploadingReports([...pendingReportsRef.current.filter((r) => r.month !== found.item.month), found.incomingReport]);
+              if (dec === 'replace') {
+                const fence = captureFence();
+                const base = activePartitionRef.current.state.bundle?.reports ?? pendingReportsRef.current;
+                const liveExisting = base.find((r) => r.month === found.item.month);
+                if (liveExisting && found.item.existingHash && liveExisting.fileHash !== found.item.existingHash) {
+                  setConflictQueue((p) => p.map((entry) => entry.item.id === cid ? {
+                    ...entry,
+                    item: {
+                      ...entry.item,
+                      existingFilename: liveExisting.filename,
+                      existingHash: liveExisting.fileHash,
+                      existingPeriodText: liveExisting.periodText,
+                    },
+                  } : entry));
+                  setUploadError('错误：该月份原文件已被其他标签页更新，请重新核对后再确认替换。');
+                  return;
+                }
+                void commitUploadingReports([...base.filter((r) => r.month !== found.item.month), found.incomingReport], {
+                  targetYearKey: fence.snapshot.yearKey,
+                  expectedSessionEpoch: fence.snapshot.sessionEpoch,
+                  fence,
+                }).then((ok) => {
+                  if (ok) setConflictQueue((p) => p.filter((c) => c.item.id !== cid));
+                });
+              } else {
+                setConflictQueue((p) => p.filter((c) => c.item.id !== cid));
+              }
             }}
             onDismissDuplicateNotices={() => setDuplicateFiles([])} onDismissIsolatedNotices={() => setIsolatedFiles([])}
             onDismissUploadError={() => setUploadError(null)} onConfirmLock={(mode) => handleConfirmLock(mode)}

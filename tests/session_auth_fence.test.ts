@@ -1015,6 +1015,91 @@ describe('S08 Slice 5: Two-tab logout lock, blocked DB purge, POST failure fallb
     expect(clearedBroadcastScope).toBe('acct:user-alpha');
     expect(cleanResult.finalLogoutUrl).toBe('https://nav.sensor-cloud.org/logout?client=annual');
   });
+
+  it('P1-8: allows same-account re-authentication with the same dbInstanceId after temporary 401 gate while keeping pre-gate fences invalid and still retiring dbInstanceId on real logout', () => {
+    const controller = new SessionFenceController({ initialYearKey: 'year:2026' });
+    controller.setAuthenticatedAccount({
+      accountScope: 'acct:user-alpha',
+      dbInstanceId: 'db-gate-reauth-01',
+      yearKey: 'year:2026',
+    });
+    controller.syncPartitionMeta('year:2026', {
+      sessionEpoch: 2,
+      revision: 4,
+      documentRevision: 3,
+      optionsRevision: 1,
+    });
+
+    const preGateFence = controller.capture({
+      requireDocumentRevision: true,
+      requireOptionsRevision: true,
+    });
+    expect(preGateFence.isValid()).toBe(true);
+    expect(preGateFence.signal.aborted).toBe(false);
+
+    // Temporary 401 gate (DB NOT deleted): lockLogout = false
+    controller.enterGateOrLogout({ lockLogout: false });
+    expect(controller.isLogoutLocked()).toBe(false);
+    expect(preGateFence.signal.aborted).toBe(true);
+    expect(preGateFence.isValid()).toBe(false);
+    expect(controller.validate(preGateFence.snapshot)).toBe(false);
+
+    // Re-authenticating the same account with the exact same dbInstanceId must succeed
+    expect(() =>
+      controller.setAuthenticatedAccount({
+        accountScope: 'acct:user-alpha',
+        dbInstanceId: 'db-gate-reauth-01',
+        yearKey: 'year:2026',
+      }),
+    ).not.toThrow();
+
+    // Restore identical partition metadata to prove token/epoch/abort (not just missing meta) block pre-gate fences
+    controller.syncPartitionMeta('year:2026', {
+      sessionEpoch: 2,
+      revision: 4,
+      documentRevision: 3,
+      optionsRevision: 1,
+    });
+    expect(preGateFence.signal.aborted).toBe(true);
+    expect(preGateFence.isValid()).toBe(false);
+    expect(controller.validate(preGateFence.snapshot)).toBe(false);
+
+    const postReauthFence = controller.capture({
+      requireDocumentRevision: true,
+      requireOptionsRevision: true,
+    });
+    expect(postReauthFence.signal.aborted).toBe(false);
+    expect(postReauthFence.isValid()).toBe(true);
+
+    // Real logout via enterGateOrLogout({ lockLogout: true }) must still retire dbInstanceId
+    controller.enterGateOrLogout({ lockLogout: true });
+    expect(controller.isLogoutLocked()).toBe(true);
+    expect(postReauthFence.signal.aborted).toBe(true);
+    expect(postReauthFence.isValid()).toBe(false);
+    expect(() =>
+      controller.setAuthenticatedAccount({
+        accountScope: 'acct:user-alpha',
+        dbInstanceId: 'db-gate-reauth-01',
+        yearKey: 'year:2026',
+      }),
+    ).toThrow(/错误：/);
+
+    // Real logout via enterLogoutLock() must also retire the active dbInstanceId
+    controller.setAuthenticatedAccount({
+      accountScope: 'acct:user-alpha',
+      dbInstanceId: 'db-gate-reauth-02',
+      yearKey: 'year:2026',
+    });
+    controller.enterLogoutLock();
+    expect(controller.isLogoutLocked()).toBe(true);
+    expect(() =>
+      controller.setAuthenticatedAccount({
+        accountScope: 'acct:user-alpha',
+        dbInstanceId: 'db-gate-reauth-02',
+        yearKey: 'year:2026',
+      }),
+    ).toThrow(/错误：/);
+  });
 });
 
 describe('S03 Slice 6: DirtyYearSyncTracker multi-tab concurrency, echo prevention, busy deferral, draft preservation, and reset dominance', () => {

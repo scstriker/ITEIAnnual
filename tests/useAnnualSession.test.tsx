@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as accountStore from '../src/core/accountStore';
 import {
   commitYearPartitionCas,
   computeBufferContentHash,
@@ -1269,6 +1270,497 @@ describe('useAnnualSession — Batch 1 End-to-End Hook Verification (S01–S08)'
 
     tabA.unmount();
     tabB.unmount();
+  });
+
+  it('[P1-1] binds retryFailedSave to target (accountScope, dbInstanceId, yearKey, sessionEpoch) and clears stale failures on year switch', async () => {
+    const hook = renderHook(() => useAnnualSession({ tabSenderId: 'tab_p1_1' }));
+    await waitFor(() => {
+      expect(hook.result.current.isHydrated).toBe(true);
+    });
+
+    // Seed 2026 with data (epoch 0, rev 1)
+    await act(async () => {
+      const w26 = await hook.result.current.commitSourcesInUploading(
+        { sourceEmployeeName: '研究员26', filesByMonth: { 2: makeSourceFile(2, 2026) } },
+        { docFieldOverrides: { selfEvaluation: '2026完好数据' } },
+      );
+      expect(w26.ok).toBe(true);
+    });
+
+    // Switch to 2025 and seed data (epoch 0, rev 1)
+    await act(async () => {
+      await hook.result.current.selectYear(2025);
+    });
+    await act(async () => {
+      const w25 = await hook.result.current.commitSourcesInUploading(
+        { sourceEmployeeName: '研究员25', filesByMonth: { 1: makeSourceFile(1, 2025) } },
+        { docFieldOverrides: { selfEvaluation: '2025待重置数据' } },
+      );
+      expect(w25.ok).toBe(true);
+    });
+
+    // 1. Fail resetCurrentYear on 2025 -> switch to 2026 via selectYear -> retry MUST NOT reset 2026!
+    idbEnv.faults.delayAbortAfterPutSuccessMs = 30;
+    await act(async () => {
+      const resetFail = await hook.result.current.resetCurrentYear();
+      expect(resetFail.ok).toBe(false);
+    });
+    expect(hook.result.current.saveStatus).toBe('failed');
+    delete idbEnv.faults.delayAbortAfterPutSuccessMs;
+
+    await act(async () => {
+      await hook.result.current.selectYear(2026);
+    });
+    expect(hook.result.current.selectedYear).toBe(2026);
+    expect(hook.result.current.saveStatus).toBe('saved');
+    expect(hook.result.current.storeError).toBeNull();
+
+    await act(async () => {
+      const retryRes = await hook.result.current.retryFailedSave();
+      expect(retryRes).toBeNull();
+    });
+
+    const verifyAfterSelect = await loadAccountStoreV2('local-offline', { createIfMissing: false });
+    expect(verifyAfterSelect.status).toBe('ok');
+    if (verifyAfterSelect.status === 'ok') {
+      expect(verifyAfterSelect.partitions['year:2026']?.state.sessionEpoch).toBe(0);
+      expect(verifyAfterSelect.partitions['year:2026']?.state.docFieldOverrides.selfEvaluation).toBe(
+        '2026完好数据',
+      );
+      expect(verifyAfterSelect.partitions['year:2026']?.sources).not.toBeNull();
+    }
+
+    // 2. Fail resetCurrentYear on 2025 -> switch to 2026 via remote YEAR_SELECTED -> retry MUST reject with fence_invalid and NOT touch 2026!
+    await act(async () => {
+      await hook.result.current.selectYear(2025);
+    });
+    idbEnv.faults.delayAbortAfterPutSuccessMs = 30;
+    await act(async () => {
+      const resetFail = await hook.result.current.resetCurrentYear();
+      expect(resetFail.ok).toBe(false);
+    });
+    delete idbEnv.faults.delayAbortAfterPutSuccessMs;
+
+    const dbInst = hook.result.current.dbInstanceId!;
+    await act(async () => {
+      const peerBc = new BroadcastChannel('itei_annual_account_sync_v1');
+      peerBc.postMessage({
+        type: 'YEAR_SELECTED',
+        accountScope: 'local-offline',
+        dbInstanceId: dbInst,
+        selectedYear: 2026,
+        senderId: 'other_tab_p1_1',
+      } satisfies AccountSyncEvent);
+      peerBc.close();
+    });
+    await waitFor(() => {
+      expect(hook.result.current.selectedYear).toBe(2026);
+    });
+
+    await act(async () => {
+      const retryCrossYear = await hook.result.current.retryFailedSave();
+      expect(retryCrossYear?.ok).toBe(false);
+      expect(retryCrossYear?.reason).toBe('fence_invalid');
+    });
+    expect(hook.result.current.saveStatus).toBe('saved');
+    const verifyAfterBc = await loadAccountStoreV2('local-offline', { createIfMissing: false });
+    expect(verifyAfterBc.status).toBe('ok');
+    if (verifyAfterBc.status === 'ok') {
+      expect(verifyAfterBc.partitions['year:2026']?.state.sessionEpoch).toBe(0);
+      expect(verifyAfterBc.partitions['year:2026']?.sources).not.toBeNull();
+    }
+
+    // 3. Fail cas_write (commitSourcesInUploading) on 2025 (epoch 0) -> external reset bumps epoch to 1 -> retry MUST reject with fence_invalid!
+    await act(async () => {
+      await hook.result.current.selectYear(2025);
+    });
+    idbEnv.faults.delayAbortAfterPutSuccessMs = 30;
+    await act(async () => {
+      const writeFail = await hook.result.current.commitSourcesInUploading(
+        { sourceEmployeeName: '旧代次写入', filesByMonth: { 3: makeSourceFile(3, 2025) } },
+        { docFieldOverrides: { selfEvaluation: '旧代次重试覆盖' } },
+      );
+      expect(writeFail.ok).toBe(false);
+    });
+    delete idbEnv.faults.delayAbortAfterPutSuccessMs;
+
+    const extReset = await resetYearPartitionCas({
+      accountScope: 'local-offline',
+      yearKey: 'year:2025',
+      expectedDbInstanceId: dbInst,
+      expectedSessionEpoch: 0,
+    });
+    expect(extReset.ok).toBe(true);
+    await act(async () => {
+      const peerBc = new BroadcastChannel('itei_annual_account_sync_v1');
+      peerBc.postMessage({
+        type: 'PARTITION_RESET',
+        accountScope: 'local-offline',
+        dbInstanceId: dbInst,
+        yearKey: 'year:2025',
+        sessionEpoch: 1,
+        revision: 0,
+        senderId: 'other_tab_p1_1',
+      } satisfies AccountSyncEvent);
+      peerBc.close();
+    });
+    await waitFor(() => {
+      expect(hook.result.current.activePartition.state.sessionEpoch).toBe(1);
+    });
+
+    await act(async () => {
+      const retryStaleEpoch = await hook.result.current.retryFailedSave();
+      expect(retryStaleEpoch?.ok).toBe(false);
+      expect(retryStaleEpoch?.reason).toBe('fence_invalid');
+    });
+
+    const verifyEpoch1 = await loadAccountStoreV2('local-offline', { createIfMissing: false });
+    expect(verifyEpoch1.status).toBe('ok');
+    if (verifyEpoch1.status === 'ok') {
+      expect(verifyEpoch1.partitions['year:2025']?.state.sessionEpoch).toBe(1);
+      expect(verifyEpoch1.partitions['year:2025']?.sources).toBeNull();
+    }
+
+    hook.unmount();
+  });
+
+  it('[P1-2] enforces explicit targetYearKey and fence/epoch guards in commitSourcesInUploading without touching DB', async () => {
+    const hook = renderHook(() => useAnnualSession({ tabSenderId: 'tab_p1_2' }));
+    await waitFor(() => {
+      expect(hook.result.current.isHydrated).toBe(true);
+    });
+
+    const scope = hook.result.current.accountScope!;
+    const dbInst = hook.result.current.dbInstanceId!;
+    const initialFence = hook.result.current.captureFence();
+
+    // 1. Stale targetYearKey ('year:2025' while on 2026) -> rejected without touching DB
+    await act(async () => {
+      const res = await hook.result.current.commitSourcesInUploading(
+        { sourceEmployeeName: '跨年度误写', filesByMonth: { 1: makeSourceFile(1, 2025) } },
+        { docFieldOverrides: { selfEvaluation: '跨年度误写' } },
+        { targetYearKey: 'year:2025' },
+      );
+      expect(res.ok).toBe(false);
+      expect(res.reason).toBe('fence_invalid');
+    });
+
+    // 2. Mismatched accountScope / dbInstanceId / workspaceEpoch -> fence_invalid
+    await act(async () => {
+      const badScope = await hook.result.current.commitSourcesInUploading(
+        { sourceEmployeeName: '错账号', filesByMonth: { 1: makeSourceFile(1, 2026) } },
+        undefined,
+        { expectedAccountScope: 'other-account' },
+      );
+      expect(badScope.ok).toBe(false);
+      expect(badScope.reason).toBe('fence_invalid');
+
+      const badDb = await hook.result.current.commitSourcesInUploading(
+        { sourceEmployeeName: '错实例', filesByMonth: { 1: makeSourceFile(1, 2026) } },
+        undefined,
+        { expectedDbInstanceId: 'stale-db-instance' },
+      );
+      expect(badDb.ok).toBe(false);
+      expect(badDb.reason).toBe('fence_invalid');
+
+      const badWsEpoch = await hook.result.current.commitSourcesInUploading(
+        { sourceEmployeeName: '错工作区代次', filesByMonth: { 1: makeSourceFile(1, 2026) } },
+        undefined,
+        { expectedWorkspaceEpoch: initialFence.snapshot.workspaceEpoch + 99 },
+      );
+      expect(badWsEpoch.ok).toBe(false);
+      expect(badWsEpoch.reason).toBe('fence_invalid');
+    });
+
+    // 3. Stale expectedSessionEpoch -> epoch_mismatch
+    await act(async () => {
+      const badEpoch = await hook.result.current.commitSourcesInUploading(
+        { sourceEmployeeName: '错代次', filesByMonth: { 1: makeSourceFile(1, 2026) } },
+        undefined,
+        { expectedSessionEpoch: 5 },
+      );
+      expect(badEpoch.ok).toBe(false);
+      expect(badEpoch.reason).toBe('epoch_mismatch');
+    });
+
+    // 4. Invalidated fence after year round-trip (2026 -> 2025 -> 2026) -> fence_invalid
+    await act(async () => {
+      await hook.result.current.selectYear(2025);
+      await hook.result.current.selectYear(2026);
+    });
+    await act(async () => {
+      const staleFenceRes = await hook.result.current.commitSourcesInUploading(
+        { sourceEmployeeName: '失效围栏', filesByMonth: { 1: makeSourceFile(1, 2026) } },
+        undefined,
+        { fence: initialFence },
+      );
+      expect(staleFenceRes.ok).toBe(false);
+      expect(staleFenceRes.reason).toBe('fence_invalid');
+    });
+
+    const dbAfterRejects = await loadAccountStoreV2(scope, { createIfMissing: false });
+    expect(dbAfterRejects.status).toBe('ok');
+    if (dbAfterRejects.status === 'ok') {
+      expect(dbAfterRejects.partitions['year:2025']?.sources ?? null).toBeNull();
+      expect(dbAfterRejects.partitions['year:2026']?.sources ?? null).toBeNull();
+      expect(dbAfterRejects.partitions['year:2026']?.state.revision ?? 0).toBe(0);
+    }
+
+    // 5. Valid matching options succeed!
+    const freshFence = hook.result.current.captureFence();
+    await act(async () => {
+      const okRes = await hook.result.current.commitSourcesInUploading(
+        { sourceEmployeeName: '合法写入', filesByMonth: { 2: makeSourceFile(2, 2026) } },
+        undefined,
+        {
+          targetYearKey: 'year:2026',
+          expectedAccountScope: scope,
+          expectedDbInstanceId: dbInst,
+          expectedSessionEpoch: 0,
+          expectedWorkspaceEpoch: freshFence.snapshot.workspaceEpoch,
+          fence: freshFence,
+        },
+      );
+      expect(okRes.ok).toBe(true);
+    });
+
+    hook.unmount();
+  });
+
+  it('[P1-4] aborts commitYearCommand, undo, and redo when flushPendingSave fails, preserving conflictDraft and stacks', async () => {
+    const hook = renderHook(() =>
+      useAnnualSession({ tabSenderId: 'tab_p1_4', autoSaveDebounceMs: 500 }),
+    );
+    await waitFor(() => {
+      expect(hook.result.current.isHydrated).toBe(true);
+    });
+
+    const scope = hook.result.current.accountScope!;
+    const dbInst = hook.result.current.dbInstanceId!;
+
+    await act(async () => {
+      await hook.result.current.commitSourcesInUploading({
+        sourceEmployeeName: '测试员',
+        filesByMonth: { 1: makeSourceFile(1, 2026) },
+      });
+      await hook.result.current.lockCurrentYearTrack('advanced');
+      await hook.result.current.commitYearCommand(
+        { type: 'ADVANCED_GO_TO_STEP', targetStep: 3 },
+        { docFieldOverrides: { selfEvaluation: '初始文本' } },
+      );
+    });
+
+    // 1. commitYearCommand aborts on flushPendingSave cas_conflict (stays on step 3, preserves conflictDraft)
+    act(() => {
+      hook.result.current.scheduleDebouncedStateSave({
+        docFieldOverrides: { selfEvaluation: '命令前未落盘草稿' },
+      });
+    });
+    const peerCmdConflict = await commitYearPartitionCas({
+      accountScope: scope,
+      yearKey: 'year:2026',
+      expectedDbInstanceId: dbInst,
+      expectedSessionEpoch: 0,
+      expectedRevision: hook.result.current.activePartition.state.revision,
+      statePatch: { docFieldOverrides: { selfEvaluation: '远端已提交文本' } },
+    });
+    expect(peerCmdConflict.ok).toBe(true);
+
+    await act(async () => {
+      const cmdRes = await hook.result.current.commitYearCommand(
+        { type: 'FINALIZE_ADVANCED_WORD', documentRevision: 0 },
+        undefined,
+        { bumpDocumentRevision: true },
+      );
+      expect(cmdRes.ok).toBe(false);
+      expect(cmdRes.reason).toBe('cas_conflict');
+    });
+    expect(hook.result.current.activePartition.state.state).toEqual({
+      status: 'advancedLocked',
+      step: 3,
+    });
+    expect(hook.result.current.activePartition.state.docFieldOverrides.selfEvaluation).toBe(
+      '远端已提交文本',
+    );
+    expect(
+      hook.result.current.conflictDraft?.localPatch.docFieldOverrides?.selfEvaluation,
+    ).toBe('命令前未落盘草稿');
+
+    // Clear conflict draft for next checks
+    act(() => {
+      hook.result.current.dismissConflictDraft();
+    });
+
+    // 2a. undo aborts on flushPendingSave tx_aborted without popping undo or pushing redo
+    act(() => {
+      hook.result.current.pushHistorySnapshot({
+        docFieldOverrides: { selfEvaluation: '快照1' },
+      });
+      hook.result.current.scheduleDebouncedStateSave({
+        docFieldOverrides: { selfEvaluation: '待刷新失败文本' },
+      });
+    });
+    expect(hook.result.current.canUndo).toBe(true);
+    expect(hook.result.current.canRedo).toBe(false);
+
+    idbEnv.faults.delayAbortAfterPutSuccessMs = 30;
+    await act(async () => {
+      const undoTxFail = await hook.result.current.undo();
+      expect(undoTxFail.ok).toBe(false);
+    });
+    delete idbEnv.faults.delayAbortAfterPutSuccessMs;
+    expect(hook.result.current.canUndo).toBe(true);
+    expect(hook.result.current.canRedo).toBe(false);
+
+    // 2b. undo aborts on flushPendingSave cas_conflict (preserves conflictDraft, keeps remote text, no redo pushed)
+    act(() => {
+      hook.result.current.scheduleDebouncedStateSave({
+        docFieldOverrides: { selfEvaluation: 'undo冲突草稿' },
+      });
+    });
+    const peerUndoConflict = await commitYearPartitionCas({
+      accountScope: scope,
+      yearKey: 'year:2026',
+      expectedDbInstanceId: dbInst,
+      expectedSessionEpoch: 0,
+      expectedRevision: hook.result.current.activePartition.state.revision,
+      statePatch: { docFieldOverrides: { selfEvaluation: '远端undo基准' } },
+    });
+    expect(peerUndoConflict.ok).toBe(true);
+    await act(async () => {
+      const undoConflict = await hook.result.current.undo();
+      expect(undoConflict.ok).toBe(false);
+      expect(undoConflict.reason).toBe('cas_conflict');
+    });
+    expect(hook.result.current.activePartition.state.docFieldOverrides.selfEvaluation).toBe(
+      '远端undo基准',
+    );
+    expect(
+      hook.result.current.conflictDraft?.localPatch.docFieldOverrides?.selfEvaluation,
+    ).toBe('undo冲突草稿');
+    expect(hook.result.current.canRedo).toBe(false);
+
+    act(() => {
+      hook.result.current.dismissConflictDraft();
+    });
+
+    // 3a. Prepare canRedo === true, canUndo === false, then redo aborts on tx_aborted leaving stacks intact
+    act(() => {
+      hook.result.current.pushHistorySnapshot({
+        docFieldOverrides: { selfEvaluation: 'redo前快照' },
+      });
+    });
+    await act(async () => {
+      const uOk = await hook.result.current.undo();
+      expect(uOk.ok).toBe(true);
+    });
+    expect(hook.result.current.canUndo).toBe(false);
+    expect(hook.result.current.canRedo).toBe(true);
+
+    act(() => {
+      hook.result.current.scheduleDebouncedStateSave({
+        docFieldOverrides: { selfEvaluation: 'redo刷新失败草稿' },
+      });
+    });
+    idbEnv.faults.delayAbortAfterPutSuccessMs = 30;
+    await act(async () => {
+      const redoTxFail = await hook.result.current.redo();
+      expect(redoTxFail.ok).toBe(false);
+    });
+    delete idbEnv.faults.delayAbortAfterPutSuccessMs;
+    expect(hook.result.current.canUndo).toBe(false);
+    expect(hook.result.current.canRedo).toBe(true);
+
+    // 3b. redo aborts on flushPendingSave cas_conflict (preserves conflictDraft, keeps remote text, no undo pushed)
+    act(() => {
+      hook.result.current.scheduleDebouncedStateSave({
+        docFieldOverrides: { selfEvaluation: 'redo冲突草稿' },
+      });
+    });
+    const peerRedoConflict = await commitYearPartitionCas({
+      accountScope: scope,
+      yearKey: 'year:2026',
+      expectedDbInstanceId: dbInst,
+      expectedSessionEpoch: 0,
+      expectedRevision: hook.result.current.activePartition.state.revision,
+      statePatch: { docFieldOverrides: { selfEvaluation: '远端redo基准' } },
+    });
+    expect(peerRedoConflict.ok).toBe(true);
+    await act(async () => {
+      const redoConflict = await hook.result.current.redo();
+      expect(redoConflict.ok).toBe(false);
+      expect(redoConflict.reason).toBe('cas_conflict');
+    });
+    expect(hook.result.current.activePartition.state.docFieldOverrides.selfEvaluation).toBe(
+      '远端redo基准',
+    );
+    expect(
+      hook.result.current.conflictDraft?.localPatch.docFieldOverrides?.selfEvaluation,
+    ).toBe('redo冲突草稿');
+    expect(hook.result.current.canUndo).toBe(false);
+
+    hook.unmount();
+  });
+
+  it('[P2-7 & P1-8] recovers from hydration upgrade_blocked via deduplicated retryFailedSave and catches unexpected hydration throws cleanly', async () => {
+    // 1. Initial upgrade_blocked -> saveStatus failed, isSourceEditable false
+    idbEnv.faults.blockUpgradeOnOpen = true;
+    const hook = renderHook(() => useAnnualSession({ tabSenderId: 'tab_p2_7' }));
+    await waitFor(() => {
+      expect(hook.result.current.isHydrated).toBe(true);
+    });
+    expect(hook.result.current.saveStatus).toBe('failed');
+    expect(hook.result.current.isSourceEditable).toBe(false);
+    expect(hook.result.current.storeError).toBeTruthy();
+
+    // Retrying while still blocked returns storage_unavailable cleanly
+    await act(async () => {
+      const stillBlocked = await hook.result.current.retryFailedSave();
+      expect(stillBlocked?.ok).toBe(false);
+      expect(stillBlocked?.reason).toBe('storage_unavailable');
+    });
+    expect(hook.result.current.saveStatus).toBe('failed');
+    expect(hook.result.current.isSourceEditable).toBe(false);
+
+    // Clear block fault and invoke retryFailedSave concurrently -> deduplicated single hydration recovery!
+    idbEnv.faults.blockUpgradeOnOpen = false;
+    const dedupSpy = vi.spyOn(accountStore, 'loadAccountStoreV2');
+    await act(async () => {
+      const [r1, r2] = await Promise.all([
+        hook.result.current.retryFailedSave(),
+        hook.result.current.retryFailedSave(),
+      ]);
+      expect(r1?.ok).toBe(true);
+      expect(r2?.ok).toBe(true);
+    });
+    expect(dedupSpy).toHaveBeenCalledTimes(1);
+    dedupSpy.mockRestore();
+    expect(hook.result.current.isSourceEditable).toBe(true);
+    expect(hook.result.current.storeError).toBeNull();
+    expect(hook.result.current.saveStatus).toBe('idle');
+    hook.unmount();
+
+    // 2. Unexpected throw during hydrateAccountStore -> never hangs unhydrated, surfaces error, recovers on retryFailedSave
+    const spy = vi
+      .spyOn(accountStore, 'loadAccountStoreV2')
+      .mockRejectedValueOnce(new Error('unexpected IDB crash'));
+    const throwHook = renderHook(() => useAnnualSession({ tabSenderId: 'tab_p1_8_throw' }));
+    await waitFor(() => {
+      expect(throwHook.result.current.isHydrated).toBe(true);
+    });
+    expect(throwHook.result.current.saveStatus).toBe('failed');
+    expect(throwHook.result.current.isSourceEditable).toBe(false);
+    expect(throwHook.result.current.storeError).toContain('unexpected IDB crash');
+
+    await act(async () => {
+      const recovered = await throwHook.result.current.retryFailedSave();
+      expect(recovered?.ok).toBe(true);
+    });
+    expect(throwHook.result.current.isSourceEditable).toBe(true);
+    expect(throwHook.result.current.storeError).toBeNull();
+    expect(spy).toHaveBeenCalledTimes(2);
+    spy.mockRestore();
+    throwHook.unmount();
   });
 });
 

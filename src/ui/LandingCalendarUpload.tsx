@@ -32,6 +32,7 @@ import {
   type DuplicateUploadRecord,
 } from '../core/ingest';
 import { formatCentiDays, toCentiDays } from '../core/workdays';
+import type { CapturedSessionFence } from '../state/sessionFence';
 import { readFileBytes } from './labels';
 import '../styles/quickMode.css';
 
@@ -78,7 +79,9 @@ export interface LandingCalendarUploadProps {
   uploadError?: string | null;
   isLocking?: boolean;
   hasPendingSourceOps?: boolean;
-  onUploadFiles: (files: MonthlyFileInput[]) => void;
+  onCaptureUploadFence?: () => CapturedSessionFence | null;
+  onReadingStateChange?: (isReading: boolean) => void;
+  onUploadFiles: (files: MonthlyFileInput[], preCapturedFence?: CapturedSessionFence | null) => void;
   onRemoveMonth?: (month: number) => void;
   onAssignUnassignedFile?: (id: string, targetMonth: number) => void;
   onRemoveUnassignedFile?: (id: string) => void;
@@ -179,6 +182,8 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
     uploadError,
     isLocking = false,
     hasPendingSourceOps = false,
+    onCaptureUploadFence,
+    onReadingStateChange,
     onUploadFiles,
     onRemoveMonth,
     onAssignUnassignedFile,
@@ -200,6 +205,9 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
   const batchInputRef = useRef<HTMLInputElement | null>(null);
   const singleSlotInputRef = useRef<HTMLInputElement | null>(null);
   const pendingSlotMonthRef = useRef<number | null>(null);
+  const selectedYearRef = useRef(selectedYear);
+  selectedYearRef.current = selectedYear;
+  const readingCountRef = useRef(0);
 
   const reportsByMonth = useMemo(() => {
     const map = new Map<number, MonthlyReportParsed>();
@@ -324,8 +332,16 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
       const files = Array.from(fileList);
       if (files.length === 0) return;
 
+      const targetYearAtStart = selectedYearRef.current;
+      const uploadFence = onCaptureUploadFence?.() ?? null;
+      const isStillValid = (): boolean =>
+        uploadFence ? uploadFence.isValid() : selectedYearRef.current === targetYearAtStart;
+      if (!isStillValid()) return;
+
+      readingCountRef.current += 1;
       setLocalError(null);
       setIsReadingLocal(true);
+      onReadingStateChange?.(true);
       const validInputs: MonthlyFileInput[] = [];
       const errors: string[] = [];
 
@@ -341,6 +357,7 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
           }
           try {
             const buffer = await readFileBytes(file);
+            if (!isStillValid()) return;
             validInputs.push({
               filename: file.name,
               buffer,
@@ -348,21 +365,27 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
               targetMonth: explicitMonth,
             });
           } catch {
+            if (!isStillValid()) return;
             errors.push(`文件“${file.name}”读取失败，请确认文件未被占用后重试。`);
           }
         }
 
+        if (!isStillValid()) return;
         if (errors.length > 0) {
           setLocalError(ensureErrorPrefix(errors.join(' ')));
         }
         if (validInputs.length > 0) {
-          onUploadFiles(validInputs);
+          onUploadFiles(validInputs, uploadFence);
         }
       } finally {
-        setIsReadingLocal(false);
+        readingCountRef.current = Math.max(0, readingCountRef.current - 1);
+        if (readingCountRef.current === 0) {
+          setIsReadingLocal(false);
+          onReadingStateChange?.(false);
+        }
       }
     },
-    [onUploadFiles],
+    [onCaptureUploadFence, onReadingStateChange, onUploadFiles],
   );
 
   const handleBatchInputChange = useCallback(

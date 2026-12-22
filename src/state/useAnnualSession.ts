@@ -89,11 +89,29 @@ export interface SessionOperationResult {
   stateRecord?: PersistedPartitionStateRecord;
 }
 
+export interface CommitSourcesOptions {
+  targetYearKey?: YearKey;
+  expectedAccountScope?: string;
+  expectedDbInstanceId?: string | null;
+  expectedSessionEpoch?: number;
+  expectedWorkspaceEpoch?: number;
+  fence?: CapturedSessionFence;
+}
+
 export interface UseAnnualSessionOptions {
   tabSenderId?: string;
   isProdBuild?: boolean;
   autoSaveDebounceMs?: number;
   onNavigateToUrl?: (url: string) => void;
+}
+
+interface FailedOperationEntry {
+  accountScope: string;
+  dbInstanceId: string | null;
+  yearKey: YearKey;
+  sessionEpoch: number;
+  kind: 'cas_write' | 'reset_year';
+  run: () => Promise<SessionOperationResult>;
 }
 
 export interface SessionHistorySnapshot {
@@ -133,7 +151,11 @@ export interface UseAnnualSessionReturn {
   handleLogout: () => Promise<void>;
   navigateToLogin: () => void;
   selectYear: (nextYear: number) => Promise<void>;
-  commitSourcesInUploading: (sourcesPatch: PartitionSourcesPatchInput | null, statePatch?: PartitionStatePatchInput) => Promise<SessionOperationResult>;
+  commitSourcesInUploading: (
+    sourcesPatch: PartitionSourcesPatchInput | null,
+    statePatch?: PartitionStatePatchInput,
+    options?: CommitSourcesOptions,
+  ) => Promise<SessionOperationResult>;
   lockCurrentYearTrack: (
     mode: LockedTrackMode,
     options?: {
@@ -185,6 +207,15 @@ function detectRequiresWorkerProbe(isProdOverride?: boolean): boolean {
     pathname,
     hasFetchMock,
   });
+}
+
+function ensureError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return '错误：读取本地账号数据库失败，请稍后重试。';
+  }
+  return trimmed.startsWith('错误：') ? trimmed : `错误：${trimmed}`;
 }
 
 function makeEmptyLoadedPartition(
@@ -293,7 +324,10 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
     >
   >(new Map());
 
-  const failedOperationRef = useRef<(() => Promise<SessionOperationResult>) | null>(null);
+  const storeErrorRef = useRef<string | null>(storeError);
+  storeErrorRef.current = storeError;
+  const hydrationFailedRef = useRef<boolean>(false);
+  const failedOperationRef = useRef<FailedOperationEntry | null>(null);
   const inFlightRetryRef = useRef<Promise<SessionOperationResult | null> | null>(null);
   const yearCommitMutexRef = useRef<Map<YearKey, Promise<unknown>>>(new Map());
 
@@ -355,6 +389,13 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
     }
   }, []);
 
+  const updateStoreError = useCallback((nextErr: string | null) => {
+    storeErrorRef.current = nextErr;
+    if (isMountedRef.current) {
+      setStoreError(nextErr);
+    }
+  }, []);
+
   const setYearLockInFlight = useCallback((yk: YearKey, inFlight: boolean) => {
     if (inFlight) {
       lockingYearsRef.current = { ...lockingYearsRef.current, [yk]: true };
@@ -381,6 +422,8 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
   const resetAllInMemoryWorkspace = useCallback(() => {
     cancelAllPendingDebouncedSaves();
     failedOperationRef.current = null;
+    hydrationFailedRef.current = false;
+    storeErrorRef.current = null;
     canWriteDbRef.current = false;
     lockingYearsRef.current = {};
     clearInMemoryHistory();
@@ -447,8 +490,10 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
       if (!isMountedRef.current || accountScopeRef.current !== scope) return;
 
       if (res.status !== 'ok') {
+        hydrationFailedRef.current = true;
         updateCanWriteDb(false);
-        setStoreError(`错误：${res.reason}`);
+        updateStoreError(`错误：${res.reason}`);
+        setSaveStatus('failed');
         return;
       }
 
@@ -488,7 +533,7 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
         clearInMemoryHistory();
       }
     },
-    [clearInMemoryHistory, syncLoadedPartitionToTrackers],
+    [clearInMemoryHistory, syncLoadedPartitionToTrackers, updateCanWriteDb, updateStoreError],
   );
 
   const drainDirtyYearsIfIdle = useCallback(async () => {
@@ -673,69 +718,88 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
       isHydratedRef.current = false;
       updateCanWriteDb(false);
       setIsHydrated(false);
-      setStoreError(null);
+      updateStoreError(null);
 
-      const loadRes = await loadAccountStoreV2(targetScope, { createIfMissing: true });
-      if (
-        !isMountedRef.current ||
-        accountScopeRef.current !== targetScope ||
-        fence.getState().sessionToken !== startToken ||
-        fence.isLogoutLocked()
-      ) {
-        return;
-      }
+      try {
+        const loadRes = await loadAccountStoreV2(targetScope, { createIfMissing: true });
+        if (
+          !isMountedRef.current ||
+          accountScopeRef.current !== targetScope ||
+          fence.getState().sessionToken !== startToken ||
+          fence.isLogoutLocked()
+        ) {
+          return;
+        }
 
-      if (loadRes.status !== 'ok') {
+        if (loadRes.status !== 'ok') {
+          hydrationFailedRef.current = true;
+          updateCanWriteDb(false);
+          updateStoreError(`错误：${loadRes.reason}`);
+          setSaveStatus('failed');
+          isHydratedRef.current = true;
+          setIsHydrated(true);
+          return;
+        }
+
+        const queuedYearKey = fence.consumePendingHydrationYear();
+        const targetYear: SummaryYear = queuedYearKey
+          ? parseYearFromYearKey(queuedYearKey)
+          : loadRes.meta.selectedYear;
+        const targetYearKey = yearKey(targetYear);
+
+        fence.setAuthenticatedAccount({
+          accountScope: targetScope,
+          dbInstanceId: loadRes.meta.dbInstanceId,
+          yearKey: targetYearKey,
+        });
+        dbInstanceIdRef.current = loadRes.meta.dbInstanceId;
+        setDbInstanceId(loadRes.meta.dbInstanceId);
+
+        dirtyTrackerRef.current?.resetAll();
+        for (const yr of SUMMARY_YEARS) {
+          const yk = yearKey(yr);
+          const p = loadRes.partitions[yk];
+          if (p) {
+            syncLoadedPartitionToTrackers(yk, p, loadRes.meta.dbInstanceId);
+          }
+        }
+
+        partitionsRef.current = loadRes.partitions;
+        setPartitionsByYear(loadRes.partitions);
+        selectedYearRef.current = targetYear;
+        setSelectedYear(targetYear);
+        hydrationFailedRef.current = false;
+        updateCanWriteDb(true);
+        isHydratedRef.current = true;
+        setIsHydrated(true);
+
+        if (!loadRes.isEmpty) {
+          setSaveStatus('saved');
+        } else {
+          setSaveStatus('idle');
+        }
+
+        if (queuedYearKey && parseYearFromYearKey(queuedYearKey) !== loadRes.meta.selectedYear) {
+          void updateSelectedYearMeta(targetScope, targetYear, loadRes.meta.dbInstanceId);
+        }
+      } catch (err) {
+        if (
+          !isMountedRef.current ||
+          accountScopeRef.current !== targetScope ||
+          fence.getState().sessionToken !== startToken ||
+          fence.isLogoutLocked()
+        ) {
+          return;
+        }
+        hydrationFailedRef.current = true;
         updateCanWriteDb(false);
-        setStoreError(`错误：${loadRes.reason}`);
+        updateStoreError(ensureError(err));
         setSaveStatus('failed');
         isHydratedRef.current = true;
         setIsHydrated(true);
-        return;
-      }
-
-      const queuedYearKey = fence.consumePendingHydrationYear();
-      const targetYear: SummaryYear = queuedYearKey
-        ? parseYearFromYearKey(queuedYearKey)
-        : loadRes.meta.selectedYear;
-      const targetYearKey = yearKey(targetYear);
-
-      fence.setAuthenticatedAccount({
-        accountScope: targetScope,
-        dbInstanceId: loadRes.meta.dbInstanceId,
-        yearKey: targetYearKey,
-      });
-      dbInstanceIdRef.current = loadRes.meta.dbInstanceId;
-      setDbInstanceId(loadRes.meta.dbInstanceId);
-
-      dirtyTrackerRef.current?.resetAll();
-      for (const yr of SUMMARY_YEARS) {
-        const yk = yearKey(yr);
-        const p = loadRes.partitions[yk];
-        if (p) {
-          syncLoadedPartitionToTrackers(yk, p, loadRes.meta.dbInstanceId);
-        }
-      }
-
-      partitionsRef.current = loadRes.partitions;
-      setPartitionsByYear(loadRes.partitions);
-      selectedYearRef.current = targetYear;
-      setSelectedYear(targetYear);
-      updateCanWriteDb(true);
-      isHydratedRef.current = true;
-      setIsHydrated(true);
-
-      if (!loadRes.isEmpty) {
-        setSaveStatus('saved');
-      } else {
-        setSaveStatus('idle');
-      }
-
-      if (queuedYearKey && parseYearFromYearKey(queuedYearKey) !== loadRes.meta.selectedYear) {
-        void updateSelectedYearMeta(targetScope, targetYear, loadRes.meta.dbInstanceId);
       }
     },
-    [syncLoadedPartitionToTrackers, updateCanWriteDb],
+    [syncLoadedPartitionToTrackers, updateCanWriteDb, updateStoreError],
   );
 
   useEffect(() => {
@@ -763,6 +827,11 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
       bumpOptionsRevision?: boolean;
       preserveConflictDraft?: boolean;
       errorPrefix?: string;
+      expectedAccountScope?: string;
+      expectedDbInstanceId?: string | null;
+      expectedSessionEpoch?: number;
+      expectedWorkspaceEpoch?: number;
+      fence?: CapturedSessionFence;
       prepareInMutex?: (
         liveLoaded: LoadedYearPartitionV2 | undefined,
       ) =>
@@ -786,16 +855,36 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
         return {
           ok: false,
           reason: 'storage_unavailable',
-          error: storeError ?? '错误：当前数据库处于保护只读状态，请先重试恢复。',
+          error: storeErrorRef.current ?? '错误：当前数据库处于保护只读状态，请先重试恢复。',
         };
       }
 
       return enqueueYearSerial(params.yearKey, async () => {
-        if (accountScopeRef.current !== scope || fence.isLogoutLocked()) {
+        if (
+          accountScopeRef.current !== scope ||
+          fence.isLogoutLocked() ||
+          (params.fence && !params.fence.isValid()) ||
+          (params.expectedAccountScope !== undefined &&
+            params.expectedAccountScope !== accountScopeRef.current) ||
+          (params.expectedDbInstanceId !== undefined &&
+            params.expectedDbInstanceId !== dbInstanceIdRef.current) ||
+          (params.expectedWorkspaceEpoch !== undefined &&
+            params.expectedWorkspaceEpoch !== fence.getState().workspaceEpoch)
+        ) {
           return { ok: false, reason: 'fence_invalid', error: '错误：会话已变更，操作已取消。' };
         }
 
         const currentLoaded = partitionsRef.current[params.yearKey];
+        if (
+          params.expectedSessionEpoch !== undefined &&
+          params.expectedSessionEpoch !== (currentLoaded?.state.sessionEpoch ?? 0)
+        ) {
+          return {
+            ok: false,
+            reason: 'epoch_mismatch',
+            error: '错误：会话代次已变更，操作已取消。',
+          };
+        }
         let resolvedStatePatch = params.statePatch;
         let resolvedSourcesPatch = params.sourcesPatch;
         if (params.prepareInMutex) {
@@ -854,7 +943,7 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
           partitionsRef.current = nextMap;
           setPartitionsByYear(nextMap);
           clearConflictDraftForYear(params.yearKey);
-          setStoreError(null);
+          updateStoreError(null);
           setSaveStatus('saved');
 
           broadcastAccountSync({
@@ -913,10 +1002,24 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
           updateCanWriteDb(false);
         }
 
-        failedOperationRef.current = () => executeCasWrite(params);
+        const expectedInstanceForEntry = expectedInstance ?? null;
+        failedOperationRef.current = {
+          accountScope: scope,
+          dbInstanceId: expectedInstanceForEntry,
+          yearKey: params.yearKey,
+          sessionEpoch: expectedEpoch,
+          kind: 'cas_write',
+          run: () =>
+            executeCasWrite({
+              ...params,
+              expectedAccountScope: scope,
+              expectedDbInstanceId: expectedInstanceForEntry,
+              expectedSessionEpoch: expectedEpoch,
+            }),
+        };
         setSaveStatus('failed');
         const msg = params.errorPrefix ?? '错误：本地保存未完成，请重试。';
-        setStoreError(msg);
+        updateStoreError(msg);
         return {
           ok: false,
           reason: casRes.reason,
@@ -929,9 +1032,9 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
       enqueueYearSerial,
       reloadSingleYearFromDb,
       senderId,
-      storeError,
       syncLoadedPartitionToTrackers,
       updateCanWriteDb,
+      updateStoreError,
     ],
   );
 
@@ -1027,8 +1130,75 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
     async (
       sourcesPatch: PartitionSourcesPatchInput | null,
       statePatch?: PartitionStatePatchInput,
+      commitOpts?: CommitSourcesOptions,
     ): Promise<SessionOperationResult> => {
-      const yk = yearKey(selectedYearRef.current);
+      const yk = commitOpts?.targetYearKey ?? yearKey(selectedYearRef.current);
+      const validateCommitOpts = (
+        liveLoaded: LoadedYearPartitionV2 | undefined,
+      ):
+        | { ok: true }
+        | { ok: false; reason: SessionOperationResult['reason']; error: string } => {
+        if (commitOpts?.fence && !commitOpts.fence.isValid()) {
+          return {
+            ok: false,
+            reason: 'fence_invalid',
+            error: '错误：上传期间会话或年度已变更，已取消写入。',
+          };
+        }
+        if (commitOpts?.targetYearKey && commitOpts.targetYearKey !== yearKey(selectedYearRef.current)) {
+          return {
+            ok: false,
+            reason: 'fence_invalid',
+            error: '错误：上传期间目标年度已变更，已取消写入。',
+          };
+        }
+        if (
+          commitOpts?.expectedAccountScope !== undefined &&
+          commitOpts.expectedAccountScope !== accountScopeRef.current
+        ) {
+          return {
+            ok: false,
+            reason: 'fence_invalid',
+            error: '错误：上传期间账号已变更，已取消写入。',
+          };
+        }
+        if (
+          commitOpts?.expectedDbInstanceId !== undefined &&
+          commitOpts.expectedDbInstanceId !== dbInstanceIdRef.current
+        ) {
+          return {
+            ok: false,
+            reason: 'fence_invalid',
+            error: '错误：上传期间数据库实例已变更，已取消写入。',
+          };
+        }
+        if (
+          commitOpts?.expectedWorkspaceEpoch !== undefined &&
+          commitOpts.expectedWorkspaceEpoch !== fenceRef.current?.getState().workspaceEpoch
+        ) {
+          return {
+            ok: false,
+            reason: 'fence_invalid',
+            error: '错误：上传期间工作区代次已变更，已取消写入。',
+          };
+        }
+        if (
+          commitOpts?.expectedSessionEpoch !== undefined &&
+          commitOpts.expectedSessionEpoch !== (liveLoaded?.state.sessionEpoch ?? 0)
+        ) {
+          return {
+            ok: false,
+            reason: 'epoch_mismatch',
+            error: '错误：上传期间会话代次已变更，已取消写入。',
+          };
+        }
+        return { ok: true };
+      };
+
+      const syncCheck = validateCommitOpts(partitionsRef.current[yk]);
+      if (!syncCheck.ok) {
+        return syncCheck;
+      }
       if (lockingYearsRef.current[yk]) {
         return {
           ok: false,
@@ -1040,7 +1210,16 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
       return executeCasWrite({
         yearKey: yk,
         sourcesPatch,
+        expectedAccountScope: commitOpts?.expectedAccountScope,
+        expectedDbInstanceId: commitOpts?.expectedDbInstanceId,
+        expectedSessionEpoch: commitOpts?.expectedSessionEpoch,
+        expectedWorkspaceEpoch: commitOpts?.expectedWorkspaceEpoch,
+        fence: commitOpts?.fence,
         prepareInMutex: (liveLoaded) => {
+          const mutexCheck = validateCommitOpts(liveLoaded);
+          if (!mutexCheck.ok) {
+            return mutexCheck;
+          }
           const liveState = liveLoaded?.state.state ?? { status: 'uploading' };
           const check = transitionYearSessionState(liveState, { type: 'MUTATE_SOURCE_FILES' });
           if (!check.ok) {
@@ -1166,7 +1345,10 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
       cmdOpts?: { bumpDocumentRevision?: boolean; bumpOptionsRevision?: boolean },
     ): Promise<SessionOperationResult> => {
       const yk = yearKey(selectedYearRef.current);
-      await flushPendingSave(yk);
+      const flushRes = await flushPendingSave(yk);
+      if (flushRes && !flushRes.ok) {
+        return flushRes;
+      }
 
       return executeCasWrite({
         yearKey: yk,
@@ -1198,6 +1380,146 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
     [executeCasWrite, flushPendingSave],
   );
 
+  const executeResetYear = useCallback(
+    async (target: {
+      accountScope: string;
+      expectedDbInstanceId: string | null;
+      yearKey: YearKey;
+      expectedSessionEpoch: number;
+    }): Promise<SessionOperationResult> => {
+      const fence = fenceRef.current!;
+      if (!target.accountScope || !isHydratedRef.current || fence.isLogoutLocked()) {
+        return { ok: false, reason: 'not_ready', error: '错误：会话尚未就绪，无法重置。' };
+      }
+      if (
+        accountScopeRef.current !== target.accountScope ||
+        dbInstanceIdRef.current !== target.expectedDbInstanceId ||
+        yearKey(selectedYearRef.current) !== target.yearKey
+      ) {
+        return {
+          ok: false,
+          reason: 'fence_invalid',
+          error: '错误：重置目标年度或会话已变更，已取消操作。',
+        };
+      }
+      if (!canWriteDbRef.current) {
+        return {
+          ok: false,
+          reason: 'storage_unavailable',
+          error: storeErrorRef.current ?? '错误：当前数据库处于保护状态，暂时无法写入。',
+        };
+      }
+
+      cancelPendingDebouncedSaveForYear(target.yearKey);
+
+      return enqueueYearSerial(target.yearKey, async () => {
+        if (
+          !isMountedRef.current ||
+          accountScopeRef.current !== target.accountScope ||
+          dbInstanceIdRef.current !== target.expectedDbInstanceId ||
+          yearKey(selectedYearRef.current) !== target.yearKey ||
+          fence.isLogoutLocked()
+        ) {
+          return {
+            ok: false,
+            reason: 'fence_invalid',
+            error: '错误：重置目标年度或会话已变更，已取消操作。',
+          };
+        }
+        const liveEpoch = partitionsRef.current[target.yearKey]?.state.sessionEpoch ?? 0;
+        if (liveEpoch !== target.expectedSessionEpoch) {
+          return {
+            ok: false,
+            reason: 'epoch_mismatch',
+            error: '错误：当前年度会话代次已变更，已取消重置。',
+          };
+        }
+
+        const expectedInstance = target.expectedDbInstanceId ?? undefined;
+        setSaveStatus('saving');
+
+        const resetRes = await resetYearPartitionCas({
+          accountScope: target.accountScope,
+          yearKey: target.yearKey,
+          expectedDbInstanceId: expectedInstance,
+          requireExistingDbInstance: Boolean(expectedInstance),
+          expectedSessionEpoch: target.expectedSessionEpoch,
+        });
+
+        if (
+          !isMountedRef.current ||
+          accountScopeRef.current !== target.accountScope ||
+          fence.isLogoutLocked()
+        ) {
+          return { ok: false, reason: 'fence_invalid', error: '错误：会话已失效。' };
+        }
+
+        if (!resetRes.ok) {
+          if (resetRes.reason === 'unsupported_version' || resetRes.reason === 'upgrade_blocked') {
+            hydrationFailedRef.current = true;
+            updateCanWriteDb(false);
+          }
+          failedOperationRef.current = {
+            accountScope: target.accountScope,
+            dbInstanceId: target.expectedDbInstanceId,
+            yearKey: target.yearKey,
+            sessionEpoch: target.expectedSessionEpoch,
+            kind: 'reset_year',
+            run: () => executeResetYear(target),
+          };
+          setSaveStatus('failed');
+          updateStoreError('错误：重新开始未保存，请重试。');
+          return {
+            ok: false,
+            reason: resetRes.reason,
+            error: '错误：重新开始未保存，请重试。',
+          };
+        }
+
+        failedOperationRef.current = null;
+        fence.recordPartitionReset(target.yearKey, resetRes.stateRecord.sessionEpoch);
+        dirtyTrackerRef.current?.markSynced(target.yearKey, resetRes.stateRecord.sessionEpoch, 0);
+        clearInMemoryHistory();
+
+        const freshLoaded: LoadedYearPartitionV2 = {
+          state: resetRes.stateRecord,
+          sources: null,
+        };
+        const nextMap = { ...partitionsRef.current, [target.yearKey]: freshLoaded };
+        partitionsRef.current = nextMap;
+        setPartitionsByYear(nextMap);
+        setConflictDraftsByYear((prev) => {
+          if (!prev[target.yearKey]) return prev;
+          const copy = { ...prev };
+          delete copy[target.yearKey];
+          return copy;
+        });
+        updateStoreError(null);
+        setSaveStatus('saved');
+
+        broadcastAccountSync({
+          type: 'PARTITION_RESET',
+          accountScope: target.accountScope,
+          dbInstanceId: resetRes.dbInstanceId,
+          yearKey: target.yearKey,
+          sessionEpoch: resetRes.stateRecord.sessionEpoch,
+          revision: 0,
+          senderId,
+        });
+
+        return { ok: true, stateRecord: resetRes.stateRecord };
+      });
+    },
+    [
+      cancelPendingDebouncedSaveForYear,
+      clearInMemoryHistory,
+      enqueueYearSerial,
+      senderId,
+      updateCanWriteDb,
+      updateStoreError,
+    ],
+  );
+
   const resetCurrentYear = useCallback(async (): Promise<SessionOperationResult> => {
     const scope = accountScopeRef.current;
     const fence = fenceRef.current!;
@@ -1205,96 +1527,76 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
     if (!scope || !isHydratedRef.current || fence.isLogoutLocked()) {
       return { ok: false, reason: 'not_ready', error: '错误：会话尚未就绪，无法重置。' };
     }
-    if (!canWriteDbRef.current) {
-      return {
-        ok: false,
-        reason: 'storage_unavailable',
-        error: storeError ?? '错误：当前数据库处于保护状态，暂时无法写入。',
-      };
-    }
-
-    cancelPendingDebouncedSaveForYear(yk);
-
-    return enqueueYearSerial(yk, async () => {
-      const expectedInstance = dbInstanceIdRef.current ?? undefined;
-      setSaveStatus('saving');
-
-      const resetRes = await resetYearPartitionCas({
-        accountScope: scope,
-        yearKey: yk,
-        expectedDbInstanceId: expectedInstance,
-        requireExistingDbInstance: Boolean(expectedInstance),
-      });
-
-      if (!isMountedRef.current || accountScopeRef.current !== scope || fence.isLogoutLocked()) {
-        return { ok: false, reason: 'fence_invalid', error: '错误：会话已失效。' };
-      }
-
-      if (!resetRes.ok) {
-        failedOperationRef.current = () => resetCurrentYear();
-        setSaveStatus('failed');
-        setStoreError('错误：重新开始未保存，请重试。');
-        return {
-          ok: false,
-          reason: resetRes.reason,
-          error: '错误：重新开始未保存，请重试。',
-        };
-      }
-
-      failedOperationRef.current = null;
-      fence.recordPartitionReset(yk, resetRes.stateRecord.sessionEpoch);
-      dirtyTrackerRef.current?.markSynced(yk, resetRes.stateRecord.sessionEpoch, 0);
-      clearInMemoryHistory();
-
-      const freshLoaded: LoadedYearPartitionV2 = {
-        state: resetRes.stateRecord,
-        sources: null,
-      };
-      const nextMap = { ...partitionsRef.current, [yk]: freshLoaded };
-      partitionsRef.current = nextMap;
-      setPartitionsByYear(nextMap);
-      setConflictDraftsByYear((prev) => {
-        if (!prev[yk]) return prev;
-        const copy = { ...prev };
-        delete copy[yk];
-        return copy;
-      });
-      setStoreError(null);
-      setSaveStatus('saved');
-
-      broadcastAccountSync({
-        type: 'PARTITION_RESET',
-        accountScope: scope,
-        dbInstanceId: resetRes.dbInstanceId,
-        yearKey: yk,
-        sessionEpoch: resetRes.stateRecord.sessionEpoch,
-        revision: 0,
-        senderId,
-      });
-
-      return { ok: true, stateRecord: resetRes.stateRecord };
+    return executeResetYear({
+      accountScope: scope,
+      expectedDbInstanceId: dbInstanceIdRef.current,
+      yearKey: yk,
+      expectedSessionEpoch: partitionsRef.current[yk]?.state.sessionEpoch ?? 0,
     });
-  }, [
-    cancelPendingDebouncedSaveForYear,
-    clearInMemoryHistory,
-    enqueueYearSerial,
-    senderId,
-    storeError,
-  ]);
+  }, [executeResetYear]);
 
   const retryFailedSave = useCallback(async (): Promise<SessionOperationResult | null> => {
     if (inFlightRetryRef.current) {
       return inFlightRetryRef.current;
     }
-    const fn = failedOperationRef.current;
-    if (!fn) return null;
+    const needsHydrationRecovery =
+      hydrationFailedRef.current ||
+      (isHydratedRef.current &&
+        !canWriteDbRef.current &&
+        Boolean(accountScopeRef.current) &&
+        !fenceRef.current?.isLogoutLocked());
+    if (needsHydrationRecovery) {
+      const promise = (async (): Promise<SessionOperationResult> => {
+        await retryHydration();
+        if (canWriteDbRef.current) {
+          return { ok: true };
+        }
+        return {
+          ok: false,
+          reason: 'storage_unavailable',
+          error: storeErrorRef.current ?? '错误：数据库读取仍未恢复，请稍后重试。',
+        };
+      })().finally(() => {
+        inFlightRetryRef.current = null;
+      });
+      inFlightRetryRef.current = promise;
+      return promise;
+    }
+    const entry = failedOperationRef.current;
+    if (!entry) {
+      return null;
+    }
     failedOperationRef.current = null;
-    const promise = fn().finally(() => {
+    const currentScope = accountScopeRef.current;
+    const currentDbId = dbInstanceIdRef.current;
+    const currentYk = yearKey(selectedYearRef.current);
+    const liveSessionEpoch = partitionsRef.current[currentYk]?.state.sessionEpoch ?? 0;
+    const matches =
+      entry.accountScope === currentScope &&
+      entry.dbInstanceId === currentDbId &&
+      entry.yearKey === currentYk &&
+      entry.sessionEpoch === liveSessionEpoch &&
+      !fenceRef.current?.isLogoutLocked();
+    if (!matches) {
+      if (canWriteDbRef.current && !hydrationFailedRef.current) {
+        const targetRev = partitionsRef.current[currentYk]?.state.revision ?? 0;
+        updateStoreError(null);
+        setSaveStatus(targetRev > 0 ? 'saved' : 'idle');
+      } else if (!hydrationFailedRef.current) {
+        setSaveStatus('idle');
+      }
+      return {
+        ok: false,
+        reason: 'fence_invalid',
+        error: '错误：原失败操作所属年度或会话已变更，已取消重试。',
+      };
+    }
+    const promise = entry.run().finally(() => {
       inFlightRetryRef.current = null;
     });
     inFlightRetryRef.current = promise;
     return promise;
-  }, []);
+  }, [retryHydration, updateStoreError]);
 
   const applyConflictDraft = useCallback(async (): Promise<SessionOperationResult> => {
     const yk = yearKey(selectedYearRef.current);
@@ -1348,6 +1650,19 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
       const prevYk = yearKey(selectedYearRef.current);
       if (prevYk !== nextYk) {
         await flushPendingSave(prevYk);
+        const hadStaleFailure = Boolean(
+          failedOperationRef.current && failedOperationRef.current.yearKey !== nextYk,
+        );
+        if (hadStaleFailure) {
+          failedOperationRef.current = null;
+        }
+        if (canWriteDbRef.current && !hydrationFailedRef.current) {
+          if (hadStaleFailure) {
+            updateStoreError(null);
+          }
+          const targetRev = partitionsRef.current[nextYk]?.state.revision ?? 0;
+          setSaveStatus(targetRev > 0 ? 'saved' : 'idle');
+        }
       }
 
       // Always switch fence year (increments workspaceEpoch even if switching away and back!)
@@ -1371,7 +1686,7 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
         }
       }
     },
-    [clearInMemoryHistory, flushPendingSave, senderId],
+    [clearInMemoryHistory, flushPendingSave, senderId, updateStoreError],
   );
 
   // ============================================================================
@@ -1621,7 +1936,10 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
     if (!top || top.yearKey !== yk || top.sessionEpoch !== epoch) {
       return { ok: false, reason: 'invalid_command', error: '错误：当前没有可撤销的操作。' };
     }
-    await flushPendingSave(yk);
+    const flushRes = await flushPendingSave(yk);
+    if (flushRes && !flushRes.ok) {
+      return flushRes;
+    }
     const currentSnapshot = extractCurrentRestorablePatch(yk);
     undoStackRef.current.pop();
     redoStackRef.current.push({
@@ -1644,7 +1962,10 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
     if (!top || top.yearKey !== yk || top.sessionEpoch !== epoch) {
       return { ok: false, reason: 'invalid_command', error: '错误：当前没有可重做的操作。' };
     }
-    await flushPendingSave(yk);
+    const flushRes = await flushPendingSave(yk);
+    if (flushRes && !flushRes.ok) {
+      return flushRes;
+    }
     const currentSnapshot = extractCurrentRestorablePatch(yk);
     redoStackRef.current.pop();
     undoStackRef.current.push({

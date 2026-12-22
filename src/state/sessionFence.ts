@@ -478,7 +478,7 @@ export class SessionFenceController {
   }
 
   enterGateOrLogout(opts?: { lockLogout?: boolean }): void {
-    if (this.dbInstanceId !== null) {
+    if (opts?.lockLogout && this.dbInstanceId !== null) {
       this.retiredDbInstanceIds.add(this.dbInstanceId);
     }
     this.sessionToken += 1;
