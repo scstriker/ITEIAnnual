@@ -859,9 +859,9 @@ export function previewManualMerge(
       selectedOptions: options?.selectedOptions,
       meta: {
         year: bundle.year,
-        employeeName: bundle.employeeName || '员工',
-        department: bundle.department || '传感与仪器中心',
-        jobTitle: '工程师',
+        employeeName: '',
+        department: '',
+        jobTitle: '',
       },
     });
     for (const sid of memberSpanIds) {

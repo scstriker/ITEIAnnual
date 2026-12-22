@@ -55,7 +55,8 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     const bundle = await ingestMonthlyFiles(inputs);
 
     expect(bundle.year).toBe(2026);
-    expect(bundle.employeeName).toBe('陈实');
+    // B1 T04: 不从表内/文件名提取姓名，仅取首屏手填
+    expect(bundle.employeeName).toBe('');
     expect(bundle.coveredMonths).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     expect(bundle.missingMonths).toEqual([11, 12]);
     expect(bundle.reports.map((r) => r.month)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
@@ -63,19 +64,17 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     // Missing months anomaly emitted
     expect(bundle.allAnomalies.some((a) => a.type === 'MISSING_MONTHS')).toBe(true);
 
-    // Months 1..4 had blank A2 ("姓名：") -> auto-filled as "陈实" + info anomaly MISSING_EMPLOYEE_NAME
+    // B1 T04: 不再识别表内/文件名姓名或发出 MISSING_EMPLOYEE_NAME 提示
     for (const m of [1, 2, 3, 4]) {
       const rep = bundle.reports.find((r) => r.month === m)!;
-      expect(rep.employeeName).toBe('陈实');
-      const missingNameAnomaly = rep.anomalies.find((a) => a.type === 'MISSING_EMPLOYEE_NAME');
-      expect(missingNameAnomaly).toBeDefined();
-      expect(missingNameAnomaly?.severity).toBe('info');
+      expect(rep.employeeName).toBe('');
+      expect(rep.anomalies.some((a) => a.type === 'MISSING_EMPLOYEE_NAME')).toBe(false);
     }
 
     // Months 5..10 had "姓名：陈实" in A2 -> no MISSING_EMPLOYEE_NAME
     for (const m of [5, 6, 7, 8, 9, 10]) {
       const rep = bundle.reports.find((r) => r.month === m)!;
-      expect(rep.employeeName).toBe('陈实');
+      expect(rep.employeeName).toBe('');
       expect(rep.anomalies.some((a) => a.type === 'MISSING_EMPLOYEE_NAME')).toBe(false);
     }
 
@@ -278,8 +277,8 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
 
     expect(parsed.month).toBe(7);
     expect(parsed.yearHint).toBe(2026);
-    expect(parsed.employeeName).toBe('李四');
-    expect(parsed.anomalies.some((a) => a.type === 'MISSING_EMPLOYEE_NAME')).toBe(true);
+    expect(parsed.employeeName).toBe('');
+    expect(parsed.anomalies.some((a) => a.type === 'MISSING_EMPLOYEE_NAME')).toBe(false);
     expect(parsed.anomalies.some((a) => a.type === 'FORMULA_HARDCODE_DIFF')).toBe(true);
     expect(parsed.anomalies.some((a) => a.type === 'PHANTOM_HOURS')).toBe(true);
     expect(parsed.anomalies.some((a) => a.type === 'STALE_SHEET2_DATE')).toBe(true);
@@ -365,32 +364,27 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
       },
     });
 
-    await expect(ingestMonthlyFiles([chenShiM07, liChunxiaM11])).rejects.toThrow(
-      /检测到不同人员的月报混入.*陈实.*李春霞/
-    );
-    // Same-month cross-person collision must ALSO be rejected rather than silently overwritten
-    await expect(ingestMonthlyFiles([chenShiM07, liChunxiaSameMonth07])).rejects.toThrow(
-      /检测到不同人员的月报混入.*陈实.*李春霞/
-    );
+    // B1 T04: 不再按表内姓名拒绝跨人文件，也不再按姓名拆分分区
+    const mixedEmpBundle = await ingestMonthlyFiles([chenShiM07, liChunxiaM11]);
+    expect(mixedEmpBundle.coveredMonths).toEqual([7, 11]);
+    const mixedSameMonth = await ingestMonthlyFiles([chenShiM07, liChunxiaSameMonth07]);
+    expect(mixedSameMonth.coveredMonths).toEqual([7]);
 
     const parsedReports = await Promise.all([
       parseMonthlyWorkbook(chenShiM07),
       parseMonthlyWorkbook(liChunxiaM11),
     ]);
     const partitions = partitionReportsByEmployeeYear(parsedReports);
-    expect(partitions).toHaveLength(2);
-    expect(partitions.map((p) => p.key)).toEqual(['陈实::2026', '李春霞::2026']);
-    expect(partitions[0].reports.map((r) => r.month)).toEqual([7]);
-    expect(partitions[1].reports.map((r) => r.month)).toEqual([11]);
+    expect(partitions).toHaveLength(1);
+    expect(partitions[0].key).toBe('未填姓名::2026');
+    expect(partitions[0].reports.map((r) => r.month)).toEqual([7, 11]);
 
     const bundleChen = assembleIngestionBundleFromReports(partitions[0].reports, {
       targetYear: partitions[0].year,
     });
-    const bundleLi = assembleIngestionBundleFromReports(partitions[1].reports, {
-      targetYear: partitions[1].year,
-    });
-    expect(bundleChen.employeeName).toBe('陈实');
-    expect(bundleLi.employeeName).toBe('李春霞');
+    const bundleLi = bundleChen;
+    expect(bundleChen.employeeName).toBe('');
+    expect(bundleLi.employeeName).toBe('');
   });
 
   it('Link-P0-02 (year isolation): rejects mixing 2025 and 2026 explicit years while allowing yearless workbooks to adopt targetYear and partitioning mixed years cleanly', async () => {
@@ -433,7 +427,7 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     ]);
     const partitions = partitionReportsByEmployeeYear(parsedMixedYears);
     expect(partitions).toHaveLength(2);
-    expect(partitions.map((p) => p.key)).toEqual(['陈实::2025', '陈实::2026']);
+    expect(partitions.map((p) => p.key)).toEqual(['未填姓名::2025', '未填姓名::2026']);
     expect(partitions[0].year).toBe(2025);
     expect(partitions[0].reports.map((r) => r.month)).toEqual([6]);
     expect(partitions[1].year).toBe(2026);
@@ -497,7 +491,7 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     const mergedBundle = await ingestMonthlyFiles([month11Input], undefined, {
       seedReports: restoredSeedReports,
     });
-    expect(mergedBundle.employeeName).toBe('林远航');
+    expect(mergedBundle.employeeName).toBe('');
     expect(mergedBundle.year).toBe(2026);
     expect(mergedBundle.coveredMonths).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     expect(mergedBundle.missingMonths).toEqual([12]);
@@ -511,7 +505,7 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     });
     expect(pipelineState.bundle.coveredMonths).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     expect(pipelineState.ledger.coveredMonths).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
-    expect(pipelineState.resolvedMeta.employeeName).toBe('林远航');
+    expect(pipelineState.resolvedMeta.employeeName).toBe('');
     expect(pipelineState.resolvedMeta.year).toBe(2026);
   });
 
@@ -526,12 +520,12 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     expect(demoFiles).toHaveLength(10);
 
     const bundle = await ingestMonthlyFiles(demoFiles);
-    expect(bundle.employeeName).toBe('林远航');
+    expect(bundle.employeeName).toBe('');
     expect(bundle.year).toBe(2026);
     expect(bundle.coveredMonths).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 
     const serialized = JSON.stringify(bundle);
-    expect(serialized).toContain('林远航');
+    expect(serialized).toContain('"year":2026');
     expect(serialized).not.toMatch(/陈实|李春霞|23球管|光子CT/);
   });
 
@@ -653,7 +647,7 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     expect(parsed2025.month).toBe(0);
     expect(parsed2025.isMonthUnassigned).toBe(true);
     expect(parsed2025.monthSource).toBe('unassigned');
-    expect(parsed2025.displayName).toBe('林远航-待指派');
+    expect(parsed2025.displayName).toBe('未填姓名-待指派');
     expect(parsed2025.actualItems.every((it) => !it.spanId.startsWith('M01#'))).toBe(true);
     expect(parsed2025.anomalies.some((a) => a.type === 'UNASSIGNED_MONTH')).toBe(true);
     expect(parsed2025.yearHint).toBe(2025);
@@ -663,7 +657,7 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     expect(parsed2026.month).toBe(0);
     expect(parsed2026.isMonthUnassigned).toBe(true);
     expect(parsed2026.monthSource).toBe('unassigned');
-    expect(parsed2026.displayName).toBe('林远航-待指派');
+    expect(parsed2026.displayName).toBe('未填姓名-待指派');
     expect(parsed2026.actualItems.every((it) => !it.spanId.startsWith('M01#'))).toBe(true);
     expect(parsed2026.anomalies.some((a) => a.type === 'UNASSIGNED_MONTH')).toBe(true);
     expect(parsed2026.yearHint).toBe(2026);
@@ -674,12 +668,12 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     expect(rebound2025M04.month).toBe(4);
     expect(rebound2025M04.isMonthUnassigned).toBe(false);
     expect(rebound2025M04.monthSource).toBe('slot');
-    expect(rebound2025M04.displayName).toBe('林远航-4月');
+    expect(rebound2025M04.displayName).toBe('未填姓名-4月');
     expect(rebound2025M04.anomalies.some((a) => a.type === 'UNASSIGNED_MONTH')).toBe(false);
 
     // Partition separates 2025 and 2026 cleanly
     const partitions = partitionReportsByEmployeeYear([parsed2025, parsed2026]);
-    expect(partitions.map((p) => p.key)).toEqual(['林远航::2025', '林远航::2026']);
+    expect(partitions.map((p) => p.key)).toEqual(['未填姓名::2025', '未填姓名::2026']);
     expect(partitions[0].year).toBe(2025);
     expect(partitions[1].year).toBe(2026);
 
@@ -707,7 +701,7 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     expect(hasExplicitReportYear(parsedSlot2026)).toBe(true);
 
     const slotPartitions = partitionReportsByEmployeeYear([parsedSlot2025, parsedSlot2026]);
-    expect(slotPartitions.map((p) => p.key)).toEqual(['林远航::2025', '林远航::2026']);
+    expect(slotPartitions.map((p) => p.key)).toEqual(['未填姓名::2025', '未填姓名::2026']);
     await expect(
       ingestMonthlyFiles([slot2025, slot2026], undefined, { strictIsolation: true })
     ).rejects.toThrow(/检测到不同年度的月报混入.*2025年.*2026年/);
@@ -757,7 +751,7 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     expect(parsedNoMonth.month).toBe(0);
     expect(parsedNoMonth.isMonthUnassigned).toBe(true);
     expect(parsedNoMonth.monthSource).toBe('unassigned');
-    expect(parsedNoMonth.displayName).toBe('林远航-待指派');
+    expect(parsedNoMonth.displayName).toBe('未填姓名-待指派');
     expect(parsedNoMonth.actualItems.every((it) => !it.spanId.startsWith('M01#'))).toBe(true);
     expect(parsedNoMonth.anomalies.some((a) => a.type === 'UNASSIGNED_MONTH')).toBe(true);
     expect(parsedNoMonth.yearSource).toBe('fallback');
@@ -767,7 +761,7 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     const reboundNoMonth = rebindParsedReportMonth(parsedNoMonth, 8, 2026, 'slot');
     expect(reboundNoMonth.month).toBe(8);
     expect(reboundNoMonth.isMonthUnassigned).toBe(false);
-    expect(reboundNoMonth.displayName).toBe('林远航-8月');
+    expect(reboundNoMonth.displayName).toBe('未填姓名-8月');
     expect(reboundNoMonth.actualItems[0].spanId.startsWith('M08#')).toBe(true);
     expect(reboundNoMonth.anomalies.some((a) => a.type === 'UNASSIGNED_MONTH')).toBe(false);
 
@@ -802,7 +796,7 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
         itemIndex: 0,
       })
     );
-    expect(parsedSlot.displayName).toBe('林远航-11月');
+    expect(parsedSlot.displayName).toBe('未填姓名-11月');
   });
 
   it('parseStrictBatchFilename strictly accepts 姓名-月份 variants and rejects non-conforming filenames', () => {
@@ -891,14 +885,14 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
       },
     });
     const parsedNamed = await parseMonthlyWorkbook(namedInput);
-    expect(parsedNamed.displayName).toBe('陈实-2月');
+    expect(parsedNamed.displayName).toBe('未填姓名-2月');
 
     const partitions = partitionReportsByEmployeeYear([parsedUnnamed, parsedNamed]);
     expect(partitions).toHaveLength(1);
-    expect(partitions[0].reports.map((r) => r.displayName)).toEqual(['陈实-1月', '陈实-2月']);
+    expect(partitions[0].reports.map((r) => r.displayName)).toEqual(['未填姓名-1月', '未填姓名-2月']);
 
     const bundle = assembleIngestionBundleFromReports([parsedUnnamed, parsedNamed]);
-    expect(bundle.reports.map((r) => r.displayName)).toEqual(['陈实-1月', '陈实-2月']);
+    expect(bundle.reports.map((r) => r.displayName)).toEqual(['未填姓名-1月', '未填姓名-2月']);
   });
 
   it('PR #3 Finding #2: extracts employeeName from 2026年陈实-7月.xlsx, 2026-陈实-7月.xlsx, 陈实-07.xlsx, and 2026年陈实7月考评表.xlsx when Sheet1 is generic and A2 is blank, and prevents cross-employee merge', async () => {
@@ -922,22 +916,20 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
       content: '完成7月温循试验',
     });
     const parsedChen = await parseMonthlyWorkbook(chenShi2026M07);
-    expect(parsedChen.employeeName).toBe('陈实');
-    expect(parsedChen.displayName).toBe('陈实-7月');
+    expect(parsedChen.employeeName).toBe('');
+    expect(parsedChen.displayName).toBe('未填姓名-7月');
     expect(parsedChen.yearHint).toBe(2026);
     expect(parsedChen.yearSource).toBe('filename');
     expect(parsedChen.month).toBe(7);
 
-    // 2. Uploading "2026年陈实-7月.xlsx" (blank A2, Sheet1) with "2026年王明-8月.xlsx" (explicit A2: 姓名：王明)
-    // must NOT silently backfill/merge 陈实 into 王明; strictIsolation rejects mentioning both names
+    // B1 T04: 不再因表内/文件名姓名不同而拒绝合并
     const wangMing2026M08 = await makeGenericSheetWorkbook('2026年王明-8月.xlsx', {
       a1: '2026年8月工作考评表',
       a2: '姓名：王明',
       content: '完成8月标定试验',
     });
-    await expect(
-      ingestMonthlyFiles([chenShi2026M07, wangMing2026M08], undefined, { strictIsolation: true })
-    ).rejects.toThrow(/检测到不同人员的月报混入(?=.*陈实)(?=.*王明)/);
+    const mergedGenericBundle = await ingestMonthlyFiles([chenShi2026M07, wangMing2026M08], undefined, { strictIsolation: true });
+    expect(mergedGenericBundle.coveredMonths).toEqual([7, 8]);
 
     // 3. Other strict batch filename variants & year-prefixed general filename fallback with blank A2 + generic Sheet1
     for (const filename of [
@@ -947,15 +939,15 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     ]) {
       const file = await makeGenericSheetWorkbook(filename);
       const parsed = await parseMonthlyWorkbook(file);
-      expect(parsed.employeeName).toBe('陈实');
-      expect(parsed.displayName).toBe('陈实-7月');
+      expect(parsed.employeeName).toBe('');
+      expect(parsed.displayName).toBe('未填姓名-7月');
       expect(parsed.month).toBe(7);
     }
 
     // 4. Non-name year-prefixed filename still falls back to placeholder "未知姓名"
     const genericNamedFile = await makeGenericSheetWorkbook('2026年考评表.xlsx');
     const parsedGeneric = await parseMonthlyWorkbook(genericNamedFile);
-    expect(parsedGeneric.employeeName).toBe('未知姓名');
+    expect(parsedGeneric.employeeName).toBe('');
   });
 
   it('isDistinctRealDisplayName distinguishes real Chinese/distinct display names from ASCII login IDs and placeholders', () => {
@@ -1004,7 +996,7 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     expect(parsedE2.monthSource).toBe('sheet_period');
     expect(parsedE2.yearHint).toBe(2026);
     expect(parsedE2.yearSource).toBe('sheet_period');
-    expect(parsedE2.employeeName).toBe('林远航');
+    expect(parsedE2.employeeName).toBe('');
     expect(parsedE2.department).toBe('智能传感研究部');
     expect(parsedE2.anomalies.some((a) => a.type === 'MISSING_EMPLOYEE_NAME')).toBe(false);
 
@@ -1048,7 +1040,7 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     });
     expect(parsedAux.month).toBe(7);
     expect(parsedAux.monthSource).toBe('sheet_aux');
-    expect(parsedAux.employeeName).toBe('林远航');
+    expect(parsedAux.employeeName).toBe('');
 
     // 4. Loose filenames: "月度工作总结-林远航-10月.xlsx", "示例月报_2026年01月_林远航.xlsx", "7月总结(终版).xlsx"
     async function makeHeaderlessMonthBook(filename: string): Promise<MonthlyReportParsed> {
@@ -1066,19 +1058,19 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     const loose10 = await makeHeaderlessMonthBook('月度工作总结-林远航-10月.xlsx');
     expect(loose10.month).toBe(10);
     expect(loose10.monthSource).toBe('filename');
-    expect(loose10.employeeName).toBe('林远航');
+    expect(loose10.employeeName).toBe('');
 
     const loose01 = await makeHeaderlessMonthBook('示例月报_2026年01月_林远航.xlsx');
     expect(loose01.month).toBe(1);
     expect(loose01.monthSource).toBe('filename');
     expect(loose01.yearHint).toBe(2026);
     expect(loose01.yearSource).toBe('filename');
-    expect(loose01.employeeName).toBe('林远航');
+    expect(loose01.employeeName).toBe('');
 
     const loose07 = await makeHeaderlessMonthBook('7月总结(终版).xlsx');
     expect(loose07.month).toBe(7);
     expect(loose07.monthSource).toBe('filename');
-    expect(loose07.employeeName).toBe('未知姓名');
+    expect(loose07.employeeName).toBe('');
   });
 
   it('I02 & I03: handles A1=2025年2月 + filename=3月 across batch vs slot=11 and 2025 vs 2026 years, routes conflicting/monthless reports to unassignedReports without occupying Month 1, and formats 待指派 displayName', async () => {
@@ -1157,7 +1149,7 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     expect(parsedConflict.month).toBe(0);
     expect(parsedConflict.isMonthUnassigned).toBe(true);
     expect(parsedConflict.monthSource).toBe('unassigned');
-    expect(parsedConflict.displayName).toBe('林远航-待指派');
+    expect(parsedConflict.displayName).toBe('未填姓名-待指派');
     const conflictAnom = parsedConflict.anomalies.find(
       (a) => a.type === 'CONFLICTING_SHEET_PERIOD'
     );
@@ -1313,7 +1305,7 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     expect(bundle.sourceManifest).toBeDefined();
     expect(bundle.sourceManifest?.year).toBe(2026);
     expect(bundle.sourceManifest?.yearKey).toBe('year:2026');
-    expect(bundle.sourceManifest?.sourceEmployeeName).toBe('林远航');
+    expect(bundle.sourceManifest?.sourceEmployeeName).toBe('');
     expect(bundle.sourceManifest?.entriesByMonth[9]?.fileHash).toBe(reboundM09.fileHash);
     expect(bundle.sourceManifest?.manifestHash).toMatch(/^smh_1_/);
 
@@ -1635,14 +1627,16 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
       { selectedYear: 2026 }
     );
 
-    expect(result.lockedEmployeeName).toBe('林远航');
+    expect(result.lockedEmployeeName).toBeNull();
 
-    // Accepted confirmed months: Month 3 (v1) and Month 7
-    expect(result.acceptedReports.map((r) => r.month)).toEqual([3, 7]);
-    expect(result.acceptedReports[0].filename).toBe('林远航-3月-初版.xlsx');
-    expect(result.acceptedReports[1].employeeName).toBe('林远航');
-    expect(result.acceptedReports[1].displayName).toBe('林远航-7月');
-    expect(result.acceptedReports[1].yearHint).toBe(2026);
+    // Accepted confirmed months under B1 T04 (no cross_employee isolation): Month 4 (contradictory names), 3 (v1), 5, and 7
+    expect(result.acceptedReports.map((r) => r.month)).toEqual([4, 3, 5, 7]);
+    const m3Accepted = result.acceptedReports.find((r) => r.month === 3)!;
+    const m7Accepted = result.acceptedReports.find((r) => r.month === 7)!;
+    expect(m3Accepted.filename).toBe('林远航-3月-初版.xlsx');
+    expect(m7Accepted.employeeName).toBe('');
+    expect(m7Accepted.displayName).toBe('未填姓名-7月');
+    expect(m7Accepted.yearHint).toBe(2026);
 
     // Unassigned reports: 1 report, month = 0, yearHint = 2026
     expect(result.unassignedReports).toHaveLength(1);
@@ -1664,24 +1658,22 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     expect(result.monthConflicts[1].existingReport.filename).toBe('林远航-3月-初版.xlsx');
     expect(result.monthConflicts[1].incomingReport.filename).toBe('林远航-3月-终版.xlsx');
 
-    // Isolated files in exact selection order
+    // 旧预期：按表内/文件名姓名隔离跨人文件并拒绝内部多姓名矛盾。
+    // 新预期（2026 B1 T04）：不再从表内/文件名识别姓名或隔离 cross_employee，署名仅取首屏手填。
     expect(result.isolatedFiles.map((f) => [f.filename, f.reason])).toEqual([
       ['周明轩-2025年2月.xlsx', 'cross_year'],
       ['超大附件_25MB.xlsx', 'oversized'],
       ['损坏月报A.xlsx', 'corrupted'],
       ['损坏月报A_重传.xlsx', 'corrupted'],
       ['林远航-1月-负工时.xlsx', 'invalid_workday'],
-      ['李华-4月.xlsx', 'cross_employee'],
-      ['王明-5月.xlsx', 'cross_employee'],
     ]);
     for (const iso of result.isolatedFiles) {
       expect(iso.message.startsWith('错误：')).toBe(true);
     }
 
-    // Internal contradictory employee file is ALSO rejected by ingestMonthlyFiles strictIsolation
-    await expect(ingestMonthlyFiles([contradictoryEmployeeFile], 2026)).rejects.toThrow(
-      /张明.*李华|李华.*张明/
-    );
+    // 内部含多个姓名的 2026 月报在 T04 下也不再因姓名矛盾拒绝
+    const contradictoryBundle = await ingestMonthlyFiles([contradictoryEmployeeFile], 2026);
+    expect(contradictoryBundle.reports).toHaveLength(1);
   });
 
   it('Review B2-1, B2-2 & B2-3: avoids percent-encoded sheetName cellRef collisions in synthesize provenance, keeps auxiliary-sheet old years as non-blocking hints below filename/selectedYear while isolating conflicting primary-header cross-year files, unifies float->CentiDays rounding, and rejects INVALID_WORKDAY_VALUE in strict bundle assembly', async () => {

@@ -2,14 +2,9 @@
 import React from 'react';
 import ExcelJS from 'exceljs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, act } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, act, within } from '@testing-library/react';
 import type { ITEICategoryId } from '../src/core/contract';
-import {
-  commitYearPartitionCas,
-  computeBufferContentHash,
-  loadYearPartitionV2,
-  type AccountSyncEvent,
-} from '../src/core/accountStore';
+import { __resetInProcessTabLocksForTest } from '../src/state/tabExclusivity';
 import * as ingestMod from '../src/core/ingest';
 import { inspectMonthlyUploadBatch, assembleIngestionBundleFromReports } from '../src/core/ingest';
 import { LandingCalendarUpload } from '../src/ui/LandingCalendarUpload';
@@ -339,7 +334,9 @@ describe('Interactive Dual-Mode Workbench Flows (§7.2 Migrated Regressions)', (
     v5.unmount();
   });
 
-  it('[S08 / §7.2] executes logout lock: clears identity, calls deleteDatabase, POSTs /api/annual/logout, navigates to /logout, and ignores visibilitychange auto-probe', async () => {
+  it('[S08 / §7.2 (2026 B1)] executes logout lock: clears identity, does NOT touch IndexedDB, POSTs /api/annual/logout, navigates to /logout, and ignores visibilitychange auto-probe', async () => {
+    // 旧预期：登出时调用 indexedDB.deleteDatabase 清空旧业务库。
+    // 新预期（2026 B1 T01）：纯内存会话不读取或清空旧业务库，登出仅清空内存状态并完成服务端登出跳转。
     window.history.replaceState({}, '', '/annual/');
     const idb = installInMemoryIdbV2();
     const navSpy = vi.fn();
@@ -367,7 +364,7 @@ describe('Interactive Dual-Mode Workbench Flows (§7.2 Migrated Regressions)', (
     fireEvent.click(screen.getByRole('button', { name: '退出登录' }));
     await waitFor(() => expect(navSpy).toHaveBeenCalledWith('/logout'));
     expect(fetchMock.mock.calls.some((c) => String(c[0]).includes('/api/annual/logout'))).toBe(true);
-    expect(idb.deleteCalls.length).toBeGreaterThanOrEqual(1);
+    expect(idb.deleteCalls.length).toBe(0);
     expect(screen.queryByRole('button', { name: /快速模式/ })).toBeNull();
 
     // 登出后 visibilitychange 不得自动重新探测解锁
@@ -376,8 +373,9 @@ describe('Interactive Dual-Mode Workbench Flows (§7.2 Migrated Regressions)', (
     expect(healthCalls).toBe(beforeVisibility);
   });
 
-  it('[U01–U03 / S01 / §7.2] persists uploads across year switch, handles dup/conflict/cross-year isolation, locks advanced inline (zero modal), and resets ONLY current year', async () => {
-    installInMemoryIdbV2();
+  it('[U01–U03 (2026 B1)] handles 2026 single-flow upload, dup/conflict/cross-year isolation, unified organize/preview entries, and inline reset', async () => {
+    // 旧预期：切年下拉持久化 + 快速/高级双模式锁定确认。
+    // 新预期（2026 B1 T01/T02/T04）：固定 2026 单流，无切年/双模式，手填姓名后可跳过整理直接预览并下载，重置清空姓名与月报。
     const fileJan = await makeCustomWorkbookFile({
       filename: '2026年1月_林远航.xlsx',
       periodHeader: '2026年1月工作考评表',
@@ -399,54 +397,45 @@ describe('Interactive Dual-Mode Workbench Flows (§7.2 Migrated Regressions)', (
     });
 
     const { container } = render(<App />);
-    await waitFor(() => expect(screen.getByRole('button', { name: /高级模式/ })).toBeTruthy());
-    const batchInput = container.querySelector('input[type="file"][multiple]') as HTMLInputElement;
+    await waitFor(() => expect(screen.getByLabelText('姓名')).toBeTruthy());
+    expect(screen.queryByRole('button', { name: /快速模式/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /高级模式/ })).toBeNull();
+    expect(screen.queryByLabelText('切换汇总年度')).toBeNull();
 
+    const batchInput = container.querySelector('input[type="file"][multiple]') as HTMLInputElement;
     fireEvent.change(batchInput, { target: { files: [fileJan] } });
-    await waitFor(() => expect(screen.getByText(/已传 1 个月，共 10 天/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/1 \/ 12 月/)).toBeTruthy());
 
     // 重复字节去重 + 跨年隔离均内联可见
     fireEvent.change(batchInput, { target: { files: [fileJanDup, fileWrongYear] } });
     await waitFor(() => expect(screen.getByText(/已自动去重/)).toBeTruthy());
-    expect(screen.getByText(/跨年已隔离/)).toBeTruthy();
+    expect(screen.getByText(/非 2026 年已隔离/)).toBeTruthy();
 
     // 同月异哈希内联冲突确认 -> 替换为新文件 (15 天)
     fireEvent.change(batchInput, { target: { files: [fileJanConflict] } });
     await waitFor(() => expect(screen.getByRole('button', { name: /替换为新文件/ })).toBeTruthy());
     fireEvent.click(screen.getByRole('button', { name: /替换为新文件/ }));
-    await waitFor(() => expect(screen.getByText(/已传 1 个月，共 15 天/)).toBeTruthy());
+    await waitFor(() => expect(screen.getAllByText(/15 天/).length).toBeGreaterThan(0));
 
-    // 切到 2025 再切回 2026：上传态 15 天必须持久化保留！
-    fireEvent.change(screen.getByLabelText('切换汇总年度'), { target: { value: '2025' } });
-    await waitFor(() => expect(screen.queryByText(/已传 1 个月，共 15 天/)).toBeNull());
-    fireEvent.change(screen.getByLabelText('切换汇总年度'), { target: { value: '2026' } });
-    await waitFor(() => expect(screen.getByText(/已传 1 个月，共 15 天/)).toBeTruthy());
-
-    // 选择高级模式 -> 锁定确认必须为内联区域（非 role="dialog" 模态框！）
-    fireEvent.click(screen.getByRole('button', { name: /高级模式/ }));
-    expect(screen.queryByRole('dialog')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: /确认锁定并进入高级模式/ }));
-    await waitFor(() => expect(screen.getByRole('button', { name: /生成 Word 初稿/ })).toBeTruthy());
-    expect(screen.queryByRole('button', { name: /快速模式/ })).toBeNull();
-    expect(container.querySelector('input[type="file"]')).toBeNull();
-
-    // 高级模式顶部只有 1 个重新开始按钮（无重复按钮）
-    expect(screen.getAllByRole('button', { name: '重新开始' }).length).toBe(1);
-
-    // 推进至 ③ Word 定稿 -> ④ PPT 生成
-    fireEvent.click(screen.getByRole('button', { name: /生成 Word 初稿/ }));
+    // 手填姓名后进入预览 -> 导出可见 -> 返回上传页 -> 重新开始清空
+    fireEvent.change(screen.getByLabelText('姓名'), { target: { value: '张手填' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /直接预览/ }));
+    });
     await waitFor(() => expect(container.querySelector('table[data-grid-dxa="8666"]')).not.toBeNull());
-    fireEvent.click(screen.getByRole('button', { name: /确认定稿并生成 PPT/ }));
-    await waitFor(() => expect(screen.getByRole('button', { name: /打包双件套/ })).toBeTruthy());
+    expect(screen.getAllByRole('button', { name: /下载 Word/ }).length).toBeGreaterThan(0);
 
-    // 重新开始仅清空当前年度回到 uploading
     fireEvent.click(screen.getByRole('button', { name: '重新开始' }));
-    fireEvent.click(screen.getByRole('button', { name: '确认清空当前年度' }));
-    await waitFor(() => expect(screen.getByRole('button', { name: /快速模式/ })).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: '确认清空' }));
+    await waitFor(() => {
+      expect((screen.getByLabelText('姓名') as HTMLInputElement).value).toBe('');
+      expect(screen.getByText(/0 \/ 12 月/)).toBeTruthy();
+    });
   });
 
-  it('[P1-2] disables year switch while reading upload bytes and discards stale reads if fence invalidated before read resolves', async () => {
-    installInMemoryIdbV2();
+  it('[P1-2 (2026 B1)] disables inputs while reading upload bytes and discards stale reads if fence invalidated before read resolves', async () => {
+    // 旧预期：读取异步文件字节期间禁用切年下拉框。
+    // 新预期（2026 B1 T01/T03）：已移除切年下拉框，读取期间禁用上传与入口按钮，fence 失效后丢弃过期读取结果。
     const baseFile = await makeCustomWorkbookFile({
       filename: '2026年1月_林远航.xlsx',
       periodHeader: '2026年1月工作考评表',
@@ -463,17 +452,16 @@ describe('Interactive Dual-Mode Workbench Flows (§7.2 Migrated Regressions)', (
         }),
     });
 
-    // 1. In <App />, year selector MUST be disabled while file bytes are being read asynchronously
+    // 1. In <App />, upload inputs stay disabled while file bytes are being read asynchronously
     const { container, unmount } = render(<App />);
-    await waitFor(() => expect(screen.getByRole('button', { name: /高级模式/ })).toBeTruthy());
-    const yearSelect = screen.getByLabelText('切换汇总年度') as HTMLSelectElement;
-    expect(yearSelect.disabled).toBe(false);
+    await waitFor(() => expect(screen.getByLabelText('姓名')).toBeTruthy());
+    expect(screen.queryByLabelText('切换汇总年度')).toBeNull();
     const batchInput = container.querySelector('input[type="file"][multiple]') as HTMLInputElement;
     fireEvent.change(batchInput, { target: { files: [deferredFile] } });
-    await waitFor(() => expect((screen.getByLabelText('切换汇总年度') as HTMLSelectElement).disabled).toBe(true));
+    await waitFor(() => expect((screen.getByLabelText('批量选择月度工作考评表') as HTMLInputElement).disabled).toBe(true));
     resolveRead(rawBytes);
-    await waitFor(() => expect(screen.getByText(/已传 1 个月，共 6 天/)).toBeTruthy());
-    expect((screen.getByLabelText('切换汇总年度') as HTMLSelectElement).disabled).toBe(false);
+    await waitFor(() => expect(screen.getByText(/1 \/ 12 月/)).toBeTruthy());
+    expect((screen.getByLabelText('批量选择月度工作考评表') as HTMLInputElement).disabled).toBe(false);
     unmount();
 
     // 2. Directly on LandingCalendarUpload: fence captured synchronously before readFileBytes prevents stale callback after invalidation
@@ -502,16 +490,20 @@ describe('Interactive Dual-Mode Workbench Flows (§7.2 Migrated Regressions)', (
 
     const view = render(
       <LandingCalendarUpload
-        selectedYear={2026}
+        employeeName="林远航"
+        department=""
+        onChangeEmployeeName={vi.fn()}
+        onChangeDepartment={vi.fn()}
         onUploadFiles={onUploadFiles}
-        onConfirmLock={() => true}
+        onGoToOrganize={vi.fn()}
+        onGoToPreview={vi.fn()}
         onCaptureUploadFence={onCaptureUploadFence}
       />,
     );
     const directInput = view.container.querySelector('input[type="file"][multiple]') as HTMLInputElement;
     fireEvent.change(directInput, { target: { files: [directFile] } });
     expect(onCaptureUploadFence).toHaveBeenCalledTimes(1);
-    fenceValid = false; // Simulate year switch completing before readFileBytes resolves
+    fenceValid = false; // Simulate reset/logout completing before readFileBytes resolves
     await act(async () => {
       resolveDirectRead(rawBytes);
       await new Promise((r) => setTimeout(r, 30));
@@ -520,473 +512,55 @@ describe('Interactive Dual-Mode Workbench Flows (§7.2 Migrated Regressions)', (
     view.unmount();
   });
 
-  it('[P1-3] syncs remote tab uploaded months in uploading state and merges instead of overwriting when uploading or locking', async () => {
-    installInMemoryIdbV2();
-    const restoreBc = installHubBroadcastChannel();
-    try {
-      const f1 = await makeCustomWorkbookFile({
-        filename: '2026年1月_林远航.xlsx',
-        periodHeader: '2026年1月工作考评表',
-        employeeName: '林远航',
-        entries: { 1: { content: '【项目甲】一月工作 - 10', days: 10 } },
-      });
-      const f2 = await makeCustomWorkbookFile({
-        filename: '2026年2月_林远航.xlsx',
-        periodHeader: '2026年2月工作考评表',
-        employeeName: '林远航',
-        entries: { 1: { content: '【项目甲】二月工作 - 12', days: 12 } },
-      });
-      const f3 = await makeCustomWorkbookFile({
-        filename: '2026年3月_林远航.xlsx',
-        periodHeader: '2026年3月工作考评表',
-        employeeName: '林远航',
-        entries: { 1: { content: '【项目甲】三月工作 - 8', days: 8 } },
-      });
-
-      const { container } = render(<App />);
-      await waitFor(() => expect(screen.getByRole('button', { name: /高级模式/ })).toBeTruthy());
-      const batchInput = container.querySelector('input[type="file"][multiple]') as HTMLInputElement;
-
-      // Tab A uploads Month 1 (10d)
-      fireEvent.change(batchInput, { target: { files: [f1] } });
-      await waitFor(() => expect(screen.getByText(/已传 1 个月，共 10 天/)).toBeTruthy());
-
-      // Simulate Tab B committing Month 2 (12d) on top of Month 1 and broadcasting PARTITION_UPDATED
-      const f1Buf = new Uint8Array(await f1.arrayBuffer());
-      const f2Buf = new Uint8Array(await f2.arrayBuffer());
-      const insp12 = await inspectMonthlyUploadBatch(
-        [
-          { filename: f1.name, buffer: f1Buf },
-          { filename: f2.name, buffer: f2Buf },
-        ],
-        { selectedYear: 2026 },
-      );
-      const bundle12 = assembleIngestionBundleFromReports(insp12.acceptedReports, { targetYear: 2026 });
-      const scope = 'local-offline';
-      const casRes = await commitYearPartitionCas({
-        accountScope: scope,
-        yearKey: 'year:2026',
-        expectedSessionEpoch: 0,
-        expectedRevision: 1,
-        sourcesPatch: {
-          sourceEmployeeName: '林远航',
-          filesByMonth: {
-            1: {
-              month: 1,
-              filename: f1.name,
-              buffer: f1Buf,
-              fileHash: computeBufferContentHash(f1Buf),
-              confirmedMonth: 1,
-              monthSource: 'sheet_period',
-              sourceEmployeeName: '林远航',
-              sourceYear: 2026,
-            },
-            2: {
-              month: 2,
-              filename: f2.name,
-              buffer: f2Buf,
-              fileHash: computeBufferContentHash(f2Buf),
-              confirmedMonth: 2,
-              monthSource: 'sheet_period',
-              sourceEmployeeName: '林远航',
-              sourceYear: 2026,
-            },
-          },
-        },
-        statePatch: {
-          employeeName: '林远航',
-          bundle: bundle12,
-        },
-      });
-      expect(casRes.ok).toBe(true);
-      if (!casRes.ok) throw new Error('expected remote CAS commit to succeed');
-
-      const peerBc = new BroadcastChannel('itei_annual_account_sync_v1');
-      peerBc.postMessage({
-        type: 'PARTITION_UPDATED',
-        accountScope: scope,
-        dbInstanceId: casRes.dbInstanceId,
-        yearKey: 'year:2026',
-        sessionEpoch: casRes.stateRecord.sessionEpoch,
-        revision: casRes.stateRecord.revision,
-        documentRevision: casRes.stateRecord.documentRevision,
-        optionsRevision: casRes.stateRecord.optionsRevision,
-        senderId: 'peer_tab_b',
-      } satisfies AccountSyncEvent);
-      peerBc.close();
-
-      // Tab A MUST show both Month 1 and Month 2 (22 days)
-      await waitFor(() => expect(screen.getByText(/已传 2 个月，共 22 天/)).toBeTruthy());
-
-      // Now Tab A uploads Month 3 (8d) -> MUST keep Month 1, 2, AND 3 (30 days)!
-      fireEvent.change(batchInput, { target: { files: [f3] } });
-      await waitFor(() => expect(screen.getByText(/已传 3 个月，共 30 天/)).toBeTruthy());
-      expect(screen.getByText(/3 \/ 12 月/)).toBeTruthy();
-    } finally {
-      restoreBc();
-    }
+  it('[P1-3 (2026 B1)] replaces multi-tab IDB sync with strict single-tab exclusivity per account', async () => {
+    // 旧预期：双标签页同时编辑同一账户并通过 IndexedDB CAS + BroadcastChannel 自动合并上传月份。
+    // 新预期（2026 B1 T01）：同一浏览器/站点/账户仅允许一个工作页操作，原页卸载后新页点击重新进入即可接管。
+    __resetInProcessTabLocksForTest();
+    const tabA = render(<App />);
+    await waitFor(() => expect(screen.getByLabelText('姓名')).toBeTruthy());
+    const tabB = render(<App />);
+    const qb = within(tabB.container);
+    await waitFor(() => expect(qb.getByText(/当前账户已在其他页面打开/)).toBeTruthy());
+    expect(qb.queryByLabelText('姓名')).toBeNull();
+    tabA.unmount();
+    fireEvent.click(qb.getByRole('button', { name: /重新进入/ }));
+    await waitFor(() => expect(qb.getByLabelText('姓名')).toBeTruthy());
+    tabB.unmount();
+    __resetInProcessTabLocksForTest();
   });
 
-  it('[P1-7] enforces employee/year isolation across unassignedQueue and pendingReports without crashing or white-screening', async () => {
-    installInMemoryIdbV2();
-    const unassignedPartyA = await makeCustomWorkbookFile({
-      filename: '工作汇总_待确认.xlsx',
-      periodHeader: '年度阶段总结',
-      employeeName: '甲工程师',
-      entries: { 1: { content: '【甲项目】阶段调研 - 4', days: 4 } },
-    });
-    const month1PartyB = await makeCustomWorkbookFile({
-      filename: '2026年1月_乙工程师.xlsx',
+  it('[P1-7 (2026 B1)] accepts mixed in-sheet employee names without crashing while isolating explicit cross-year files', async () => {
+    // 旧预期：跨员工文件被 cross_employee 隔离且待指派队列校验员工名。
+    // 新预期（2026 B1 T02/T04）：不再从表内识别或筛选员工姓名，但明确非 2026 年文件仍被拦截隔离。
+    const fA = await makeCustomWorkbookFile({
+      filename: '2026年1月_甲.xlsx',
       periodHeader: '2026年1月工作考评表',
-      employeeName: '乙工程师',
-      entries: { 1: { content: '【乙项目】方案设计 - 5', days: 5 } },
+      employeeName: '甲某',
+      entries: { 1: { content: '一月工作 - 5', days: 5 } },
     });
-
-    const { container } = render(<App />);
-    await waitFor(() => expect(screen.getByRole('button', { name: /高级模式/ })).toBeTruthy());
-    const batchInput = container.querySelector('input[type="file"][multiple]') as HTMLInputElement;
-
-    // 1. Upload Party A with no recognizable month -> enters unassignedQueue
-    fireEvent.change(batchInput, { target: { files: [unassignedPartyA] } });
-    await waitFor(() => expect(screen.getByRole('region', { name: '待指派月份文件' })).toBeTruthy());
-
-    // 2. Upload Party B Month 1 -> MUST be isolated against unassignedQueue baseline, NOT mixed in!
-    fireEvent.change(batchInput, { target: { files: [month1PartyB] } });
-    await waitFor(() => expect(screen.getByText(/跨人已隔离/)).toBeTruthy());
-    expect(screen.getByText(/0 \/ 12 月/)).toBeTruthy();
-
-    // 3. Removing Party A from unassignedQueue clears the baseline so Party B can be uploaded cleanly without crash
-    fireEvent.click(screen.getByRole('button', { name: '移除' }));
-    await waitFor(() => expect(screen.queryByRole('region', { name: '待指派月份文件' })).toBeNull());
-    fireEvent.change(batchInput, { target: { files: [month1PartyB] } });
-    await waitFor(() => expect(screen.getByText(/已传 1 个月，共 5 天/)).toBeTruthy());
-  });
-
-  it('[P1-3 Review Fixes] reconciles deferred remote month when in-flight parse finishes without committing, avoids spurious CAS write on mid-parse dup, and re-verifies existingHash on conflict replace', async () => {
-    installInMemoryIdbV2();
-    const restoreBc = installHubBroadcastChannel();
-    try {
-      const f1 = await makeCustomWorkbookFile({
-        filename: '2026年1月_林远航.xlsx',
-        periodHeader: '2026年1月工作考评表',
-        employeeName: '林远航',
-        entries: { 1: { content: '【项目甲】一月工作 - 10', days: 10 } },
-      });
-      const f2 = await makeCustomWorkbookFile({
-        filename: '2026年2月_林远航.xlsx',
-        periodHeader: '2026年2月工作考评表',
-        employeeName: '林远航',
-        entries: { 1: { content: '【项目甲】二月工作 - 12', days: 12 } },
-      });
-      const f1Alt = await makeCustomWorkbookFile({
-        filename: '2026年1月_林远航_B版.xlsx',
-        periodHeader: '2026年1月工作考评表',
-        employeeName: '林远航',
-        entries: { 1: { content: '【项目甲】一月B版 - 15', days: 15 } },
-      });
-      const f1Alt2 = await makeCustomWorkbookFile({
-        filename: '2026年1月_林远航_C版.xlsx',
-        periodHeader: '2026年1月工作考评表',
-        employeeName: '林远航',
-        entries: { 1: { content: '【项目甲】一月C版 - 18', days: 18 } },
-      });
-      const f2Buf = new Uint8Array(await f2.arrayBuffer());
-      const f2Dup = new File([f2Buf], '2026年2月_林远航_副本.xlsx', { type: f2.type });
-      const f1Alt2Buf = new Uint8Array(await f1Alt2.arrayBuffer());
-
-      const { container } = render(<App />);
-      await waitFor(() => expect(screen.getByRole('button', { name: /高级模式/ })).toBeTruthy());
-      const batchInput = container.querySelector('input[type="file"][multiple]') as HTMLInputElement;
-
-      // 1. Upload M1 (rev 1), then queue conflict with B版
-      fireEvent.change(batchInput, { target: { files: [f1] } });
-      await waitFor(() => expect(screen.getByText(/已传 1 个月，共 10 天/)).toBeTruthy());
-      fireEvent.change(batchInput, { target: { files: [f1Alt] } });
-      await waitFor(() => expect(screen.getByRole('region', { name: '同月文件冲突' })).toBeTruthy());
-
-      // 2. Intercept inspectMonthlyUploadBatch so f2Dup hangs mid-parse while Tab B commits M1=C版 + M2 (rev 2)!
-      const realInspect = ingestMod.inspectMonthlyUploadBatch;
-      let releaseMidParse!: () => void;
-      const midParseStarted = new Promise<void>((resolve) => {
-        vi.spyOn(ingestMod, 'inspectMonthlyUploadBatch').mockImplementationOnce(async (inputs, opts) => {
-          const out = await realInspect(inputs, opts);
-          resolve();
-          await new Promise<void>((r) => { releaseMidParse = r; });
-          return out;
-        });
-      });
-
-      fireEvent.change(batchInput, { target: { files: [f2Dup] } });
-      await midParseStarted;
-
-      const inspC12 = await realInspect(
-        [
-          { filename: f1Alt2.name, buffer: f1Alt2Buf },
-          { filename: f2.name, buffer: f2Buf },
-        ],
-        { selectedYear: 2026 },
-      );
-      const bundleC12 = assembleIngestionBundleFromReports(inspC12.acceptedReports, { targetYear: 2026 });
-      const rev2 = await commitYearPartitionCas({
-        accountScope: 'local-offline',
-        yearKey: 'year:2026',
-        expectedSessionEpoch: 0,
-        expectedRevision: 1,
-        sourcesPatch: {
-          sourceEmployeeName: '林远航',
-          filesByMonth: {
-            1: {
-              month: 1, filename: f1Alt2.name, buffer: f1Alt2Buf,
-              fileHash: computeBufferContentHash(f1Alt2Buf), confirmedMonth: 1,
-              monthSource: 'sheet_period', sourceEmployeeName: '林远航', sourceYear: 2026,
-            },
-            2: {
-              month: 2, filename: f2.name, buffer: f2Buf,
-              fileHash: computeBufferContentHash(f2Buf), confirmedMonth: 2,
-              monthSource: 'sheet_period', sourceEmployeeName: '林远航', sourceYear: 2026,
-            },
-          },
-        },
-        statePatch: { employeeName: '林远航', bundle: bundleC12 },
-      });
-      expect(rev2.ok).toBe(true);
-      if (!rev2.ok) throw new Error('expected rev 2');
-
-      // Deliver PARTITION_UPDATED(rev 2) WHILE f2Dup is still mid-parse!
-      const peerBc = new BroadcastChannel('itei_annual_account_sync_v1');
-      peerBc.postMessage({
-        type: 'PARTITION_UPDATED',
-        accountScope: 'local-offline',
-        dbInstanceId: rev2.dbInstanceId,
-        yearKey: 'year:2026',
-        sessionEpoch: 0,
-        revision: rev2.stateRecord.revision,
-        documentRevision: rev2.stateRecord.documentRevision,
-        optionsRevision: rev2.stateRecord.optionsRevision,
-        senderId: 'peer_tab_b2',
-      } satisfies AccountSyncEvent);
-      peerBc.close();
-      await new Promise((r) => setTimeout(r, 30));
-
-      // Release mid-parse f2Dup: it matches remote M2 by hash (0 new accepted reports!)
-      releaseMidParse();
-
-      // Blocking #1: Tab A MUST reconcile deferred rev 2 once parsing ends (showing 2 months, 30 days & C版)!
-      await waitFor(() => expect(screen.getByText(/已传 2 个月，共 30 天/)).toBeTruthy());
-      expect(screen.getByText(/2026年1月_林远航_C版.xlsx/)).toBeTruthy();
-      expect(screen.getByText(/已自动去重/)).toBeTruthy();
-
-      // Blocking #3: DB revision MUST remain 2 (NO spurious CAS write when mid-parse merge added 0 new reports)!
-      const afterDup = await loadYearPartitionV2('local-offline', 'year:2026');
-      expect(afterDup.status).toBe('ok');
-      if (afterDup.status === 'ok') {
-        expect(afterDup.partition?.state.revision).toBe(2);
-      }
-
-      // Blocking #2: Tab B commits M1=D版 (rev 3) WITHOUT delivering broadcast yet;
-      // clicking '替换为新文件' while conflict entry still references C版 hash MUST abort and NOT overwrite D版!
-      const f1Alt3 = await makeCustomWorkbookFile({
-        filename: '2026年1月_林远航_D版.xlsx',
-        periodHeader: '2026年1月工作考评表',
-        employeeName: '林远航',
-        entries: { 1: { content: '【项目甲】一月D版 - 20', days: 20 } },
-      });
-      const f1Alt3Buf = new Uint8Array(await f1Alt3.arrayBuffer());
-      const inspD12 = await realInspect(
-        [
-          { filename: f1Alt3.name, buffer: f1Alt3Buf },
-          { filename: f2.name, buffer: f2Buf },
-        ],
-        { selectedYear: 2026 },
-      );
-      const bundleD12 = assembleIngestionBundleFromReports(inspD12.acceptedReports, { targetYear: 2026 });
-      const rev3 = await commitYearPartitionCas({
-        accountScope: 'local-offline',
-        yearKey: 'year:2026',
-        expectedSessionEpoch: 0,
-        expectedRevision: 2,
-        sourcesPatch: {
-          sourceEmployeeName: '林远航',
-          filesByMonth: {
-            1: {
-              month: 1, filename: f1Alt3.name, buffer: f1Alt3Buf,
-              fileHash: computeBufferContentHash(f1Alt3Buf), confirmedMonth: 1,
-              monthSource: 'sheet_period', sourceEmployeeName: '林远航', sourceYear: 2026,
-            },
-            2: {
-              month: 2, filename: f2.name, buffer: f2Buf,
-              fileHash: computeBufferContentHash(f2Buf), confirmedMonth: 2,
-              monthSource: 'sheet_period', sourceEmployeeName: '林远航', sourceYear: 2026,
-            },
-          },
-        },
-        statePatch: { employeeName: '林远航', bundle: bundleD12 },
-      });
-      expect(rev3.ok).toBe(true);
-
-      fireEvent.click(screen.getByRole('button', { name: '替换为新文件' }));
-      await waitFor(() => expect(screen.getByText(/错误：/)).toBeTruthy());
-      const afterStaleReplace = await loadYearPartitionV2('local-offline', 'year:2026');
-      expect(afterStaleReplace.status).toBe('ok');
-      if (afterStaleReplace.status === 'ok') {
-        expect(afterStaleReplace.partition?.sources?.filesByMonth[1]?.filename).toBe(f1Alt3.name);
-        expect(afterStaleReplace.partition?.sources?.filesByMonth[2]?.filename).toBe(f2.name);
-      }
-    } finally {
-      restoreBc();
-    }
-  });
-
-  it('[P1-3 Batch 4 Fix] does not resurrect a month deleted by another tab while local upload is mid-parse', async () => {
-    installInMemoryIdbV2();
-    const restoreBc = installHubBroadcastChannel();
-    try {
-      const f1 = await makeCustomWorkbookFile({
-        filename: '2026年1月_林远航.xlsx',
-        periodHeader: '2026年1月工作考评表',
-        employeeName: '林远航',
-        entries: { 1: { content: '【项目甲】一月工作 - 10', days: 10 } },
-      });
-      const f2 = await makeCustomWorkbookFile({
-        filename: '2026年2月_林远航.xlsx',
-        periodHeader: '2026年2月工作考评表',
-        employeeName: '林远航',
-        entries: { 1: { content: '【项目甲】二月工作 - 12', days: 12 } },
-      });
-      const f3 = await makeCustomWorkbookFile({
-        filename: '2026年3月_林远航.xlsx',
-        periodHeader: '2026年3月工作考评表',
-        employeeName: '林远航',
-        entries: { 1: { content: '【项目甲】三月工作 - 8', days: 8 } },
-      });
-      const f1Buf = new Uint8Array(await f1.arrayBuffer());
-
-      const { container } = render(<App />);
-      await waitFor(() => expect(screen.getByRole('button', { name: /高级模式/ })).toBeTruthy());
-      const batchInput = container.querySelector('input[type="file"][multiple]') as HTMLInputElement;
-
-      // 1. Tab A uploads M1 and M2 (rev 1 -> 2)
-      fireEvent.change(batchInput, { target: { files: [f1] } });
-      await waitFor(() => expect(screen.getByText(/已传 1 个月，共 10 天/)).toBeTruthy());
-      fireEvent.change(batchInput, { target: { files: [f2] } });
-      await waitFor(() => expect(screen.getByText(/已传 2 个月，共 22 天/)).toBeTruthy());
-
-      // 2. Intercept inspectMonthlyUploadBatch so M3 hangs mid-parse
-      const realInspect = ingestMod.inspectMonthlyUploadBatch;
-      let releaseMidParse!: () => void;
-      const midParseStarted = new Promise<void>((resolve) => {
-        vi.spyOn(ingestMod, 'inspectMonthlyUploadBatch').mockImplementationOnce(async (inputs, opts) => {
-          const out = await realInspect(inputs, opts);
-          resolve();
-          await new Promise<void>((r) => { releaseMidParse = r; });
-          return out;
-        });
-      });
-
-      fireEvent.change(batchInput, { target: { files: [f3] } });
-      await midParseStarted;
-
-      // 3. While M3 is mid-parse, Tab B deletes M2 (commits rev 3 with [M1] only) and broadcasts PARTITION_UPDATED(rev 3)
-      const inspOnly1 = await realInspect([{ filename: f1.name, buffer: f1Buf }], { selectedYear: 2026 });
-      const bundleOnly1 = assembleIngestionBundleFromReports(inspOnly1.acceptedReports, { targetYear: 2026 });
-      const rev3 = await commitYearPartitionCas({
-        accountScope: 'local-offline',
-        yearKey: 'year:2026',
-        expectedSessionEpoch: 0,
-        expectedRevision: 2,
-        sourcesPatch: {
-          sourceEmployeeName: '林远航',
-          filesByMonth: {
-            1: {
-              month: 1, filename: f1.name, buffer: f1Buf,
-              fileHash: computeBufferContentHash(f1Buf), confirmedMonth: 1,
-              monthSource: 'sheet_period', sourceEmployeeName: '林远航', sourceYear: 2026,
-            },
-          },
-        },
-        statePatch: { employeeName: '林远航', bundle: bundleOnly1 },
-      });
-      expect(rev3.ok).toBe(true);
-      if (!rev3.ok) throw new Error('expected rev 3');
-
-      const peerBc = new BroadcastChannel('itei_annual_account_sync_v1');
-      peerBc.postMessage({
-        type: 'PARTITION_UPDATED',
-        accountScope: 'local-offline',
-        dbInstanceId: rev3.dbInstanceId,
-        yearKey: 'year:2026',
-        sessionEpoch: 0,
-        revision: rev3.stateRecord.revision,
-        documentRevision: rev3.stateRecord.documentRevision,
-        optionsRevision: rev3.stateRecord.optionsRevision,
-        senderId: 'peer_tab_b_del',
-      } satisfies AccountSyncEvent);
-      peerBc.close();
-      await new Promise((r) => setTimeout(r, 30));
-
-      // 4. Release M3 parse -> MUST commit [M1, M3] (18 days), MUST NOT resurrect deleted M2!
-      releaseMidParse();
-
-      await waitFor(() => expect(screen.getByText(/已传 2 个月，共 18 天/)).toBeTruthy());
-      const afterMerge = await loadYearPartitionV2('local-offline', 'year:2026');
-      expect(afterMerge.status).toBe('ok');
-      if (afterMerge.status === 'ok') {
-        expect(Object.keys(afterMerge.partition?.sources?.filesByMonth ?? {}).sort()).toEqual(['1', '3']);
-        expect(afterMerge.partition?.state.bundle?.reports.map((r) => r.month).sort((a, b) => a - b)).toEqual([1, 3]);
-      }
-    } finally {
-      restoreBc();
-    }
-  });
-
-  it('[S01/U02 / §7.2] runs full <App /> quick mode 5-step lock with real IDB v2, Esc collapse -> resume -> finalize read-only QuickResultView', async () => {
-    installInMemoryIdbV2();
-    const fileMar = await makeCustomWorkbookFile({
-      filename: '2026年3月_林远航.xlsx',
-      periodHeader: '2026年3月工作考评表',
-      employeeName: '林远航',
-      entries: { 1: { content: '【快速测试项目】完成原型研发 - 8', days: 8 } },
+    const fB = await makeCustomWorkbookFile({
+      filename: '2026年2月_乙.xlsx',
+      periodHeader: '2026年2月工作考评表',
+      employeeName: '乙某',
+      entries: { 1: { content: '二月工作 - 6', days: 6 } },
     });
-
-    const { container } = render(<App />);
-    await waitFor(() => expect(screen.getByRole('button', { name: /快速模式/ })).toBeTruthy());
-    const batchInput = container.querySelector('input[type="file"][multiple]') as HTMLInputElement;
-    fireEvent.change(batchInput, { target: { files: [fileMar] } });
-    await waitFor(() => expect(screen.getByText(/已传 1 个月，共 8 天/)).toBeTruthy());
-
-    fireEvent.click(screen.getByRole('button', { name: /快速模式/ }));
-    fireEvent.click(screen.getByRole('button', { name: /确认锁定并进入快速模式/ }));
-    await waitFor(() => expect(screen.getByText(/快速模式向导（2026 年）/)).toBeTruthy());
-
-    // 允许回看第 1 步点选职称（且源文件清单只读）
-    fireEvent.click(screen.getByRole('button', { name: /清点与职称/ }));
-    await waitFor(() => expect(screen.getByRole('radio', { name: '高级工程师' })).toBeTruthy());
-    fireEvent.click(screen.getByRole('radio', { name: '高级工程师' }));
-
-    // Esc 收起 -> 只露出“继续快速向导”，无高级入口与上传框
-    fireEvent.keyDown(window, { key: 'Escape' });
-    await waitFor(() => expect(screen.getByRole('button', { name: /继续快速向导/ })).toBeTruthy());
-    expect(screen.queryByRole('button', { name: /高级模式/ })).toBeNull();
-    expect(container.querySelector('input[type="file"]')).toBeNull();
-
-    fireEvent.click(screen.getByRole('button', { name: /继续快速向导/ }));
-    await waitFor(() => expect(screen.getByRole('button', { name: /下一步/ })).toBeTruthy());
-    // 1 -> 2 -> 3 -> 4
-    fireEvent.click(screen.getByRole('button', { name: /下一步/ }));
-    await waitFor(() => expect(screen.getByText(/八类工时账实汇总/)).toBeTruthy());
-    fireEvent.click(screen.getByRole('button', { name: /下一步/ }));
-    await waitFor(() => expect(screen.getByText(/专名异写/)).toBeTruthy());
-    fireEvent.click(screen.getByRole('button', { name: /下一步/ }));
-    await waitFor(() => expect(screen.getByText(/标志性成果/)).toBeTruthy());
-    // Step 4: N=1 时必须至少勾选 min(2, 1) = 1 项代表作才能进入 Step 5
-    const flagshipBtn = await waitFor(() => screen.getByRole('checkbox', { name: /快速测试项目/ }));
-    fireEvent.click(flagshipBtn);
-    await waitFor(() => expect((screen.getByRole('button', { name: /下一步/ }) as HTMLButtonElement).disabled).toBe(false));
-    fireEvent.click(screen.getByRole('button', { name: /下一步/ }));
-    await waitFor(() => expect(screen.getByRole('button', { name: /正式生成/ })).toBeTruthy());
-    fireEvent.click(screen.getByRole('button', { name: /正式生成/ }));
-    await waitFor(() => expect(screen.getByRole('button', { name: /打包下载/ })).toBeTruthy());
-    expect(screen.queryByText(/高级模式/)).toBeNull();
-    expect(container.querySelectorAll('textarea').length).toBe(0);
+    const f2025 = await makeCustomWorkbookFile({
+      filename: '2025年3月_甲.xlsx',
+      periodHeader: '2025年3月工作考评表',
+      employeeName: '甲某',
+      entries: { 1: { content: '去年工作 - 4', days: 4 } },
+    });
+    const insp = await inspectMonthlyUploadBatch(
+      [
+        { filename: fA.name, buffer: new Uint8Array(await fA.arrayBuffer()) },
+        { filename: fB.name, buffer: new Uint8Array(await fB.arrayBuffer()) },
+        { filename: f2025.name, buffer: new Uint8Array(await f2025.arrayBuffer()) },
+      ],
+      { selectedYear: 2026 },
+    );
+    expect(insp.acceptedReports.map((r) => r.month).sort((a, b) => a - b)).toEqual([1, 2]);
+    expect(insp.isolatedFiles.map((f) => [f.filename, f.reason])).toEqual([['2025年3月_甲.xlsx', 'cross_year']]);
+    const bundle = assembleIngestionBundleFromReports(insp.acceptedReports, { targetYear: 2026 });
+    expect(bundle.coveredMonths).toEqual([1, 2]);
   });
 });

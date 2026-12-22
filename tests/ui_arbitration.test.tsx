@@ -214,25 +214,27 @@ function makeTestLedger(totalOverride?: number): CanonicalAnnualLedger {
   };
 }
 
-describe('AppHeader (ITEI Persistent Global Shell: Identity, Year, Save Status & Inline Reset)', () => {
-  it('renders official ITEI logo, title, track pill, summary, and inline 重新开始 confirmation without deleted clutter', () => {
+describe('AppHeader (2026 B1 Global Shell: Identity, Fixed 2026 & Inline Reset)', () => {
+  it('renders official ITEI logo, title, fixed 2026 badge, summary, and inline 重新开始 confirmation without deleted clutter', () => {
+    // 旧预期：含高级模式胶囊与“确认清空当前年度”按钮。
+    // 新预期（2026 B1）：固定 2026 年度标识，无双模式胶囊、无切年、无保存胶囊，确认按钮为“确认清空”。
     const onReset = vi.fn();
 
     render(
       <AppHeader
-        sessionSummary="陈实 · 2026 年度（已传 10 个月，共 172 天）"
-        trackLabel="高级模式"
-        selectedYear={2026}
-        canResetYear={true}
-        onResetCurrentYear={onReset}
+        sessionSummary="测试员 · 2026 年度（已传 10 个月，共 225 天）"
+        canReset={true}
+        onResetSession={onReset}
       />,
     );
 
     expect(screen.getByRole('banner')).toBeTruthy();
     expect(screen.getByAltText(/机械工业仪器仪表综合技术经济研究所/)).toBeTruthy();
     expect(screen.getByText('年度工作总结')).toBeTruthy();
-    expect(screen.getByText('高级模式')).toBeTruthy();
-    expect(screen.getByText(/陈实 · 2026 年度（已传 10 个月，共 172 天）/)).toBeTruthy();
+    expect(screen.getByText('2026 年度')).toBeTruthy();
+    expect(screen.queryByText('高级模式')).toBeNull();
+    expect(screen.queryByText('快速模式')).toBeNull();
+    expect(screen.getByText(/测试员 · 2026 年度（已传 10 个月，共 225 天）/)).toBeTruthy();
 
     // Deleted features & mutable calendar return button are absent
     expect(screen.queryByRole('tab', { name: /Excel 台账/ })).toBeNull();
@@ -240,40 +242,29 @@ describe('AppHeader (ITEI Persistent Global Shell: Identity, Year, Save Status &
     expect(screen.queryByRole('button', { name: /数据核对/ })).toBeNull();
     expect(screen.queryByRole('button', { name: /返回月历/ })).toBeNull();
     expect(screen.queryByRole('button', { name: /保存快照/ })).toBeNull();
+    expect(screen.queryByLabelText('切换汇总年度')).toBeNull();
+    expect(screen.queryByRole('status')).toBeNull();
 
     // Inline 重新开始 confirmation (zero native confirm)
     fireEvent.click(screen.getByRole('button', { name: '重新开始' }));
     expect(screen.getByRole('region', { name: '重新开始确认' })).toBeTruthy();
     expect(onReset).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole('button', { name: '确认清空当前年度' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认清空' }));
     expect(onReset).toHaveBeenCalledTimes(1);
   });
 
-  it('renders authenticated ITEINav viewer badge (with username fallback), explicit 切换汇总年度 selector, and removes multi-person switcher', () => {
-    const onSelectYear = vi.fn();
-
+  it('renders authenticated ITEINav viewer badge (with username fallback), removes year switcher and multi-person switcher', () => {
     const { rerender } = render(
       <AppHeader
-        viewer={{ authenticated: true, subject: 'user-42', username: 'chenshi_dev', role: 'member' }}
-        selectedYear={2026}
-        onSelectYear={onSelectYear}
+        viewer={{ authenticated: true, subject: 'user-42', username: 'sample_dev', role: 'member' }}
       />,
     );
 
-    expect(screen.getByLabelText('当前已登录账号').textContent).toBe('chenshi_dev');
+    expect(screen.getByLabelText('当前已登录账号').textContent).toBe('sample_dev');
     expect(screen.queryByLabelText('切换人员与年度工作区')).toBeNull();
-
-    const yearSelect = screen.getByLabelText('切换汇总年度') as HTMLSelectElement;
-    expect(Array.from(yearSelect.options).map((o) => o.textContent)).toEqual([
-      '2024 年度',
-      '2025 年度',
-      '2026 年度',
-      '2027 年度',
-    ]);
-    expect(yearSelect.value).toBe('2026');
-    fireEvent.change(yearSelect, { target: { value: '2025' } });
-    expect(onSelectYear).toHaveBeenCalledWith(2025);
+    expect(screen.queryByLabelText('切换汇总年度')).toBeNull();
+    expect(screen.getByText('2026 年度')).toBeTruthy();
 
     rerender(
       <AppHeader
@@ -285,47 +276,20 @@ describe('AppHeader (ITEI Persistent Global Shell: Identity, Year, Save Status &
           email: 'lin@itei.cn',
           role: 'member',
         }}
-        selectedYear={2025}
-        onSelectYear={onSelectYear}
-        sessionSummary="林远航 · 2025 年度"
+        sessionSummary="林远航 · 2026 年度"
       />,
     );
     expect(screen.getByLabelText('当前已登录账号').textContent).toBe('林远航');
     expect(screen.queryByLabelText('切换人员与年度工作区')).toBeNull();
-    expect((screen.getByLabelText('切换汇总年度') as HTMLSelectElement).value).toBe('2025');
+    expect(screen.getByText('2026 年度')).toBeTruthy();
   });
 
-  it('[P2 #3] renders accurate workspace save status pill for idle, saving, saved, and retryable failed states with 错误： prefix', () => {
-    const onRetrySave = vi.fn();
-
-    const { rerender } = render(<AppHeader />);
-    const defaultPill = screen.getByRole('status');
-    expect(defaultPill.textContent).toBe('尚未保存');
-    expect(defaultPill.className).toContain('is-idle');
-
-    rerender(<AppHeader saveStatus="saving" onRetrySave={onRetrySave} />);
-    const savingPill = screen.getByRole('status');
-    expect(savingPill.textContent).toBe('正在保存...');
-    expect(savingPill.className).toContain('is-saving');
-
-    rerender(<AppHeader saveStatus="saved" onRetrySave={onRetrySave} />);
-    const savedPill = screen.getByRole('status');
-    expect(savedPill.textContent).toBe('已自动保存');
-    expect(savedPill.className).toContain('is-saved');
-
-    rerender(<AppHeader saveStatus="failed" onRetrySave={onRetrySave} />);
-    const failedBtn = screen.getByRole('status');
-    expect(failedBtn.tagName).toBe('BUTTON');
-    expect(failedBtn.textContent).toBe('错误：本地保存失败');
-    expect(failedBtn.className).toContain('is-failed');
-    fireEvent.click(failedBtn);
-    expect(onRetrySave).toHaveBeenCalledTimes(1);
-
-    rerender(<AppHeader saveStatus="failed" />);
-    const failedSpan = screen.getByRole('status');
-    expect(failedSpan.tagName).toBe('SPAN');
-    expect(failedSpan.textContent).toBe('错误：本地保存失败');
-    expect(failedSpan.className).toContain('is-failed');
+  it('[2026 B1] omits legacy local-save status pill because sessions are pure in-memory', () => {
+    // 旧预期：idle/saving/saved/failed 本地保存胶囊。
+    // 新预期（2026 B1 T01）：纯内存会话，不再显示保存状态胶囊。
+    render(<AppHeader />);
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(screen.queryByText(/已自动保存|尚未保存|本地保存失败/)).toBeNull();
   });
 
   it('[Batch C2] renders 退出登录 button beside authenticated viewer badge, handles isLoggingOut state, and hides button when unauthenticated', () => {

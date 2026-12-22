@@ -222,7 +222,6 @@ export interface MonthlyReportParsed {
 export type IsolatedUploadReason =
   | 'oversized'
   | 'corrupted'
-  | 'cross_employee'
   | 'cross_year'
   | 'invalid_workday';
 

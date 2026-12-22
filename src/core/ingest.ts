@@ -1775,39 +1775,8 @@ export async function parseMonthlyWorkbook(
     });
   }
 
-  // 2. Detect employeeName across A1:E2 with Sheet1 tab & filename fallback, checking internal contradictions
-  const credibleNamesInFile = collectCredibleFileEmployeeNames(
-    headerDirectNames,
-    workbook,
-    input.filename
-  );
-  const directName = headerDirectNames[0] ?? null;
-  let employeeName: string;
-  if (directName) {
-    employeeName = directName;
-  } else {
-    employeeName = extractNameFallback(workbook, input.filename);
-    if (credibleNamesInFile.length <= 1) {
-      anomalies.push({
-        id: `${monthTagPrefix(month)}-MISSING_EMPLOYEE_NAME-A2`,
-        type: 'MISSING_EMPLOYEE_NAME',
-        severity: 'info',
-        month,
-        cellRef: 'A2',
-        message: `${monthHumanLabel(month)} Sheet1!A2 未填写姓名，已自动回退识别为“${employeeName}”`,
-      });
-    }
-  }
-  if (credibleNamesInFile.length >= 2) {
-    anomalies.push({
-      id: `${monthTagPrefix(month)}-CONFLICTING_EMPLOYEE_NAME-A2`,
-      type: 'MISSING_EMPLOYEE_NAME',
-      severity: 'error',
-      month,
-      cellRef: 'A2',
-      message: `错误：文件“${input.filename}”内检测到互相矛盾的人员姓名（${credibleNamesInFile.join('、')}），请核实归属后分开处理`,
-    });
-  }
+  // 2. T04: 不再从表内/文件名识别或校验人员姓名；姓名与部门仅取首屏手填值
+  const employeeName = '';
 
   // 3. Parse R3:R10 (actual) across the 8 fixed ITEI_CATEGORIES
   const categoryActualDays = {} as Record<ITEICategoryId, number>;
@@ -2175,6 +2144,10 @@ export function rebindParsedReportMonth(
   nextSource: MonthInferenceSource = 'slot'
 ): MonthlyReportParsed {
   const nextIsUnassigned = !isConfirmedMonth(nextMonth);
+  const preservedYearHint =
+    hasExplicitReportYear(report) && Number.isFinite(report.yearHint) && report.yearHint > 0
+      ? report.yearHint
+      : nextYearHint;
   const nextDisplayName = formatNormalizedReportDisplayName(report.employeeName, nextMonth);
   const hasStaleUnassignedState =
     Boolean(report.isMonthUnassigned) !== nextIsUnassigned ||
@@ -2186,7 +2159,7 @@ export function rebindParsedReportMonth(
   if (
     !hasStaleUnassignedState &&
     report.month === nextMonth &&
-    report.yearHint === nextYearHint &&
+    report.yearHint === preservedYearHint &&
     report.monthSource === nextSource &&
     report.displayName === nextDisplayName
   ) {
@@ -2293,7 +2266,7 @@ export function rebindParsedReportMonth(
   return {
     ...report,
     month: nextMonth,
-    yearHint: nextYearHint,
+    yearHint: preservedYearHint,
     monthSource: nextSource,
     isMonthUnassigned: nextIsUnassigned,
     slotDiscrepancyNote: nextSlotDiscrepancyNote,
@@ -2568,10 +2541,6 @@ export function buildSourceManifest(
     .sort((a, b) => a.month - b.month);
 
   for (const r of confirmedReports) {
-    const cleanedName = normalizeEmployeeName(r.employeeName);
-    if (!sourceEmployeeName && !isPlaceholderEmployeeName(cleanedName)) {
-      sourceEmployeeName = cleanedName;
-    }
     entriesByMonth[r.month] = {
       month: r.month,
       filename: r.filename,
@@ -2579,9 +2548,7 @@ export function buildSourceManifest(
       ...(r.sheetName ? { sheetName: r.sheetName } : {}),
       confirmedMonth: r.month,
       monthSource: r.monthSource ?? 'sheet_period',
-      sourceEmployeeName: !isPlaceholderEmployeeName(cleanedName)
-        ? cleanedName
-        : (sourceEmployeeName || '未知姓名'),
+      sourceEmployeeName: '',
       ...(r.department ? { sourceDepartment: r.department } : {}),
       sourceYear: r.yearHint || summaryYear,
       ...(r.yearSource ? { yearSource: r.yearSource } : {}),
@@ -2601,7 +2568,7 @@ export function buildSourceManifest(
   return {
     year: summaryYear,
     yearKey,
-    sourceEmployeeName: sourceEmployeeName || '未知姓名',
+    sourceEmployeeName: '',
     entriesByMonth,
     manifestHash: computeSourceManifestHash(entriesByMonth),
   };
@@ -2628,7 +2595,6 @@ export function assembleIngestionBundleFromReports(
       : undefined;
 
   if (strictIsolation) {
-    const preDedupRealNames = new Set<string>();
     const preDedupExplicitYears = new Set<number>();
     for (const r of inputReports) {
       const invalidWorkday = r.anomalies.find((a) => a.type === 'INVALID_WORKDAY_VALUE');
@@ -2645,24 +2611,9 @@ export function assembleIngestionBundleFromReports(
       if (conflictingHeaderYears) {
         throw new Error(conflictingHeaderYears.message);
       }
-      const internalEmpConflict = r.anomalies.find(
-        (a) => a.severity === 'error' && a.id.includes('CONFLICTING_EMPLOYEE_NAME')
-      );
-      if (internalEmpConflict) {
-        throw new Error(internalEmpConflict.message);
-      }
-      const cleanedName = normalizeEmployeeName(r.employeeName);
-      if (!isPlaceholderEmployeeName(cleanedName)) {
-        preDedupRealNames.add(cleanedName);
-      }
       if (hasExplicitReportYear(r) && Number.isFinite(r.yearHint) && r.yearHint > 0) {
         preDedupExplicitYears.add(r.yearHint);
       }
-    }
-    if (preDedupRealNames.size >= 2) {
-      throw new Error(
-        `错误：检测到不同人员的月报混入（${Array.from(preDedupRealNames).join('、')}），请按人员分开处理以保证内容隔离`
-      );
     }
     if (preDedupExplicitYears.size >= 2) {
       const yearsText = Array.from(preDedupExplicitYears)
@@ -2712,33 +2663,17 @@ export function assembleIngestionBundleFromReports(
   const reports = Array.from(byMonth.values()).sort((a, b) => a.month - b.month);
   const allCandidateReports = [...reports, ...unassignedReports];
 
-  const distinctRealNames = new Set<string>();
-  const nameCounts = new Map<string, number>();
   const distinctExplicitYears = new Set<number>();
   const explicitYearCounts = new Map<number, number>();
-  let resolvedDepartment: string | undefined;
 
   for (const r of allCandidateReports) {
-    const cleanedName = normalizeEmployeeName(r.employeeName);
-    if (!isPlaceholderEmployeeName(cleanedName)) {
-      distinctRealNames.add(cleanedName);
-      nameCounts.set(cleanedName, (nameCounts.get(cleanedName) ?? 0) + 1);
-    }
     if (hasExplicitReportYear(r) && Number.isFinite(r.yearHint) && r.yearHint > 0) {
       distinctExplicitYears.add(r.yearHint);
       explicitYearCounts.set(r.yearHint, (explicitYearCounts.get(r.yearHint) ?? 0) + 1);
     }
-    if (!resolvedDepartment && r.department) {
-      resolvedDepartment = r.department;
-    }
   }
 
   if (strictIsolation) {
-    if (distinctRealNames.size >= 2) {
-      throw new Error(
-        `错误：检测到不同人员的月报混入（${Array.from(distinctRealNames).join('、')}），请按人员分开处理以保证内容隔离`
-      );
-    }
     if (distinctExplicitYears.size >= 2) {
       const yearsText = Array.from(distinctExplicitYears)
         .sort((a, b) => a - b)
@@ -2771,16 +2706,10 @@ export function assembleIngestionBundleFromReports(
     }
   }
 
-  const employeeName =
-    nameCounts.size > 0
-      ? Array.from(nameCounts.entries()).sort((a, b) => b[1] - a[1])[0][0]
-      : '未知姓名';
+  const employeeName = '';
 
   for (const r of allCandidateReports) {
-    if (!isPlaceholderEmployeeName(employeeName) && isPlaceholderEmployeeName(r.employeeName)) {
-      r.employeeName = employeeName;
-    }
-    r.displayName = formatNormalizedReportDisplayName(r.employeeName, r.month);
+    r.displayName = formatNormalizedReportDisplayName('', r.month);
     if (!hasExplicitReportYear(r)) {
       r.yearHint = year;
     }
@@ -2830,7 +2759,6 @@ export function assembleIngestionBundleFromReports(
   return {
     year,
     employeeName,
-    ...(resolvedDepartment ? { department: resolvedDepartment } : {}),
     coveredMonths,
     missingMonths,
     reports,
@@ -2921,7 +2849,7 @@ export interface MonthlyUploadBatchInspection {
 /**
  * Sequentially inspect an upload batch in exact selection order:
  * - Enforces 20 MB per-file size limit (`oversized`)
- * - Isolates `corrupted`, `invalid_workday`, `cross_employee` (including internal name contradictions), and `cross_year` files
+ * - Isolates `corrupted`, `invalid_workday`, and `cross_year` files
  * - Never emits duplicate-success notices for errored/isolated files
  * - Deduplicates valid files by raw SHA-256 `fileHash`
  * - Separates `unassignedReports` (`month === 0`) from confirmed `1..12` `acceptedReports` and same-month `monthConflicts`
@@ -2939,24 +2867,15 @@ export async function inspectMonthlyUploadBatch(
   const selectedYear = options.selectedYear;
   const existingReports = options.existingReports ?? [];
 
-  const lockedFromOption = normalizeEmployeeName(options.lockedEmployeeName);
-  let activeLockedEmployee: string | null = !isPlaceholderEmployeeName(lockedFromOption)
-    ? lockedFromOption
-    : null;
-
   const seenValidHashes = new Map<string, { filename: string; month?: number }>();
   const activeReportsByMonth = new Map<number, MonthlyReportParsed>();
 
   for (const existing of existingReports) {
-    const cleanedEmp = normalizeEmployeeName(existing.employeeName);
-    if (activeLockedEmployee === null && !isPlaceholderEmployeeName(cleanedEmp)) {
-      activeLockedEmployee = cleanedEmp;
-    }
     const existingHash = typeof existing.fileHash === 'string' ? existing.fileHash.trim() : '';
     if (existingHash && !seenValidHashes.has(existingHash)) {
       seenValidHashes.set(existingHash, {
         filename: existing.filename,
-        month: existing.month,
+        ...(isConfirmedMonth(existing.month) ? { month: existing.month } : {}),
       });
     }
     if (!existing.isMonthUnassigned && isConfirmedMonth(existing.month)) {
@@ -3017,34 +2936,6 @@ export async function inspectMonthlyUploadBatch(
       continue;
     }
 
-    const internalNameConflict = parsed.anomalies.find(
-      (a) => a.severity === 'error' && a.id.includes('CONFLICTING_EMPLOYEE_NAME')
-    );
-    if (internalNameConflict) {
-      isolatedFiles.push({
-        filename: input.filename,
-        fileHash: parsed.fileHash,
-        reason: 'cross_employee',
-        detectedEmployeeName: parsed.employeeName,
-        message: internalNameConflict.message,
-      });
-      continue;
-    }
-
-    const cleanedEmp = normalizeEmployeeName(parsed.employeeName);
-    const hasCredibleEmp = !isPlaceholderEmployeeName(cleanedEmp);
-
-    if (hasCredibleEmp && activeLockedEmployee !== null && cleanedEmp !== activeLockedEmployee) {
-      isolatedFiles.push({
-        filename: input.filename,
-        fileHash: parsed.fileHash,
-        reason: 'cross_employee',
-        detectedEmployeeName: cleanedEmp,
-        message: `错误：文件“${input.filename}”人员为“${cleanedEmp}”，与当前本年源人员“${activeLockedEmployee}”不一致`,
-      });
-      continue;
-    }
-
     const conflictingHeaderYears = parsed.anomalies.find(
       (a) => a.severity === 'error' && a.id.includes('CONFLICTING_HEADER_YEARS')
     );
@@ -3054,7 +2945,6 @@ export async function inspectMonthlyUploadBatch(
         fileHash: parsed.fileHash,
         reason: 'cross_year',
         detectedYear: parsed.yearHint,
-        ...(hasCredibleEmp ? { detectedEmployeeName: cleanedEmp } : {}),
         message: conflictingHeaderYears.message,
       });
       continue;
@@ -3066,14 +2956,9 @@ export async function inspectMonthlyUploadBatch(
         fileHash: parsed.fileHash,
         reason: 'cross_year',
         detectedYear: parsed.yearHint,
-        ...(hasCredibleEmp ? { detectedEmployeeName: cleanedEmp } : {}),
         message: `错误：文件“${input.filename}”所属年度为 ${parsed.yearHint} 年，与当前选定年度 ${selectedYear} 年不一致`,
       });
       continue;
-    }
-
-    if (activeLockedEmployee === null && hasCredibleEmp) {
-      activeLockedEmployee = cleanedEmp;
     }
 
     const hash = parsed.fileHash ?? computeFileBufferHash(input.buffer);
@@ -3088,20 +2973,19 @@ export async function inspectMonthlyUploadBatch(
       continue;
     }
 
-    const effectiveEmp =
-      !hasCredibleEmp && activeLockedEmployee !== null ? activeLockedEmployee : parsed.employeeName;
     const effectiveYear = hasExplicitReportYear(parsed) ? parsed.yearHint : selectedYear;
     const normalizedReport: MonthlyReportParsed = {
       ...parsed,
       fileHash: hash,
-      employeeName: effectiveEmp,
       yearHint: effectiveYear,
-      displayName: formatNormalizedReportDisplayName(effectiveEmp, parsed.month),
+      displayName: formatNormalizedReportDisplayName(parsed.employeeName, parsed.month),
     };
 
     seenValidHashes.set(hash, {
       filename: normalizedReport.filename,
-      month: normalizedReport.month,
+      ...(isConfirmedMonth(normalizedReport.month) && !normalizedReport.isMonthUnassigned
+        ? { month: normalizedReport.month }
+        : {}),
     });
 
     if (normalizedReport.isMonthUnassigned || !isConfirmedMonth(normalizedReport.month)) {
@@ -3121,22 +3005,9 @@ export async function inspectMonthlyUploadBatch(
     }
   }
 
-  // Retroactively backfill placeholder employee names on earlier accepted/unassigned files in the same batch
-  if (activeLockedEmployee !== null) {
-    const backfill = (r: MonthlyReportParsed): void => {
-      if (isPlaceholderEmployeeName(r.employeeName)) {
-        r.employeeName = activeLockedEmployee!;
-        r.displayName = formatNormalizedReportDisplayName(activeLockedEmployee!, r.month);
-      }
-    };
-    acceptedReports.forEach(backfill);
-    unassignedReports.forEach(backfill);
-    monthConflicts.forEach((c) => backfill(c.incomingReport));
-  }
-
   return {
     selectedYear,
-    lockedEmployeeName: activeLockedEmployee,
+    lockedEmployeeName: null,
     acceptedReports,
     unassignedReports,
     monthConflicts,

@@ -901,7 +901,9 @@ function buildCoverSlide(doc: FinalizedDocument): SlideSpec {
   });
 
   const nameLine = doc.jobTitle ? `${doc.employeeName}　${doc.jobTitle}` : doc.employeeName;
-  const metaText = `${doc.department}\n${nameLine}\n${doc.coverYear}年12月`;
+  const metaText = [doc.department.trim(), nameLine.trim(), `${doc.coverYear}年12月`]
+    .filter(Boolean)
+    .join('\n');
   slide.textBlocks.push(
     makeTextBlock({
       blockId: 'cover:meta',

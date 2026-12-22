@@ -776,18 +776,12 @@ export async function rebuildMigratedPartitionWithEngine(
         };
       })();
 
-  // 严格剥离已删除功能的旧字段（attachments、horizontalContractCount、horizontalRevenueWan，§2.1 #7 & §3.2 #4）
+  // T04: 仅保留显式提供的姓名/部门/职务，不注入默认部门、默认职称或表内姓名
   const cleanMeta: UserMetaSupplement = {
     year: state.year,
-    employeeName:
-      (!isPlaceholderEmployeeName(state.meta?.employeeName)
-        ? state.meta.employeeName.trim()
-        : '') ||
-      (!isPlaceholderEmployeeName(bundle.employeeName) ? bundle.employeeName : '') ||
-      state.employeeName ||
-      '待填姓名',
-    department: state.meta?.department?.trim() || bundle.department?.trim() || '传感与仪器中心',
-    jobTitle: state.meta?.jobTitle?.trim() || '工程师',
+    employeeName: state.meta?.employeeName?.trim() ?? '',
+    department: state.meta?.department?.trim() ?? '',
+    jobTitle: state.meta?.jobTitle?.trim() ?? '',
     ...(state.meta?.annualGoalsOverviewOverride !== undefined
       ? { annualGoalsOverviewOverride: state.meta.annualGoalsOverviewOverride }
       : {}),
@@ -1060,22 +1054,9 @@ export async function runAnnualSynthesisPipeline(
 
   const resolvedMeta: UserMetaSupplement = {
     year: targetYear || bundle.year || 2026,
-    employeeName:
-      (!isPlaceholderEmployeeName(options.metaOverrides?.employeeName)
-        ? options.metaOverrides?.employeeName?.trim()
-        : '') ||
-      (!isPlaceholderEmployeeName(bundle.employeeName) ? bundle.employeeName : '') ||
-      (!isPlaceholderEmployeeName(priorBaseline?.employeeName) ? priorBaseline?.employeeName : '') ||
-      '待填姓名',
-    department:
-      options.metaOverrides?.department?.trim() ||
-      priorBaseline?.department ||
-      bundle.department?.trim() ||
-      '传感与仪器中心',
-    jobTitle:
-      options.metaOverrides?.jobTitle?.trim() ||
-      priorBaseline?.jobTitle ||
-      '工程师',
+    employeeName: options.metaOverrides?.employeeName?.trim() ?? '',
+    department: options.metaOverrides?.department?.trim() ?? '',
+    jobTitle: options.metaOverrides?.jobTitle?.trim() ?? '',
     annualGoalsOverviewOverride: options.metaOverrides?.annualGoalsOverviewOverride,
     categoryGoalsOverride: options.metaOverrides?.categoryGoalsOverride,
     horizontalContractCount: options.metaOverrides?.horizontalContractCount,

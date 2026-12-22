@@ -12,6 +12,41 @@ export type YearSourceMutationKind = 'upload' | 'replace' | 'remove' | 'assign_m
 
 export type DeliverableExportKind = 'docx' | 'pptx' | 'zip';
 
+export type Workflow2026Step = 'upload' | 'organize' | 'preview' | 'ppt';
+
+export function canProceedFromUpload2026(params: {
+  employeeName: string;
+  validMonthCount: number;
+  hasPendingSourceOps?: boolean;
+  isBusy?: boolean;
+}): { ok: true } | { ok: false; error: string } {
+  if (params.isBusy) {
+    return { ok: false, error: '错误：当前正在处理其他操作，请稍候。' };
+  }
+  if (params.hasPendingSourceOps) {
+    return { ok: false, error: '错误：仍有待指派月份或待确认替换的文件，请先处理。' };
+  }
+  if (!params.employeeName.trim()) {
+    return { ok: false, error: '错误：请先在首屏填写姓名后再继续。' };
+  }
+  if (!Number.isInteger(params.validMonthCount) || params.validMonthCount < 1) {
+    return { ok: false, error: '错误：请至少上传 1 份有效 2026 年月报后再继续。' };
+  }
+  return { ok: true };
+}
+
+export function canExportInWorkflow2026(
+  step: Workflow2026Step,
+  validMonthCount: number,
+  employeeName: string,
+): boolean {
+  return (
+    (step === 'preview' || step === 'ppt') &&
+    validMonthCount >= 1 &&
+    employeeName.trim().length > 0
+  );
+}
+
 export type YearSessionCommand =
   | {
       type: 'MUTATE_SOURCE_FILES';

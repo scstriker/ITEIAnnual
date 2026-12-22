@@ -2389,31 +2389,19 @@ export function synthesizeAssessmentDocument(
       : undefined;
 
   const coverYear = ledgerCore.meta.year;
+  // T04: 仅保留显式传入或首屏手填的姓名与部门，不回填模板/旧基线/默认部门与默认职称
   const employeeName =
-    (hasExplicitDocFieldOverride(docFieldOverrides, 'employeeName') &&
-    docFieldOverrides.employeeName!.trim()
+    hasExplicitDocFieldOverride(docFieldOverrides, 'employeeName')
       ? docFieldOverrides.employeeName!.trim()
-      : undefined) ||
-    ledgerCore.meta.employeeName.trim() ||
-    priorBaseline?.employeeName?.trim() ||
-    '未命名';
+      : ledgerCore.meta.employeeName.trim();
   const department =
-    (hasExplicitDocFieldOverride(docFieldOverrides, 'department') &&
-    docFieldOverrides.department!.trim()
+    hasExplicitDocFieldOverride(docFieldOverrides, 'department')
       ? docFieldOverrides.department!.trim()
-      : undefined) ||
-    ledgerCore.meta.department.trim() ||
-    priorBaseline?.department?.trim() ||
-    '传感与仪器中心';
+      : ledgerCore.meta.department.trim();
   const jobTitle =
-    (hasExplicitDocFieldOverride(docFieldOverrides, 'jobTitle') &&
-    docFieldOverrides.jobTitle!.trim()
+    hasExplicitDocFieldOverride(docFieldOverrides, 'jobTitle')
       ? docFieldOverrides.jobTitle!.trim()
-      : undefined) ||
-    quickSelections?.jobTitleOverride?.trim() ||
-    ledgerCore.meta.jobTitle.trim() ||
-    priorBaseline?.jobTitle?.trim() ||
-    '工程师';
+      : (quickSelections?.jobTitleOverride?.trim() ?? ledgerCore.meta.jobTitle.trim());
 
   // （一）1. 全所和部门重点工作目标：docFieldOverrides > meta override > llmPatch > synthesized
   let goalsOverview: string;

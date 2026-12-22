@@ -304,14 +304,14 @@ export function buildSafeExportFilenames(finalized: FinalizedDocument): {
 }
 
 export function resolveEffectiveMeta(
-  bundle: IngestionBundle,
+  _bundle: IngestionBundle,
   partitionMeta: UserMetaSupplement | undefined,
   year: SummaryYear,
   jobTitleOverride?: string,
 ): UserMetaSupplement {
-  const baseName = partitionMeta?.employeeName || bundle.employeeName || '';
-  const baseDept = partitionMeta?.department || bundle.department || '';
-  const baseTitle = jobTitleOverride || partitionMeta?.jobTitle || '';
+  const baseName = partitionMeta?.employeeName?.trim() ?? '';
+  const baseDept = partitionMeta?.department?.trim() ?? '';
+  const baseTitle = jobTitleOverride?.trim() ?? partitionMeta?.jobTitle?.trim() ?? '';
   return {
     ...(partitionMeta ?? {}),
     year,

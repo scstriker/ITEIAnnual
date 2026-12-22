@@ -146,65 +146,57 @@ afterEach(() => {
 });
 
 describe('Batch 5 Dual-Mode Workbench UI Acceptance (U01–U04)', () => {
-  it('U01: LandingCalendarUpload shows ONLY 1-12 month calendar + dual buttons, confirms irreversibility before lock, and hides editable calendar when collapsedLockedQuick', async () => {
-    const onConfirmLock = vi.fn();
+  it('U01 (2026 B1): LandingCalendarUpload shows manual signature + 1-12 month calendar + unified 2026 entry buttons without dual-mode lock', async () => {
+    // 旧预期：快速/高级双模式锁定弹窗与收起后继续快速向导卡片。
+    // 新预期（2026 B1）：手填姓名（必填）/部门（选填）+ 整理工作（可选）/直接预览并下载，无模式锁定。
+    const onGoToOrganize = vi.fn();
+    const onGoToPreview = vi.fn();
     const { bundle } = buildTestWorkbench([1, 2]);
     const manifest = buildManifestEntriesByMonth(bundle);
 
     const { rerender } = render(
       <LandingCalendarUpload
-        selectedYear={2026}
+        employeeName=""
+        department=""
+        onChangeEmployeeName={vi.fn()}
+        onChangeDepartment={vi.fn()}
         bundle={bundle}
         manifestEntriesByMonth={manifest}
         bookTotalCentiDays={getBookTotalCentiDays(bundle)}
         onUploadFiles={vi.fn()}
-        onConfirmLock={onConfirmLock}
+        onGoToOrganize={onGoToOrganize}
+        onGoToPreview={onGoToPreview}
       />,
     );
 
-    // 禁止出现已砍功能入口
+    // 禁止出现已砍功能入口与双模式按钮
     expect(screen.queryByText(/往年.*DOCX|基线导入|合同额|在线补录|JSON 快照|示例数据/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /快速模式/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /高级模式/ })).toBeNull();
 
-    // 双入口按钮并排存在
-    const quickBtn = screen.getByRole('button', { name: /快速模式/ });
-    const advBtn = screen.getByRole('button', { name: /高级模式/ });
-    expect(quickBtn).toBeTruthy();
-    expect(advBtn).toBeTruthy();
+    // 姓名为空时两个入口禁用
+    expect((screen.getByRole('button', { name: /整理工作/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: /直接预览/ }) as HTMLButtonElement).disabled).toBe(true);
 
-    // 点击快速模式先弹出锁定确认提示，确认前不得触发 onConfirmLock
-    fireEvent.click(quickBtn);
-    expect(onConfirmLock).not.toHaveBeenCalled();
-    expect(screen.getByText(/重新开始/)).toBeTruthy();
-
-    // 取消不锁定
-    fireEvent.click(screen.getByRole('button', { name: '取消' }));
-    expect(onConfirmLock).not.toHaveBeenCalled();
-
-    // 重新点击并确认锁定
-    fireEvent.click(quickBtn);
-    const confirmBtn = screen.getByRole('button', { name: /确认锁定|锁定并进入/ });
-    fireEvent.click(confirmBtn);
-    await waitFor(() => expect(onConfirmLock).toHaveBeenCalledWith('quick'));
-
-    // 锁定后收起快速向导时绝不露出可编辑日历
-    const onResume = vi.fn();
+    // 手填姓名后可直接进入预览或可选整理
     rerender(
       <LandingCalendarUpload
-        selectedYear={2026}
-        isLocked={true}
-        collapsedLockedQuick={true}
-        lockedQuickStep={3}
-        lockedSourceEmployeeName="测试员"
-        lockedCoveredMonths={[1, 2]}
-        onResumeQuickWizard={onResume}
+        employeeName="测试员"
+        department=""
+        onChangeEmployeeName={vi.fn()}
+        onChangeDepartment={vi.fn()}
+        bundle={bundle}
+        manifestEntriesByMonth={manifest}
+        bookTotalCentiDays={getBookTotalCentiDays(bundle)}
         onUploadFiles={vi.fn()}
-        onConfirmLock={onConfirmLock}
+        onGoToOrganize={onGoToOrganize}
+        onGoToPreview={onGoToPreview}
       />,
     );
-    expect(screen.queryByRole('button', { name: /高级模式/ })).toBeNull();
-    const resumeBtn = screen.getByRole('button', { name: /继续快速向导/ });
-    fireEvent.click(resumeBtn);
-    expect(onResume).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: /整理工作/ }));
+    expect(onGoToOrganize).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: /直接预览/ }));
+    expect(onGoToPreview).toHaveBeenCalledTimes(1);
   });
 
   it('U02: QuickModeWizardModal is 5-step click-only (zero text inputs/textareas), supports 0/1/2/8 flagship bounds, and QuickResultView is strictly read-only', async () => {
@@ -485,20 +477,19 @@ describe('Batch 5 Dual-Mode Workbench UI Acceptance (U01–U04)', () => {
     expect(alertSpy).not.toHaveBeenCalled();
   });
 
-  it('P2-01: AppHeader stays consistent with viewer, logout, year selector, save status and 错误： prefix', () => {
+  it('P2-01 (2026 B1): AppHeader displays fixed 2026 badge, viewer, logout without year selector or save status pill', () => {
+    // 旧预期：切年下拉与本地保存失败胶囊。
+    // 新预期（2026 B1）：固定 2026 年度标识、已登录账号与退出登录按钮。
     render(
       <AppHeader
-        selectedYear={2026}
-        onSelectYear={vi.fn()}
         viewer={{ authenticated: true, name: '测试工程师' }}
         onLogout={vi.fn()}
-        saveStatus="failed"
-        onRetrySave={vi.fn()}
       />,
     );
     expect(screen.getByLabelText('当前已登录账号').textContent).toBe('测试工程师');
-    expect(screen.getByRole('status').textContent).toBe('错误：本地保存失败');
+    expect(screen.getByText(/2026 年度/)).toBeTruthy();
     expect(screen.getByRole('button', { name: '退出登录' })).toBeTruthy();
-    expect(screen.getByLabelText('切换汇总年度')).toBeTruthy();
+    expect(screen.queryByLabelText('切换汇总年度')).toBeNull();
+    expect(screen.queryByRole('status')).toBeNull();
   });
 });
