@@ -86,6 +86,10 @@ export interface RawWorkItem {
   itemizedCentiDays?: CentiDays | null; // 分项整数工时（百分之一天），未标则为 null
   categoryCellCentiDays?: CentiDays; // 对应 C 列账面小计整数工时（百分之一天）
   relatedPlanCellRef?: string; // 关联计划区单元格坐标，例如 B3 对应 B13
+  sourceFile?: string; // 原始文件名
+  rowNumber?: number; // 原始 Excel 行号（R3..R10 为 3..10）
+  cColCellRef?: string; // 原始 C 列工时单元格坐标（例如 "C8"）
+  rawAValue?: string; // 原始 A 列单元格文本
 }
 
 export interface SourceSpanRecord {
@@ -111,6 +115,8 @@ export interface SourceSpanRecord {
   bookCellCentiDays: CentiDays;
   itemizedCentiDays: CentiDays | null;
   isTruncatedFragment: boolean;
+  rowNumber?: number;
+  rawAValue?: string;
 }
 
 export interface SourceSpanIndex {

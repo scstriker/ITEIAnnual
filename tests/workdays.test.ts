@@ -523,6 +523,9 @@ describe('src/core/workdays.ts — 5-Layer Workday Conservation Assertion (H05)'
             };
     }
 
+    // T06: B 列分项工时不再分摊到项目，原栏目 C3:C10 工时完整保留在 nonProjectAdjustmentCentiDays / reconciledCentiDays
+    monthlyMatrix[5].allocatedDays = 0;
+    monthlyMatrix[5].allocatedCentiDays = 0;
     const proj: CanonicalProject = {
       projectId: 'proj_1',
       canonicalName: '平台运维A',
@@ -535,8 +538,8 @@ describe('src/core/workdays.ts — 5-Layer Workday Conservation Assertion (H05)'
       currentPhase: '调研设计',
       phaseTrajectory: [{ month: 5, phase: '调研设计' }],
       hasPhaseRegression: false,
-      totalDays: 1.25,
-      totalCentiDays: 125,
+      totalDays: 0,
+      totalCentiDays: 0,
       monthlyMatrix,
       latestStateMetrics: [],
       accumulatedDeliverables: [],
@@ -563,17 +566,17 @@ describe('src/core/workdays.ts — 5-Layer Workday Conservation Assertion (H05)'
       };
     }
     categories[1].projects = [proj];
-    categories[1].reconciledCentiDays = 125;
-    categories[1].reconciledDays = 1.25;
+    categories[1].reconciledCentiDays = 0;
+    categories[1].reconciledDays = 0;
 
     categories[6].reportedCentiDaysSum = 300;
     categories[6].reportedDaysSum = 3;
-    categories[6].itemizedCentiDaysSum = 125;
-    categories[6].itemizedDaysSum = 1.25;
-    categories[6].nonProjectAdjustmentCentiDays = 175;
-    categories[6].nonProjectDaysAdjustment = 1.75;
-    categories[6].reconciledCentiDays = 175;
-    categories[6].reconciledDays = 1.75;
+    categories[6].itemizedCentiDaysSum = 0;
+    categories[6].itemizedDaysSum = 0;
+    categories[6].nonProjectAdjustmentCentiDays = 300;
+    categories[6].nonProjectDaysAdjustment = 3;
+    categories[6].reconciledCentiDays = 300;
+    categories[6].reconciledDays = 3;
 
     categories[8].reportedCentiDaysSum = 200;
     categories[8].reportedDaysSum = 2;
@@ -588,8 +591,8 @@ describe('src/core/workdays.ts — 5-Layer Workday Conservation Assertion (H05)'
       projects: [proj],
       categories,
       totalAnnualCentiDays: 500,
-      allocatedCentiDaysBySpanId: { 'M05#actual.cat6.i0': 125 },
-      cellAdjustmentsByCellKey: { '5:6': 175, '5:8': 200 },
+      allocatedCentiDaysBySpanId: { 'M05#actual.cat6.i0': 0 },
+      cellAdjustmentsByCellKey: { '5:6': 300, '5:8': 200 },
     };
   }
 
@@ -808,21 +811,21 @@ describe('H02 End-to-End 1.25-Day Lossless Precision Across Matrix, Category, An
       monthlyFiles: [{ filename: '测试人员乙-5月.xlsx', buffer: rawBuf }],
     });
 
-    // 1. Ledger & Category exact CentiDays and float days
+    // 1. Ledger & Category exact CentiDays and float days (T06: 工时仅在原栏目/全年统计，不再分摊到项目)
     expect(ledger.totalAnnualCentiDays).toBe(125);
     expect(ledger.totalAnnualDays).toBe(1.25);
     expect(ledger.categories[1].reconciledCentiDays).toBe(125);
     expect(ledger.categories[1].reconciledDays).toBe(1.25);
-    expect(ledger.projects[0].totalCentiDays).toBe(125);
-    expect(ledger.projects[0].totalDays).toBe(1.25);
-    expect(ledger.projects[0].monthlyMatrix[5].allocatedCentiDays).toBe(125);
-    expect(ledger.projects[0].monthlyMatrix[5].allocatedDays).toBe(1.25);
+    expect(ledger.projects[0].totalCentiDays).toBe(0);
+    expect(ledger.projects[0].totalDays).toBe(0);
+    expect(ledger.projects[0].monthlyMatrix[5].allocatedCentiDays).toBe(0);
+    expect(ledger.projects[0].monthlyMatrix[5].allocatedDays).toBe(0);
 
     // 2. Matrix detail data & UI formatter
     const matrix = buildMonthlyDetailSheetData(ledger);
     expect(matrix.totalAnnualCentiDays).toBe(125);
     expect(matrix.totalAnnualDays).toBe(1.25);
-    expect(matrix.projectRows[0].monthlyCells[5].allocatedCentiDays).toBe(125);
+    expect(matrix.projectRows[0].monthlyCells[5].allocatedCentiDays).toBe(0);
     expect(formatDaysValue(matrix.totalAnnualDays)).toBe('1.25');
 
     // 3. Synthesized document text & exported formal DOCX XML

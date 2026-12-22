@@ -611,85 +611,9 @@ function computeIndependentSourceCellState(params: {
   const activeMarkedSumCentiDays: CentiDays | null = markedCount > 0 ? markedSumCentiDays : null;
   const unmarkedCount = retainedSpans.length - markedCount;
 
-  let effectiveCellCentiDays: CentiDays = rawReportedCellCentiDays;
-
-  const hasActiveHoursConflict =
-    activeMarkedSumCentiDays !== null && activeMarkedSumCentiDays !== rawReportedCellCentiDays;
-  const hoursArb = hasActiveHoursConflict ? hoursConflictByCell.get(cellKey) : undefined;
-  if (hoursArb) {
-    const optId = hoursArb.effectiveOptionId.toLowerCase();
-    const payload = hoursArb.chosenOption?.payload;
-    if (
-      optId === 'itemized' ||
-      optId.includes('itemized') ||
-      optId.includes('b_col') ||
-      payload?.mode === 'itemized' ||
-      payload?.source === 'itemized'
-    ) {
-      effectiveCellCentiDays = activeMarkedSumCentiDays!;
-    } else if (
-      optId === 'cell' ||
-      optId.includes('cell') ||
-      optId.includes('c_col') ||
-      payload?.mode === 'cell' ||
-      payload?.source === 'cell'
-    ) {
-      effectiveCellCentiDays = rawReportedCellCentiDays;
-    } else {
-      const explicitCenti = extractArbitrationPayloadCentiDays(payload);
-      if (explicitCenti !== undefined) {
-        effectiveCellCentiDays = explicitCenti;
-      }
-    }
-  } else if (hasActiveHoursConflict) {
-    const synthHoursId = `arb-hours-m${pad2Month(report.month)}-cat${catId}`;
-    const defaultOpt =
-      activeMarkedSumCentiDays >= rawReportedCellCentiDays ? 'itemized' : 'cell';
-    const chosenOpt = (
-      (selectedOptions && synthHoursId in selectedOptions
-        ? selectedOptions[synthHoursId]
-        : undefined) ?? defaultOpt
-    ).toLowerCase();
-    effectiveCellCentiDays =
-      chosenOpt === 'cell' || chosenOpt.includes('cell') || chosenOpt.includes('c_col')
-        ? rawReportedCellCentiDays
-        : activeMarkedSumCentiDays;
-  }
-
-  const phantomArb = phantomHoursByCell.get(cellKey);
-  if (phantomArb && retainedSpans.length === 0) {
-    const optId = phantomArb.effectiveOptionId.toLowerCase();
-    const payload = phantomArb.chosenOption?.payload;
-    if (isZeroOutPhantomOption(optId, payload)) {
-      effectiveCellCentiDays = 0;
-    } else if (isKeepPhantomOption(optId, payload)) {
-      effectiveCellCentiDays = rawReportedCellCentiDays;
-    } else {
-      const explicitCenti = extractArbitrationPayloadCentiDays(payload);
-      if (explicitCenti !== undefined) {
-        effectiveCellCentiDays = explicitCenti;
-      }
-    }
-  } else if (!phantomArb && retainedSpans.length === 0 && rawReportedCellCentiDays > 0) {
-    const synthPhantomId = `arb-phantom-m${pad2Month(report.month)}-cat${catId}`;
-    const chosenOpt = (
-      (selectedOptions && synthPhantomId in selectedOptions
-        ? selectedOptions[synthPhantomId]
-        : undefined) ?? 'keep_in_category'
-    ).toLowerCase();
-    effectiveCellCentiDays = isZeroOutPhantomOption(chosenOpt) ? 0 : rawReportedCellCentiDays;
-  }
-
-  let expectedAdjustmentCentiDays: CentiDays = 0;
-  if (retainedSpans.length === 0) {
-    expectedAdjustmentCentiDays = effectiveCellCentiDays;
-  } else if (
-    activeMarkedSumCentiDays !== null &&
-    unmarkedCount === 0 &&
-    effectiveCellCentiDays > activeMarkedSumCentiDays
-  ) {
-    expectedAdjustmentCentiDays = effectiveCellCentiDays - activeMarkedSumCentiDays;
-  }
+  // T06: 严格仅以原始 C3:C10 账面值作为唯一工时来源，B 列数字、HOURS_CONFLICT 与 PHANTOM_HOURS_CONFIRM 均不再覆写工时
+  const effectiveCellCentiDays: CentiDays = rawReportedCellCentiDays;
+  const expectedAdjustmentCentiDays: CentiDays = effectiveCellCentiDays;
 
   return {
     cellKey,

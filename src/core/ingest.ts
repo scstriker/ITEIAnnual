@@ -131,7 +131,9 @@ const NON_NAME_TOKENS = new Set([
 ]);
 
 const LINE_NUMBER_PREFIX_RE =
-  /^\s*(?:[（(]\s*\d{1,2}\s*[)）]|[①②③④⑤⑥⑦⑧⑨⑩]|\d{1,2}\s*[.、)）](?!\d))\s*/;
+  /^\s*(?:[（(]\s*\d{1,2}\s*[)）]|[\u2460-\u2473]|\d{1,2}\s*[.、)）](?!\d))\s*/;
+
+const PURE_PLACEHOLDER_BODY_RE = /^(?:无|暂无|无内容|空|略|[-—–－/／\\]+)[。；;.\s]*$/;
 
 const BUSINESS_VERB_RE =
   /(完成|开展|推进|编写|撰写|整理|参与|参加|协助|修改|开发|完善|梳理|跟进|准备|合并|讨论|调研|设计|测试|部署|修订|核实|补充|汇总|维护|优化|更新|实现|验收|交付|申报|评审|归档|巡检|培训|答辩|汇报|启动|组织|形成|协调|分析|处理|处置|申请|构建|搭建|支撑|搜集|收集|查阅|检索|盘点|检查|核查|排查|自查|清查|采购|报销|接待|值班|保障|运维|管理|统计|填报|录入|校对|审核|审批|备案|登记|联络|对接|沟通|升级|定级|分级|评级|立项|结题|鉴定|标定|校准|调试|联调)/;
@@ -986,9 +988,9 @@ function splitCellIntoLocatedSegments(
 
   // 2. Sub-split inline numbered items within each physical line while preserving exact offsets
   const inlineAfterPunctRe =
-    /([;；。])[\s\u3000]*(?=(?:[（(][\s\u3000]*\d{1,2}[\s\u3000]*[)）]|[①②③④⑤⑥⑦⑧⑨⑩]))/g;
+    /([;；。])[\s\u3000]*(?=(?:[（(][\s\u3000]*\d{1,2}[\s\u3000]*[)）]|[\u2460-\u2473]))/g;
   const inlineAfterDaysRe =
-    /([-\u2212—–－][\s\u3000]*\d+(?:\.\d+)?[\s\u3000]*(?:天|工作日)?)[\s\u3000]+(?=(?:[（(][\s\u3000]*\d{1,2}[\s\u3000]*[)）]|[①②③④⑤⑥⑦⑧⑨⑩]))/g;
+    /([-\u2212—–－][\s\u3000]*\d+(?:\.\d+)?[\s\u3000]*(?:天|工作日)?)[\s\u3000]+(?=(?:[（(][\s\u3000]*\d{1,2}[\s\u3000]*[)）]|[\u2460-\u2473]))/g;
 
   const pieces: Array<{ start: number; end: number; normalizedText: string }> = [];
   for (const pl of physicalLines) {
@@ -1043,82 +1045,24 @@ function splitCellIntoLocatedSegments(
     }));
   }
 
-  if (pieces.length === 1) {
-    const p0 = pieces[0];
-    const semiCandidates: Array<{ start: number; end: number; normalizedText: string }> = [];
-    let segStart = p0.start;
-    for (let idx = p0.start; idx < p0.end; idx += 1) {
-      const ch = rawCellText[idx];
-      if (ch === '；' || ch === ';') {
-        const b = trimSliceBounds(rawCellText, segStart, idx);
-        if (b) {
-          semiCandidates.push({
-            start: b.start,
-            end: b.end,
-            normalizedText: rawCellText.slice(b.start, b.end).replace(/\u3000/g, ' '),
-          });
-        }
-        segStart = idx + 1;
-      }
-    }
-    const tailBounds = trimSliceBounds(rawCellText, segStart, p0.end);
-    if (tailBounds) {
-      semiCandidates.push({
-        start: tailBounds.start,
-        end: tailBounds.end,
-        normalizedText: rawCellText
-          .slice(tailBounds.start, tailBounds.end)
-          .replace(/\u3000/g, ' '),
-      });
-    }
-
-    if (
-      semiCandidates.length > 1 &&
-      semiCandidates.every(
-        (cand) => /^[【\[]/.test(cand.normalizedText) || hasTrailingWorkdayMarker(cand.normalizedText)
-      )
-    ) {
-      return semiCandidates.map((cand) => ({
-        rawStart: cand.start,
-        rawEnd: cand.end,
-        rawText: rawCellText.slice(cand.start, cand.end),
-      }));
-    }
-
-    return [
-      {
-        rawStart: p0.start,
-        rawEnd: p0.end,
-        rawText: rawCellText.slice(p0.start, p0.end),
-      },
-    ];
+  // T07: 仅按明确列表编号拆分；无编号时整格作为 1 条保留内部换行（不按分号、冒号、小数或型号拆分）
+  const fullBodyText = rawCellText.slice(bodyBounds.start, bodyBounds.end);
+  if (PURE_PLACEHOLDER_BODY_RE.test(fullBodyText.trim())) {
+    return [];
   }
-
-  const groups: Array<{ start: number; end: number }> = [];
-  let inOpenColonBlock = false;
-  for (const p of pieces) {
-    const startsExplicitItem = /^(?:[【\[]|[-•·*]\s+)/.test(p.normalizedText);
-    if (groups.length === 0 || startsExplicitItem || !inOpenColonBlock) {
-      groups.push({ start: p.start, end: p.end });
-      inOpenColonBlock = /[：:]$/.test(p.normalizedText) && !hasTrailingWorkdayMarker(p.normalizedText);
-    } else {
-      groups[groups.length - 1].end = p.end;
-      if (hasTrailingWorkdayMarker(p.normalizedText) || /[。；;]$/.test(p.normalizedText)) {
-        inOpenColonBlock = false;
-      }
-    }
-  }
-
-  return groups.map((g) => ({
-    rawStart: g.start,
-    rawEnd: g.end,
-    rawText: rawCellText.slice(g.start, g.end),
-  }));
+  return [
+    {
+      rawStart: bodyBounds.start,
+      rawEnd: bodyBounds.end,
+      rawText: fullBodyText,
+    },
+  ];
 }
 
 /**
- * Strip leading item numbering and extract trailing workdays (- 3, -3.5, —2, - 2天, （3天）)
- * using exact decimal-to-CentiDays integer conversion.
+ * T08: 仅去除前导列表编号和无歧义的末尾工时标记（如“报告编制 - 3”“会议组织。-2”“验收报告等- 2；”）。
+ * 完整保留“培训（2天）”“档案 A-1”“档案 A-2”“材料-2”、否定词、句末逗号、原文自带月份及内部换行。
+ * T06: B 列文本不参与工时统计（itemizedCentiDays / itemizedDays 恒为 null）。
  */
 function parseWorkdaysAndCleanText(rawSegment: string): {
   cleanedText: string;
@@ -1128,66 +1072,28 @@ function parseWorkdaysAndCleanText(rawSegment: string): {
   invalidItemizedText?: string;
 } {
   let work = rawSegment.replace(LINE_NUMBER_PREFIX_RE, '').trim();
-  let itemizedCentiDays: CentiDays | null = null;
-  let rawItemizedText: string | null = null;
-  let invalidItemizedText: string | undefined;
-
-  // 1. Check trailing parenthesized days: "（3天）", "(2.5天)", "（-2天）"
-  const parenMatch = work.match(
-    /\s*[（(]\s*([-－\u2212]?\s*\d+(?:\.\d+)?)\s*(?:天|工作日|日|d|days?)\s*[)）]\s*[;；,\s]*$/i
+  const dashMatch = work.match(
+    /([-—–－\u2212])([\s\u3000]*)(\d+(?:\.\d+)?)(?:[\s\u3000]*(天|工作日|日|d|days?))?[\s\u3000]*[;；]?[\s\u3000]*$/i
   );
-  if (parenMatch && parenMatch.index !== undefined) {
-    const parsed = parseNonNegativeDecimalToCentiDays(parenMatch[1]);
-    if (!parsed.isInvalid && parsed.centiDays !== null && parsed.centiDays <= MAX_CATEGORY_CELL_CENTI_DAYS) {
-      itemizedCentiDays = parsed.centiDays;
-      rawItemizedText = parenMatch[0].trim();
-      work = work.slice(0, parenMatch.index);
-    } else {
-      invalidItemizedText = parenMatch[0].trim();
-      work = work.slice(0, parenMatch.index);
-    }
-  } else {
-    // 2. Check trailing dash days: "- 3", "-3.5", "—2", "- 2天", "。-2", "；-1"
-    const dashMatch = work.match(
-      /\s*([-—–－\u2212])\s*(\d+(?:\.\d+)?)\s*(天|工作日|日|d|days?)?\s*[;；,\s]*$/i
-    );
-    if (dashMatch && dashMatch.index !== undefined) {
-      const fullMatch = dashMatch[0];
-      const dashOffsetInMatch = fullMatch.indexOf(dashMatch[1]);
-      const absDashIndex = dashMatch.index + dashOffsetInMatch;
-      const beforeDashSlice = work.slice(0, absDashIndex);
-      const charBeforeDash = absDashIndex > 0 ? work[absDashIndex - 1] : '';
-      const hasDoubleNegativeSign = /[-—–－\u2212]\s*$/.test(beforeDashSlice);
-      const hasUnit = Boolean(dashMatch[3]);
-      if (hasDoubleNegativeSign) {
-        invalidItemizedText = `-${fullMatch.trim()}`;
-        work = beforeDashSlice.replace(/[-—–－\u2212]\s*$/, '');
-      } else if (!/\d/.test(charBeforeDash) || hasUnit) {
-        const parsed = parseNonNegativeDecimalToCentiDays(dashMatch[2]);
-        if (
-          !parsed.isInvalid &&
-          parsed.centiDays !== null &&
-          parsed.centiDays <= MAX_CATEGORY_CELL_CENTI_DAYS
-        ) {
-          itemizedCentiDays = parsed.centiDays;
-          rawItemizedText = fullMatch.trim();
-          work = work.slice(0, dashMatch.index);
-        } else if (hasUnit) {
-          invalidItemizedText = fullMatch.trim();
-          work = work.slice(0, dashMatch.index);
-        }
-      }
+  if (dashMatch && dashMatch.index !== undefined) {
+    const dashIdx = dashMatch.index;
+    const wsAfterDash = dashMatch[2].length > 0;
+    const beforeSlice = work.slice(0, dashIdx);
+    const prevChar = dashIdx > 0 ? work[dashIdx - 1] : '';
+    const wsBeforeDash = prevChar === ' ' || prevChar === '\t' || prevChar === '\u3000';
+    const punctBeforeDash = prevChar === '。' || prevChar === '；' || prevChar === ';';
+    const numVal = Number(dashMatch[3]);
+    const inDayRange = Number.isFinite(numVal) && numVal >= 0 && numVal <= 31;
+    if (inDayRange && (wsBeforeDash || wsAfterDash || punctBeforeDash)) {
+      work = beforeSlice.trimEnd();
     }
   }
 
-  const cleanedText = work.replace(/[;；\s]+$/g, '').trim();
-  const itemizedDays = itemizedCentiDays !== null ? centiToDays(itemizedCentiDays) : null;
   return {
-    cleanedText,
-    itemizedCentiDays,
-    itemizedDays,
-    rawItemizedText,
-    ...(invalidItemizedText ? { invalidItemizedText } : {}),
+    cleanedText: work.trim(),
+    itemizedCentiDays: null,
+    itemizedDays: null,
+    rawItemizedText: null,
   };
 }
 
@@ -1816,26 +1722,11 @@ export async function parseMonthlyWorkbook(
     if (segments.length === 0) {
       categoryItemizedSumCentiDays[cat.id] = null;
       categoryItemizedSumDays[cat.id] = null;
-      if (cellCentiDays > 0) {
-        anomalies.push({
-          id: `${monthTagPrefix(month)}-PHANTOM_HOURS-${bRef}`,
-          type: 'PHANTOM_HOURS',
-          severity: 'warning',
-          month,
-          categoryId: cat.id,
-          cellRef: bRef,
-          message: `${monthHumanLabel(month)} ${bRef}（${cat.name}）无工作内容文本，但 ${cRef} 填报了 ${cellDays} 天工时`,
-          cellDays,
-          itemizedSumDays: 0,
-          recommendedDays: cellDays,
-          cellCentiDays,
-          itemizedSumCentiDays: 0,
-          recommendedCentiDays: cellCentiDays,
-        });
-      }
+      // T06: 空文有工时照计入原栏目 C3:C10，不阻断、不虚构第 7 条工作项
       continue;
     }
 
+    const rawAValue = rawCellsByRef[`A${rowIdx}`] ?? getCellText(sheet1.getCell(`A${rowIdx}`));
     const catParsedItems: RawWorkItem[] = [];
     segments.forEach((seg, idx) => {
       const spanId = buildSourceSpanId({
@@ -1847,32 +1738,7 @@ export async function parseMonthlyWorkbook(
         categoryId: cat.id,
         itemIndex: idx,
       });
-      const {
-        cleanedText,
-        itemizedCentiDays,
-        itemizedDays,
-        rawItemizedText,
-        invalidItemizedText,
-      } = parseWorkdaysAndCleanText(seg.rawText.replace(/\u3000/g, ' '));
-      if (invalidItemizedText) {
-        anomalies.push({
-          id: `${monthTagPrefix(month)}-INVALID_WORKDAY_VALUE-${bRef}-i${idx}`,
-          type: 'INVALID_WORKDAY_VALUE',
-          severity: 'error',
-          month,
-          categoryId: cat.id,
-          cellRef: bRef,
-          spanId,
-          message: `错误：${monthHumanLabel(month)} ${bRef}（${cat.name}）分项工时标记“${invalidItemizedText}”无效`,
-        });
-      }
-      const extractedTitleHint = extractTitleHint(cleanedText);
-      const isTruncatedFragment = detectTruncatedFragment(
-        cleanedText,
-        itemizedCentiDays,
-        cellCentiDays
-      );
-
+      const { cleanedText } = parseWorkdaysAndCleanText(seg.rawText.replace(/\u3000/g, ' '));
       const item: RawWorkItem = {
         spanId,
         month,
@@ -1883,72 +1749,30 @@ export async function parseMonthlyWorkbook(
         itemIndex: idx,
         rawText: seg.rawText,
         cleanedText,
-        ...(extractedTitleHint ? { extractedTitleHint } : {}),
-        itemizedDays,
+        itemizedDays: null,
         categoryCellDays: cellDays,
-        isTruncatedFragment,
+        // T08: 禁止残片丢弃（完整保留 7月 B7 等短文本）
+        isTruncatedFragment: false,
         fileHash,
+        sourceFile: input.filename,
+        rowNumber: rowIdx,
+        cColCellRef: cRef,
+        rawAValue,
         rawCellText: rawB,
         rawStart: seg.rawStart,
         rawEnd: seg.rawEnd,
-        rawItemizedText,
-        itemizedCentiDays,
+        rawItemizedText: null,
+        itemizedCentiDays: null,
         categoryCellCentiDays: cellCentiDays,
         relatedPlanCellRef,
       };
       catParsedItems.push(item);
       actualItems.push(item);
-
-      if (isTruncatedFragment) {
-        anomalies.push({
-          id: `${monthTagPrefix(month)}-TRUNCATED_FRAGMENT-${bRef}-i${idx}`,
-          type: 'TRUNCATED_FRAGMENT',
-          severity: 'warning',
-          month,
-          categoryId: cat.id,
-          cellRef: bRef,
-          spanId,
-          message: `${monthHumanLabel(month)} ${bRef}（${cat.name}）检测到未写完的残缺片段：“${seg.rawText}”`,
-          cellDays,
-          cellCentiDays,
-        });
-      }
     });
 
-    const itemsWithCentiDays = catParsedItems.filter(
-      (it) => it.itemizedCentiDays !== null && it.itemizedCentiDays !== undefined
-    );
-    if (itemsWithCentiDays.length > 0) {
-      const itemizedSumCenti = itemsWithCentiDays.reduce(
-        (sum, it) => sum + (it.itemizedCentiDays ?? 0),
-        0
-      );
-      const itemizedSum = centiToDays(itemizedSumCenti);
-      categoryItemizedSumCentiDays[cat.id] = itemizedSumCenti;
-      categoryItemizedSumDays[cat.id] = itemizedSum;
-
-      if (!cParsed.isInvalid && itemizedSumCenti !== cellCentiDays) {
-        const recommendedCenti = Math.max(itemizedSumCenti, cellCentiDays);
-        anomalies.push({
-          id: `${monthTagPrefix(month)}-HOURS_MISMATCH-${bRef}`,
-          type: 'HOURS_MISMATCH',
-          severity: 'warning',
-          month,
-          categoryId: cat.id,
-          cellRef: bRef,
-          message: `${monthHumanLabel(month)} ${bRef}（${cat.name}）分项工时之和（${itemizedSum}天）与 ${cRef} 小计（${cellDays}天）不一致`,
-          cellDays,
-          itemizedSumDays: itemizedSum,
-          recommendedDays: centiToDays(recommendedCenti),
-          cellCentiDays,
-          itemizedSumCentiDays: itemizedSumCenti,
-          recommendedCentiDays: recommendedCenti,
-        });
-      }
-    } else {
-      categoryItemizedSumCentiDays[cat.id] = null;
-      categoryItemizedSumDays[cat.id] = null;
-    }
+    // T06: B 列不再参与工时核算或产生 HOURS_MISMATCH / 233 推荐
+    categoryItemizedSumCentiDays[cat.id] = null;
+    categoryItemizedSumDays[cat.id] = null;
   }
 
   // 4. Verify C11 total vs sum(C3:C10) using exact CentiDays !==
@@ -2488,6 +2312,8 @@ export function buildSourceSpanIndex(reports: MonthlyReportParsed[]): SourceSpan
         ? { relatedPlanCellRef: item.relatedPlanCellRef ?? `B${12 + item.categoryId}` }
         : {}),
       itemIndex: item.itemIndex,
+      ...(item.rowNumber !== undefined ? { rowNumber: item.rowNumber } : {}),
+      ...(item.rawAValue !== undefined ? { rawAValue: item.rawAValue } : {}),
       rawCellText,
       rawStart,
       rawEnd,

@@ -886,7 +886,10 @@ export function reconcileAnnualLedger(params: {
   const resolvedArbs = resolveArbitrations(disambiguation.arbitrations, selectedOptions);
   const outputArbitrations: ArbitrationItem[] = resolvedArbs
     .filter(
-      (r) => r.item.kind !== 'HOURS_CONFLICT' && r.item.kind !== 'PHANTOM_HOURS_CONFIRM',
+      (r) =>
+        r.item.kind !== 'HOURS_CONFLICT' &&
+        r.item.kind !== 'PHANTOM_HOURS_CONFIRM' &&
+        r.item.kind !== 'FRAGMENT_DISCARD',
     )
     .map((r) => r.item);
 
@@ -917,23 +920,10 @@ export function reconcileAnnualLedger(params: {
     }
   }
 
-  // Step 2: 处理 FRAGMENT_DISCARD 确定最终丢弃与恢复的 spanId 集合
-  const activeDiscardedSet = new Set<string>(disambiguation.discardedSpanIds);
-  const recoveredSpanIds = new Set<string>();
-
-  for (const arb of resolvedArbs) {
-    if (arb.item.kind !== 'FRAGMENT_DISCARD') continue;
-    const keep = isFragmentKeepSelected(arb);
-    for (const spanId of arb.item.evidenceSpans) {
-      if (keep) {
-        activeDiscardedSet.delete(spanId);
-        recoveredSpanIds.add(spanId);
-      } else {
-        activeDiscardedSet.add(spanId);
-        recoveredSpanIds.delete(spanId);
-      }
-    }
-  }
+  // Step 2 (T08): 禁止残片丢弃，保留 B3:B10 中的每一条实际工作记录（如 7月 B7「原子级」）
+  const activeDiscardedSet = new Set<string>();
+  const recoveredSpanIds = new Set<string>(disambiguation.discardedSpanIds);
+  void resolvedArbs;
 
   // Step 3: 处理 CATEGORY_DRIFT 与 ENTITY_MERGE 演化出最终活跃的项目簇列表
   const workingClusters: DisambiguatedCluster[] = [];
@@ -1130,230 +1120,23 @@ export function reconcileAnnualLedger(params: {
       }
       const activeMarkedSumCentiDays: CentiDays | null = markedCount > 0 ? markedSumCentiDays : null;
 
-      const reportItemizedCentiDays = report
-        ? resolveCentiDaysFromNumberOrCenti(
-            report.categoryItemizedSumCentiDays?.[catId],
-            report.categoryItemizedSumDays[catId],
-          )
-        : null;
-      const rawItemizedCellCentiDays = reportItemizedCentiDays ?? (activeMarkedSumCentiDays ?? 0);
-
+      // T06: B 列不参与工时统计，categories[catId].itemizedCentiDaysSum 恒为 0
+      void activeMarkedSumCentiDays;
       categories[catId].reportedCentiDaysSum =
         (categories[catId].reportedCentiDaysSum ?? 0) + rawReportedCellCentiDays;
-      categories[catId].itemizedCentiDaysSum =
-        (categories[catId].itemizedCentiDaysSum ?? 0) + rawItemizedCellCentiDays;
+      categories[catId].itemizedCentiDaysSum = 0;
 
-      let effectiveCellCentiDays: CentiDays = report
-        ? rawReportedCellCentiDays
-        : (activeMarkedSumCentiDays ??
-          (resolveCentiDaysFromNumberOrCenti(
-            cellSpans[0]?.categoryCellCentiDays,
-            cellSpans[0]?.categoryCellDays ?? 0,
-          ) ?? 0));
-
-      const hasActiveHoursConflict =
-        activeMarkedSumCentiDays !== null &&
-        activeMarkedSumCentiDays !== rawReportedCellCentiDays;
-
-      let hoursArb = hasActiveHoursConflict ? hoursConflictByCell.get(cellKey) : undefined;
-      if (!hoursArb && hasActiveHoursConflict && activeMarkedSumCentiDays !== null) {
-        const genHoursId = `arb-hours-m${pad2Month(month)}-cat${catId}`;
-        const recommendedOptionId =
-          activeMarkedSumCentiDays >= rawReportedCellCentiDays ? 'itemized' : 'cell';
-        const effectiveOptionId =
-          (selectedOptions && genHoursId in selectedOptions
-            ? selectedOptions[genHoursId]
-            : undefined) ?? recommendedOptionId;
-        const itemizedFmt = formatCentiDays(activeMarkedSumCentiDays);
-        const cellFmt = formatCentiDays(rawReportedCellCentiDays);
-        const maxFmt = formatCentiDays(Math.max(activeMarkedSumCentiDays, rawReportedCellCentiDays));
-        const cellRef = cellSpans[0]?.cellRef ?? `B${2 + catId}`;
-
-        const synthHoursItem: ArbitrationItem = {
-          id: genHoursId,
-          kind: 'HOURS_CONFLICT',
-          title: `${month}月「${catDef.name}」账实工时不一致（分项 ${itemizedFmt} 天 vs C列 ${cellFmt} 天）`,
-          summary: `${month}月 ${cellRef} 各子项工时合计 ${itemizedFmt} 天，与 C 列填报小计 ${cellFmt} 天不符，推荐取较大有效口径（${maxFmt} 天）避免漏记。`,
-          confidence: 0.92,
-          month,
-          categoryId: catId,
-          evidenceSpans: cellSpans.map((s) => s.spanId),
-          evidenceQuotes: cellSpans.map(
-            (s) => `[${s.month}月 ${s.cellRef}] ${s.rawText || s.cleanedText}`,
-          ),
-          options: [
-            {
-              optionId: 'itemized',
-              label: `按 B 列分项工时之和核定（${itemizedFmt} 天）`,
-              description: `采用单元格内各子条目分项标记加总值 ${itemizedFmt} 天`,
-              payload: {
-                mode: 'itemized',
-                centiDays: activeMarkedSumCentiDays,
-                days: centiDaysToDays(activeMarkedSumCentiDays),
-                resolvedDays: centiDaysToDays(activeMarkedSumCentiDays),
-                month,
-                categoryId: catId,
-              },
-            },
-            {
-              optionId: 'cell',
-              label: `按 C 列分类账面小计核定（${cellFmt} 天）`,
-              description: `采用月报 C 列工作量单元格填报值 ${cellFmt} 天`,
-              payload: {
-                mode: 'cell',
-                centiDays: rawReportedCellCentiDays,
-                days: centiDaysToDays(rawReportedCellCentiDays),
-                resolvedDays: centiDaysToDays(rawReportedCellCentiDays),
-                month,
-                categoryId: catId,
-              },
-            },
-          ],
-          recommendedOptionId,
-          selectedOptionId: effectiveOptionId,
-        };
-        outputArbitrations.push(synthHoursItem);
-        hoursArb = {
-          item: synthHoursItem,
-          effectiveOptionId,
-          chosenOption: synthHoursItem.options.find((o) => o.optionId === effectiveOptionId),
-        };
-        hoursConflictByCell.set(cellKey, hoursArb);
-      } else if (hoursArb) {
-        outputArbitrations.push(hoursArb.item);
+      // T06: 严格仅累计原始 C3:C10 账面值（每格一次），B 列不参与工时统计、不估算、不分摊到项目
+      const effectiveCellCentiDays: CentiDays = rawReportedCellCentiDays;
+      for (const s of cellSpans) {
+        allocatedCentiDaysBySpanId[s.spanId] = 0;
       }
-
-      if (hoursArb) {
-        const optId = hoursArb.effectiveOptionId.toLowerCase();
-        const payload = hoursArb.chosenOption?.payload;
-        if (
-          optId === 'itemized' ||
-          optId.includes('itemized') ||
-          optId.includes('b_col') ||
-          payload?.mode === 'itemized' ||
-          payload?.source === 'itemized'
-        ) {
-          effectiveCellCentiDays = activeMarkedSumCentiDays ?? rawReportedCellCentiDays;
-        } else if (
-          optId === 'cell' ||
-          optId.includes('cell') ||
-          optId.includes('c_col') ||
-          payload?.mode === 'cell' ||
-          payload?.source === 'cell'
-        ) {
-          effectiveCellCentiDays = rawReportedCellCentiDays;
-        } else {
-          const explicitCenti = extractArbitrationPayloadCentiDays(payload);
-          if (explicitCenti !== undefined) {
-            effectiveCellCentiDays = explicitCenti;
-          }
-        }
-      }
-
-      const hasActivePhantomHours = cellSpans.length === 0 && rawReportedCellCentiDays > 0;
-      let phantomArb = hasActivePhantomHours ? phantomHoursByCell.get(cellKey) : undefined;
-      if (!phantomArb && hasActivePhantomHours) {
-        const genPhantomId = `arb-phantom-m${pad2Month(month)}-cat${catId}`;
-        const recommendedOptionId = 'keep_in_category';
-        const effectiveOptionId =
-          (selectedOptions && genPhantomId in selectedOptions
-            ? selectedOptions[genPhantomId]
-            : undefined) ?? recommendedOptionId;
-        const cellFmt = formatCentiDays(rawReportedCellCentiDays);
-        const cellRef = `B${2 + catId}`;
-
-        const synthPhantomItem: ArbitrationItem = {
-          id: genPhantomId,
-          kind: 'PHANTOM_HOURS_CONFIRM',
-          title: `${month}月「${catDef.name}」无文本账面工时确认（${cellFmt} 天）`,
-          summary: `${month}月 ${cellRef} 未填写具体工作条目文本，但 C 列记录了 ${cellFmt} 天工时。默认保留计入该类别调整工时以与原月报账面总和对齐，且不伪造正文项目。`,
-          confidence: 0.9,
-          month,
-          categoryId: catId,
-          evidenceSpans: [],
-          evidenceQuotes: [`[${month}月 ${cellRef}] B列空白无条目文本，C列填报 ${cellFmt} 天`],
-          options: [
-            {
-              optionId: 'keep_in_category',
-              label: `保留计入「${catDef.name}」类别总工时（${cellFmt} 天，推荐）`,
-              description: '作为类别内非项目工时计入总账，确保与原 Excel 合计一致且不在正文编造条目',
-              payload: {
-                action: 'keep_in_category',
-                keep: true,
-                centiDays: rawReportedCellCentiDays,
-                days: centiDaysToDays(rawReportedCellCentiDays),
-                resolvedDays: centiDaysToDays(rawReportedCellCentiDays),
-                month,
-                categoryId: catId,
-              },
-            },
-            {
-              optionId: 'zero_out',
-              label: '置零剔除该笔无文本工时（0 天）',
-              description: '不计入该类别与全年核定总工时',
-              payload: {
-                action: 'zero_out',
-                keep: false,
-                centiDays: 0,
-                days: 0,
-                resolvedDays: 0,
-                month,
-                categoryId: catId,
-              },
-            },
-          ],
-          recommendedOptionId,
-          selectedOptionId: effectiveOptionId,
-        };
-        outputArbitrations.push(synthPhantomItem);
-        phantomArb = {
-          item: synthPhantomItem,
-          effectiveOptionId,
-          chosenOption: synthPhantomItem.options.find((o) => o.optionId === effectiveOptionId),
-        };
-        phantomHoursByCell.set(cellKey, phantomArb);
-      } else if (phantomArb) {
-        outputArbitrations.push(phantomArb.item);
-      }
-
-      if (phantomArb && cellSpans.length === 0) {
-        const optId = phantomArb.effectiveOptionId.toLowerCase();
-        const payload = phantomArb.chosenOption?.payload;
-        if (
-          payload?.keep === false ||
-          payload?.action === 'zero_out' ||
-          optId === 'zero' ||
-          optId.includes('zero') ||
-          optId.includes('discard') ||
-          optId.includes('drop') ||
-          optId.includes('clear')
-        ) {
-          effectiveCellCentiDays = 0;
-        } else if (
-          payload?.keep === true ||
-          payload?.action === 'keep_in_category' ||
-          optId === 'keep' ||
-          optId.includes('keep') ||
-          optId.includes('retain')
-        ) {
-          effectiveCellCentiDays = rawReportedCellCentiDays;
-        } else {
-          const explicitCenti = extractArbitrationPayloadCentiDays(payload);
-          if (explicitCenti !== undefined) {
-            effectiveCellCentiDays = explicitCenti;
-          }
-        }
-      }
-
-      const { allocationsBySpanId: cellAllocs, cellNonProjectAdjustmentCentiDays } =
-        allocateIntraCellWorkdaysCenti(effectiveCellCentiDays, cellSpans);
-
-      for (const [spanId, alloc] of cellAllocs.entries()) {
-        allocatedCentiDaysBySpanId[spanId] = alloc;
-      }
-      cellAdjustmentsByCellKey[cellKey] = cellNonProjectAdjustmentCentiDays;
+      cellAdjustmentsByCellKey[cellKey] = effectiveCellCentiDays;
       categories[catId].nonProjectAdjustmentCentiDays =
-        (categories[catId].nonProjectAdjustmentCentiDays ?? 0) + cellNonProjectAdjustmentCentiDays;
+        (categories[catId].nonProjectAdjustmentCentiDays ?? 0) + effectiveCellCentiDays;
+      void hoursConflictByCell;
+      void phantomHoursByCell;
+      void activeMarkedSumCentiDays;
     }
   }
 
@@ -1367,7 +1150,11 @@ export function reconcileAnnualLedger(params: {
 
   for (const cluster of activeClusters) {
     const sortedSpans = [...cluster.actualSpans].sort(
-      (a, b) => a.month - b.month || a.itemIndex - b.itemIndex || a.spanId.localeCompare(b.spanId),
+      (a, b) =>
+        a.month - b.month ||
+        (a.rowNumber ?? 2 + a.categoryId) - (b.rowNumber ?? 2 + b.categoryId) ||
+        a.itemIndex - b.itemIndex ||
+        a.spanId.localeCompare(b.spanId),
     );
 
     const spansByMonth = new Map<number, RawWorkItem[]>();
@@ -1595,12 +1382,21 @@ export function reconcileAnnualLedger(params: {
 
   for (const catDef of ITEI_CATEGORIES) {
     const catLedger = categories[catDef.id];
-    catLedger.projects.sort(
-      (a, b) =>
-        (b.totalCentiDays ?? 0) - (a.totalCentiDays ?? 0) ||
-        (a.activeMonths[0] ?? 99) - (b.activeMonths[0] ?? 99) ||
-        a.projectId.localeCompare(b.projectId),
-    );
+    // T06: 取消按项目工时排序，严格按原始出处顺序（月份、原行号、格内顺序）排列
+    catLedger.projects.sort((a, b) => {
+      const aFirstSpan = a.allSourceSpanIds[0] ? rawSpanById.get(a.allSourceSpanIds[0]) : undefined;
+      const bFirstSpan = b.allSourceSpanIds[0] ? rawSpanById.get(b.allSourceSpanIds[0]) : undefined;
+      const aMonth = aFirstSpan?.month ?? a.activeMonths[0] ?? 99;
+      const bMonth = bFirstSpan?.month ?? b.activeMonths[0] ?? 99;
+      if (aMonth !== bMonth) return aMonth - bMonth;
+      const aRow = aFirstSpan?.rowNumber ?? (aFirstSpan ? 2 + aFirstSpan.categoryId : 99);
+      const bRow = bFirstSpan?.rowNumber ?? (bFirstSpan ? 2 + bFirstSpan.categoryId : 99);
+      if (aRow !== bRow) return aRow - bRow;
+      const aIdx = aFirstSpan?.itemIndex ?? 0;
+      const bIdx = bFirstSpan?.itemIndex ?? 0;
+      if (aIdx !== bIdx) return aIdx - bIdx;
+      return a.projectId.localeCompare(b.projectId);
+    });
 
     const reportedCenti = catLedger.reportedCentiDaysSum ?? 0;
     const itemizedCenti = catLedger.itemizedCentiDaysSum ?? 0;
@@ -1634,7 +1430,7 @@ export function reconcileAnnualLedger(params: {
   assertWorkdayConservation({
     reports: bundle.reports,
     discardedSpanIds: activeDiscardedSet,
-    arbitrations: disambiguation.arbitrations,
+    arbitrations: outputArbitrations,
     selectedOptions,
     projects: allProjects,
     categories,

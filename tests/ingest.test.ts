@@ -86,8 +86,9 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     // RichText cells in M01 B8 and B10 parsed accurately
     const m01Cat6 = m01.actualItems.filter((i) => i.categoryId === 6);
     expect(m01Cat6).toHaveLength(2);
-    expect(m01Cat6[0].itemizedDays).toBe(5.5);
-    expect(m01Cat6[1].itemizedDays).toBe(4);
+    // T06: B 列数字不再参与工时核算（itemizedDays 恒为 null）
+    expect(m01Cat6[0].itemizedDays).toBeNull();
+    expect(m01Cat6[1].itemizedDays).toBeNull();
     expect(m01.reportedTotalDays).toBe(28.5);
     expect(m01.computedCategorySumDays).toBe(28.5);
 
@@ -122,58 +123,33 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     }
   });
 
-  it('AC-002: detects HOURS_MISMATCH (M06 B8 5!=7, M07 B8 12!=5, M10 B9 2!=1), PHANTOM_HOURS (M09 B10 2d), and TRUNCATED_FRAGMENT (M07 B7 "(1) 原子级")', async () => {
+  it('AC-002 (2026 B2): preserves M07 B7 "(1) 原子级" without TRUNCATED_FRAGMENT, keeps M09 C10=2 without fabricating an item or PHANTOM_HOURS, and stops emitting B-vs-C HOURS_MISMATCH', async () => {
     const m06 = await parseMonthlyWorkbook(loadFixture(6));
-    const m06Mismatch = m06.anomalies.find(
-      (a) => a.type === 'HOURS_MISMATCH' && a.cellRef === 'B8'
-    );
-    expect(m06Mismatch).toBeDefined();
-    expect(m06Mismatch?.categoryId).toBe(6);
-    expect(m06Mismatch?.itemizedSumDays).toBe(5);
-    expect(m06Mismatch?.cellDays).toBe(7);
-    expect(m06Mismatch?.recommendedDays).toBe(7);
+    expect(m06.categoryActualDays[6]).toBe(7);
+    expect(m06.anomalies.some((a) => a.type === 'HOURS_MISMATCH')).toBe(false);
 
     const m07 = await parseMonthlyWorkbook(loadFixture(7));
-    const m07Mismatch = m07.anomalies.find(
-      (a) => a.type === 'HOURS_MISMATCH' && a.cellRef === 'B8'
-    );
-    expect(m07Mismatch).toBeDefined();
-    expect(m07Mismatch?.categoryId).toBe(6);
-    expect(m07Mismatch?.itemizedSumDays).toBe(12);
-    expect(m07Mismatch?.cellDays).toBe(5);
-    expect(m07Mismatch?.recommendedDays).toBe(12);
+    expect(m07.categoryActualDays[6]).toBe(5);
+    expect(m07.anomalies.some((a) => a.type === 'HOURS_MISMATCH')).toBe(false);
 
-    // M07 B7 truncated fragment "(1) 原子级"
+    // M07 B7 "(1) 原子级" 完整保留，不标记残片
     const m07Cat5Items = m07.actualItems.filter((i) => i.categoryId === 5);
     expect(m07Cat5Items).toHaveLength(1);
     expect(m07Cat5Items[0].rawText).toBe('(1) 原子级');
     expect(m07Cat5Items[0].cleanedText).toBe('原子级');
-    expect(m07Cat5Items[0].isTruncatedFragment).toBe(true);
-    const m07Frag = m07.anomalies.find((a) => a.type === 'TRUNCATED_FRAGMENT');
-    expect(m07Frag).toBeDefined();
-    expect(m07Frag?.cellRef).toBe('B7');
-    expect(m07Frag?.spanId).toBe(m07Cat5Items[0].spanId);
+    expect(m07Cat5Items[0].isTruncatedFragment).toBe(false);
+    expect(m07.anomalies.some((a) => a.type === 'TRUNCATED_FRAGMENT')).toBe(false);
 
-    // M09 B10 phantom hours (empty text after "8. 其他" header, C10 = 2)
+    // M09 B10 空文本 + C10 = 2：工时照计，不虚构第 7 条，不阻断
     const m09 = await parseMonthlyWorkbook(loadFixture(9));
     expect(m09.actualItems.filter((i) => i.categoryId === 8)).toHaveLength(0);
     expect(m09.categoryActualDays[8]).toBe(2);
-    const m09Phantom = m09.anomalies.find((a) => a.type === 'PHANTOM_HOURS');
-    expect(m09Phantom).toBeDefined();
-    expect(m09Phantom?.cellRef).toBe('B10');
-    expect(m09Phantom?.categoryId).toBe(8);
-    expect(m09Phantom?.cellDays).toBe(2);
+    expect(m09.anomalies.some((a) => a.type === 'PHANTOM_HOURS')).toBe(false);
 
-    // M10 B9 hours mismatch (2 != 1)
+    // M10 B9 C9 = 1，不发出 HOURS_MISMATCH
     const m10 = await parseMonthlyWorkbook(loadFixture(10));
-    const m10Mismatch = m10.anomalies.find(
-      (a) => a.type === 'HOURS_MISMATCH' && a.cellRef === 'B9'
-    );
-    expect(m10Mismatch).toBeDefined();
-    expect(m10Mismatch?.categoryId).toBe(7);
-    expect(m10Mismatch?.itemizedSumDays).toBe(2);
-    expect(m10Mismatch?.cellDays).toBe(1);
-    expect(m10Mismatch?.recommendedDays).toBe(2);
+    expect(m10.categoryActualDays[7]).toBe(1);
+    expect(m10.anomalies.some((a) => a.type === 'HOURS_MISMATCH')).toBe(false);
   });
 
   it('handles duplicate month uploads with DUPLICATE_MONTH_OVERRIDDEN where later input wins', async () => {
@@ -279,8 +255,8 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     expect(parsed.yearHint).toBe(2026);
     expect(parsed.employeeName).toBe('');
     expect(parsed.anomalies.some((a) => a.type === 'MISSING_EMPLOYEE_NAME')).toBe(false);
+    expect(parsed.anomalies.some((a) => a.type === 'PHANTOM_HOURS')).toBe(false);
     expect(parsed.anomalies.some((a) => a.type === 'FORMULA_HARDCODE_DIFF')).toBe(true);
-    expect(parsed.anomalies.some((a) => a.type === 'PHANTOM_HOURS')).toBe(true);
     expect(parsed.anomalies.some((a) => a.type === 'STALE_SHEET2_DATE')).toBe(true);
 
     expect(parsed.computedCategorySumDays).toBe(14);
@@ -288,24 +264,25 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
 
     const cat1 = parsed.actualItems.filter((i) => i.categoryId === 1);
     expect(cat1).toHaveLength(2);
-    expect(cat1[0].extractedTitleHint).toBe('22超声');
-    expect(cat1[0].itemizedDays).toBe(2);
+    expect(cat1[0].itemizedDays).toBeNull();
     expect(cat1[0].cleanedText).toBe('【22超声】完成测试大纲编制');
-    expect(cat1[1].extractedTitleHint).toBe('23球管');
-    expect(cat1[1].itemizedDays).toBe(3.5);
+    // T08: 停止在解析阶段提取项目身份 hint
+    expect(cat1[1].extractedTitleHint).toBeUndefined();
+    expect(cat1[1].itemizedDays).toBeNull();
 
     const cat3 = parsed.actualItems.filter((i) => i.categoryId === 3);
     expect(cat3).toHaveLength(2);
-    expect(cat3[0].extractedTitleHint).toBe('光子CT专题报告');
-    expect(cat3[0].itemizedDays).toBe(2);
-    expect(cat3[1].extractedTitleHint).toBe('传感器封测咨询');
-    expect(cat3[1].itemizedDays).toBe(3);
+    expect(cat3[0].extractedTitleHint).toBeUndefined();
+    expect(cat3[0].itemizedDays).toBeNull();
+    expect(cat3[1].extractedTitleHint).toBeUndefined();
+    expect(cat3[1].itemizedDays).toBeNull();
 
+    // T07: B9 为无编号多行单元格，整格保留为 1 条且保留内部换行
     const cat7 = parsed.actualItems.filter((i) => i.categoryId === 7);
-    expect(cat7).toHaveLength(2);
-    expect(cat7[0].extractedTitleHint).toBe('医用传感器通用规范');
-    expect(cat7[0].itemizedDays).toBe(1.5);
-    expect(cat7[1].itemizedDays).toBe(1);
+    expect(cat7).toHaveLength(1);
+    expect(cat7[0].cleanedText).toContain('\n');
+    expect(cat7[0].extractedTitleHint).toBeUndefined();
+    expect(cat7[0].itemizedDays).toBeNull();
 
     expect(parsed.projectRows).toHaveLength(3);
     expect(parsed.projectRows.map((p) => p.tableType)).toEqual([
@@ -1256,7 +1233,8 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     const wsDup = wbDupLines.addWorksheet('Sheet1');
     wsDup.getCell('A1').value = '传感与仪器中心员工月工作考评表';
     wsDup.getCell('A2').value = '姓名：林远航';
-    wsDup.getCell('B8').value = '6. 实验室和平台运维\r\n日常设备巡检 - 2\r\n日常设备巡检 - 2';
+    // T07: 无编号多行整格为 1 条保留换行；仅明确编号拆成多条
+    wsDup.getCell('B8').value = '6. 实验室和平台运维\r\n(1) 日常设备巡检 - 2\r\n(2) 日常设备巡检 - 2';
     wsDup.getCell('C8').value = 4;
     wsDup.getCell('C11').value = 4;
     wsDup.getCell('B18').value = '6. 实验室和平台运维\n下月继续巡检';
@@ -1271,9 +1249,9 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     expect(parsedUnassigned.actualItems).toHaveLength(2);
     const [dup0, dup1] = parsedUnassigned.actualItems;
     expect(dup0.spanId.startsWith('UNASSIGNED#')).toBe(true);
-    expect(dup0.rawCellText).toBe('6. 实验室和平台运维\n日常设备巡检 - 2\n日常设备巡检 - 2');
-    expect(dup0.rawCellText!.slice(dup0.rawStart!, dup0.rawEnd!)).toBe('日常设备巡检 - 2');
-    expect(dup1.rawCellText!.slice(dup1.rawStart!, dup1.rawEnd!)).toBe('日常设备巡检 - 2');
+    expect(dup0.rawCellText).toBe('6. 实验室和平台运维\n(1) 日常设备巡检 - 2\n(2) 日常设备巡检 - 2');
+    expect(dup0.rawCellText!.slice(dup0.rawStart!, dup0.rawEnd!)).toBe('(1) 日常设备巡检 - 2');
+    expect(dup1.rawCellText!.slice(dup1.rawStart!, dup1.rawEnd!)).toBe('(2) 日常设备巡检 - 2');
     expect(dup1.rawStart!).toBeGreaterThan(dup0.rawEnd!);
 
     // Rebinding unassigned report to Month 9 deterministically regenerates all spanIds and attaches to SourceSpanIndex & SourceManifest
@@ -1316,9 +1294,9 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     expect(rec0).toBeDefined();
     expect(rec0.cColCellRef).toBe('C8');
     expect(rec0.relatedPlanCellRef).toBe('B18');
-    expect(rec0.rawCellText.slice(rec0.rawStart, rec0.rawEnd)).toBe('日常设备巡检 - 2');
+    expect(rec0.rawCellText.slice(rec0.rawStart, rec0.rawEnd)).toBe('(1) 日常设备巡检 - 2');
     expect(rec0.bookCellCentiDays).toBe(400);
-    expect(rec0.itemizedCentiDays).toBe(200);
+    expect(rec0.itemizedCentiDays).toBeNull();
 
     const manifestDirect = buildSourceManifest(bundle.reports, 2026);
     expect(manifestDirect.manifestHash).toBe(bundle.sourceManifest?.manifestHash);
@@ -1358,31 +1336,16 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
     const parsed = await parseMonthlyWorkbook({ filename: '林远航-4月.xlsx', buffer: buf });
 
     expect(parsed.categoryActualCentiDays?.[1]).toBe(125);
-    expect(parsed.categoryItemizedSumCentiDays?.[1]).toBe(125);
+    expect(parsed.categoryItemizedSumCentiDays?.[1]).toBeNull();
     expect(parsed.categoryActualDays[1]).toBe(1.25);
 
+    // T06: B 列数字不再参与工时核算或发出 HOURS_MISMATCH
     expect(parsed.categoryActualCentiDays?.[2]).toBe(200);
-    expect(parsed.categoryItemizedSumCentiDays?.[2]).toBe(201);
-    const b4Mismatch = parsed.anomalies.find(
-      (a) => a.type === 'HOURS_MISMATCH' && a.cellRef === 'B4'
-    );
-    expect(b4Mismatch).toBeDefined();
-    expect(b4Mismatch?.cellCentiDays).toBe(200);
-    expect(b4Mismatch?.itemizedSumCentiDays).toBe(201);
-    expect(b4Mismatch?.recommendedCentiDays).toBe(201);
-    expect(b4Mismatch?.recommendedDays).toBe(2.01);
-
-    const b5Mismatch = parsed.anomalies.find(
-      (a) => a.type === 'HOURS_MISMATCH' && a.cellRef === 'B5'
-    );
-    expect(b5Mismatch).toBeDefined();
-    expect(b5Mismatch?.cellCentiDays).toBe(100);
-    expect(b5Mismatch?.itemizedSumCentiDays).toBe(101);
-    expect(b5Mismatch?.recommendedCentiDays).toBe(101);
-    expect(b5Mismatch?.recommendedDays).toBe(1.01);
+    expect(parsed.categoryItemizedSumCentiDays?.[2]).toBeNull();
+    expect(parsed.anomalies.some((a) => a.type === 'HOURS_MISMATCH')).toBe(false);
 
     expect(parsed.categoryActualCentiDays?.[4]).toBe(101);
-    expect(parsed.categoryItemizedSumCentiDays?.[4]).toBe(101);
+    expect(parsed.categoryItemizedSumCentiDays?.[4]).toBeNull();
     expect(parsed.anomalies.some((a) => a.type === 'HOURS_MISMATCH' && a.cellRef === 'B6')).toBe(
       false
     );
@@ -1470,12 +1433,11 @@ describe('src/core/ingest.ts — Real Fixtures & Dirty-Spreadsheet Hygiene (AC-0
       expect(item.isTruncatedFragment).toBe(false);
     }
 
+    // T08: 禁止残片丢弃或标记 TRUNCATED_FRAGMENT，全部短文本原样保留
     const cat5Items = parsed.actualItems.filter((it) => it.categoryId === 5);
     expect(cat5Items).toHaveLength(3);
-    expect(cat5Items.map((it) => it.isTruncatedFragment)).toEqual([true, true, true]);
-    expect(
-      parsed.anomalies.filter((a) => a.type === 'TRUNCATED_FRAGMENT').map((a) => a.cellRef)
-    ).toEqual(['B7', 'B7', 'B7']);
+    expect(cat5Items.map((it) => it.isTruncatedFragment)).toEqual([false, false, false]);
+    expect(parsed.anomalies.filter((a) => a.type === 'TRUNCATED_FRAGMENT')).toEqual([]);
   });
 
   it('I03 & I04: inspectMonthlyUploadBatch processes in selection order, isolates oversized/corrupted/invalid_workday/cross_year/cross_employee/contradictory-name files without false duplicate-success, deduplicates valid SHA-256 bytes, separates unassignedReports, and reports consecutive same-month hash conflicts', async () => {
