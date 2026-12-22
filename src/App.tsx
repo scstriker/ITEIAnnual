@@ -101,6 +101,7 @@ export function App(props: AppProps = {}): JSX.Element {
   const [invalidatedFlagshipWarnings, setInvalidatedFlagshipWarnings] = useState<string[]>([]);
   const [quickPendingCandIds, setQuickPendingCandIds] = useState<string[] | null>(null);
   const [hydratedBundle, setHydratedBundle] = useState<IngestionBundle | null>(null);
+  const [isHydratingBundle, setIsHydratingBundle] = useState(false);
 
   const fileInputsByHashRef = useRef<Map<string, MonthlyFileInput>>(new Map());
   const pendingReportsRef = useRef<MonthlyReportParsed[]>([]);
@@ -213,20 +214,46 @@ export function App(props: AppProps = {}): JSX.Element {
     lastSyncedUploadRevRef.current = { identity, revision: rev };
   }, [accountScope, activePartition.sources, activePartition.state.bundle, activePartition.state.revision, activeYearKey, hydrateFileInputsFromSources, isHydrated, isParsingUpload, sessionEpoch, syncPendingReports, yearState.status]);
 
-  // B8: 仅依赖稳定 captureFence，绝不因 session 对象引用变化无限重解析
+  // B8: 仅依赖稳定 captureFence，绝不因 session 对象引用变化无限重解析；追踪 loading 状态防止永久卡在重建中
   useEffect(() => {
-    if (activePartition.state.bundle) { setHydratedBundle(activePartition.state.bundle); return; }
-    if (yearState.status === 'uploading' || !activePartition.sources) { setHydratedBundle(null); return; }
+    if (activePartition.state.bundle) {
+      setHydratedBundle(activePartition.state.bundle);
+      setIsHydratingBundle(false);
+      return;
+    }
+    if (yearState.status === 'uploading' || !activePartition.sources) {
+      setHydratedBundle(null);
+      setIsHydratingBundle(false);
+      return;
+    }
     const inputs = extractPersistedFileInputs(activePartition);
-    if (inputs.length === 0) { setHydratedBundle(null); return; }
+    if (inputs.length === 0) {
+      setHydratedBundle(null);
+      setIsHydratingBundle(false);
+      return;
+    }
     let cancelled = false;
+    setIsHydratingBundle(true);
     const fence = captureFence();
-    void inspectMonthlyUploadBatch(inputs, { selectedYear }).then((insp) => {
-      if (cancelled || !fence.isValid()) return;
-      if (insp.acceptedReports.length > 0) {
-        setHydratedBundle(assembleIngestionBundleFromReports(insp.acceptedReports, { targetYear: selectedYear }));
-      }
-    });
+    void inspectMonthlyUploadBatch(inputs, { selectedYear })
+      .then((insp) => {
+        if (cancelled || !fence.isValid()) return;
+        if (insp.acceptedReports.length > 0) {
+          try {
+            setHydratedBundle(assembleIngestionBundleFromReports(insp.acceptedReports, { targetYear: selectedYear }));
+          } catch {
+            setHydratedBundle(null);
+          }
+        } else {
+          setHydratedBundle(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled && fence.isValid()) setHydratedBundle(null);
+      })
+      .finally(() => {
+        if (!cancelled) setIsHydratingBundle(false);
+      });
     return () => { cancelled = true; };
   }, [activePartition.sources, activePartition.state.bundle, captureFence, selectedYear, yearState.status]);
 
@@ -259,17 +286,21 @@ export function App(props: AppProps = {}): JSX.Element {
 
   const workbench = useMemo(() => {
     if (!activeBundle || !effectiveMeta) return null;
-    return computePartitionWorkbenchBundle({
-      accountScope: accountScope || 'local-offline', yearKey: activeYearKey, year: selectedYear, sessionEpoch,
-      bundle: activeBundle,
-      disambiguation: activePartition.state.disambiguation ?? activePartition.state.baseDisambiguation,
-      entityPartition: activePartition.state.entityPartition ?? null,
-      meta: effectiveMeta, selectedOptions: activePartition.state.selectedOptions,
-      quickSelections: session.lockedTrackMode === 'quick' ? quickSel : undefined,
-      docFieldOverrides: activePartition.state.docFieldOverrides,
-      segmentOverrides: activePartition.state.segmentOverrides,
-      documentRevision,
-    });
+    try {
+      return computePartitionWorkbenchBundle({
+        accountScope: accountScope || 'local-offline', yearKey: activeYearKey, year: selectedYear, sessionEpoch,
+        bundle: activeBundle,
+        disambiguation: activePartition.state.disambiguation ?? activePartition.state.baseDisambiguation,
+        entityPartition: activePartition.state.entityPartition ?? null,
+        meta: effectiveMeta, selectedOptions: activePartition.state.selectedOptions,
+        quickSelections: session.lockedTrackMode === 'quick' ? quickSel : undefined,
+        docFieldOverrides: activePartition.state.docFieldOverrides,
+        segmentOverrides: activePartition.state.segmentOverrides,
+        documentRevision,
+      });
+    } catch {
+      return null;
+    }
   }, [accountScope, activeBundle, activePartition.state, activeYearKey, documentRevision, effectiveMeta, quickSel, selectedYear, session.lockedTrackMode, sessionEpoch]);
 
   // B7: 快速模式第 3 步首次进入时默认预勾选无歧义高置信项（用户确认前不改写 entityPartition）
@@ -663,7 +694,7 @@ export function App(props: AppProps = {}): JSX.Element {
         viewer={session.viewer} onLogout={() => void session.handleLogout()} isLoggingOut={session.isLoggingOut}
         saveStatus={session.saveStatus} onRetrySave={() => void session.retryFailedSave()}
         sessionSummary={summaryLine} trackLabel={trackLabel}
-        canResetYear={yearState.status !== 'advancedLocked' && (yearState.status !== 'uploading' || pendingReports.length > 0)}
+        canResetYear={isHydrated && yearState.status !== 'recoveryRequired' && (yearState.status !== 'advancedLocked' || !workbench) && (yearState.status !== 'uploading' || pendingReports.length > 0)}
         disableYearSwitch={isParsingUpload || isReadingUpload || isLocking || isFinalizingQuick || busyExport !== null}
         onResetCurrentYear={async () => { await session.resetCurrentYear(); }}
       />
@@ -683,7 +714,12 @@ export function App(props: AppProps = {}): JSX.Element {
         </div>
       ) : null}
       <main className={`itei-dual-main ${yearState.status === 'advancedLocked' ? 'is-fixed-viewport' : ''}`}>
-        {yearState.status === 'recoveryRequired' ? (
+        {!isHydrated ? (
+          <section className="itei-recovery-panel" role="status" aria-label="正在加载年度数据">
+            <h2>正在加载年度数据</h2>
+            <p>正在读取并校验本机历史缓存，请稍候。</p>
+          </section>
+        ) : yearState.status === 'recoveryRequired' ? (
           <section className="itei-recovery-panel" role="alert">
             <h2>错误：当前年度需要恢复</h2>
             <p>{yearState.reason || '本年度缓存存在异常，其他年度数据仍可正常访问。'}</p>
@@ -878,7 +914,18 @@ export function App(props: AppProps = {}): JSX.Element {
               />
             )}
           </>
-        ) : null}
+        ) : isHydratingBundle && !activeBundle ? (
+          <section className="itei-recovery-panel" role="status" aria-label="正在重建月报视图">
+            <h2>正在重建月报视图</h2>
+            <p>正在从本机冻结源文件重新解析并校核台账，请稍候。</p>
+          </section>
+        ) : (
+          <section className="itei-recovery-panel" role="alert">
+            <h2>错误：当前年度工作台数据异常</h2>
+            <p>当前已锁定年度缺少可重建的有效工作台数据，可重置当前年度后重新上传（其他年度数据不受影响）。</p>
+            <button type="button" className="itei-btn-danger-outline" onClick={() => void session.resetCurrentYear()}>清空当前年度并重新开始</button>
+          </section>
+        )}
       </main>
     </div>
   );

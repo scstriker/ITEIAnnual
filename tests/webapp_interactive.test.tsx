@@ -465,7 +465,7 @@ describe('Interactive Dual-Mode Workbench Flows (§7.2 Migrated Regressions)', (
 
     // 1. In <App />, year selector MUST be disabled while file bytes are being read asynchronously
     const { container, unmount } = render(<App />);
-    await waitFor(() => expect(screen.getByLabelText('切换汇总年度')).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole('button', { name: /高级模式/ })).toBeTruthy());
     const yearSelect = screen.getByLabelText('切换汇总年度') as HTMLSelectElement;
     expect(yearSelect.disabled).toBe(false);
     const batchInput = container.querySelector('input[type="file"][multiple]') as HTMLInputElement;

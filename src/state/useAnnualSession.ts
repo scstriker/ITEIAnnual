@@ -20,6 +20,7 @@ import {
   isValidYearKey,
   loadAccountStoreV2,
   loadYearPartitionV2,
+  markMigratedYearRecoveryCas,
   parseYearFromYearKey,
   purgeAccountWorkspaceState,
   resetYearPartitionCas,
@@ -58,6 +59,31 @@ import {
   type DeliverableExportKind,
   type YearSessionCommand,
 } from './sessionStateMachine';
+import { rebuildMigratedPartitionWithEngine } from '../core/pipeline';
+
+export function needsLegacyEngineRebuild(
+  part: LoadedYearPartitionV2,
+  meta?: { migrationByYear?: Partial<Record<YearKey, 'migrated' | 'corrupted'>> },
+): boolean {
+  const st = part.state.state;
+  // Unlocked uploading partitions stay in uploading state (§3.2 #4); never trap them in recoveryRequired
+  if (st.status === 'uploading' || st.status === 'recoveryRequired') return false;
+  if (part.state.needsEngineRebuild === false) return false;
+  if (part.state.needsEngineRebuild === true) return true;
+  const hasLegacyOverrides = Object.values(part.state.segmentOverrides ?? {}).some(
+    (rec) =>
+      rec &&
+      typeof rec === 'object' &&
+      (rec.mode === 'custom' || rec.customText !== undefined) &&
+      (!rec.storageKey || !rec.spanSignature),
+  );
+  if (hasLegacyOverrides) return true;
+  const wasMigrated = meta?.migrationByYear?.[part.state.yearKey] === 'migrated';
+  if (wasMigrated && (!part.state.entityPartition || !part.state.bundle)) {
+    return true;
+  }
+  return false;
+}
 
 export const ACTIVE_SUBJECT_STORAGE_KEY = 'itei-annual-active-subject';
 export const SESSION_AUTO_SAVE_DEBOUNCE_MS = 180;
@@ -755,26 +781,149 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
         dbInstanceIdRef.current = loadRes.meta.dbInstanceId;
         setDbInstanceId(loadRes.meta.dbInstanceId);
 
+        const nextPartitions: Partial<Record<YearKey, LoadedYearPartitionV2>> = {
+          ...loadRes.partitions,
+        };
+        let rebuildWarning: string | null = null;
+        for (const yr of SUMMARY_YEARS) {
+          const yk = yearKey(yr);
+          const loadedPart = nextPartitions[yk];
+          if (!loadedPart || !needsLegacyEngineRebuild(loadedPart, loadRes.meta)) continue;
+
+          const rebuilt = await rebuildMigratedPartitionWithEngine(loadedPart);
+          if (
+            !isMountedRef.current ||
+            accountScopeRef.current !== targetScope ||
+            fence.getState().sessionToken !== startToken ||
+            fence.isLogoutLocked()
+          ) {
+            return;
+          }
+
+          if (rebuilt.status === 'ok') {
+            const rebuildPatch: PartitionStatePatchInput = {
+              ...rebuilt.statePatch,
+              needsEngineRebuild: false,
+            };
+            const casRes = await commitYearPartitionCas({
+              accountScope: targetScope,
+              yearKey: yk,
+              expectedDbInstanceId: loadRes.meta.dbInstanceId,
+              requireExistingDbInstance: true,
+              expectedSessionEpoch: loadedPart.state.sessionEpoch,
+              expectedRevision: loadedPart.state.revision,
+              statePatch: rebuildPatch,
+            });
+            if (
+              !isMountedRef.current ||
+              accountScopeRef.current !== targetScope ||
+              fence.getState().sessionToken !== startToken ||
+              fence.isLogoutLocked()
+            ) {
+              return;
+            }
+            if (casRes.ok) {
+              nextPartitions[yk] = { state: casRes.stateRecord, sources: loadedPart.sources };
+              broadcastAccountSync({
+                type: 'PARTITION_UPDATED',
+                accountScope: targetScope,
+                dbInstanceId: casRes.dbInstanceId,
+                yearKey: yk,
+                sessionEpoch: casRes.stateRecord.sessionEpoch,
+                revision: casRes.stateRecord.revision,
+                documentRevision: casRes.stateRecord.documentRevision,
+                optionsRevision: casRes.stateRecord.optionsRevision,
+                senderId,
+              });
+            } else if (casRes.reason === 'cas_conflict' || casRes.reason === 'epoch_mismatch') {
+              const latest = await loadYearPartitionV2(targetScope, yk);
+              if (latest.status === 'ok' && latest.partition) {
+                nextPartitions[yk] = latest.partition;
+              }
+            } else {
+              nextPartitions[yk] = {
+                state: { ...loadedPart.state, ...rebuildPatch },
+                sources: loadedPart.sources,
+              };
+              rebuildWarning = '错误：历史缓存重建结果未能写入本地存储，请及时导出备份。';
+            }
+          } else {
+            const markRes = await markMigratedYearRecoveryCas({
+              accountScope: targetScope,
+              yearKey: yk,
+              expectedDbInstanceId: loadRes.meta.dbInstanceId,
+              requireExistingDbInstance: true,
+              expectedSessionEpoch: loadedPart.state.sessionEpoch,
+              expectedRevision: loadedPart.state.revision,
+              reason: rebuilt.reason,
+            });
+            if (
+              !isMountedRef.current ||
+              accountScopeRef.current !== targetScope ||
+              fence.getState().sessionToken !== startToken ||
+              fence.isLogoutLocked()
+            ) {
+              return;
+            }
+            if (markRes.ok) {
+              nextPartitions[yk] = { state: markRes.stateRecord, sources: loadedPart.sources };
+              broadcastAccountSync({
+                type: 'PARTITION_UPDATED',
+                accountScope: targetScope,
+                dbInstanceId: markRes.dbInstanceId,
+                yearKey: yk,
+                sessionEpoch: markRes.stateRecord.sessionEpoch,
+                revision: markRes.stateRecord.revision,
+                documentRevision: markRes.stateRecord.documentRevision,
+                optionsRevision: markRes.stateRecord.optionsRevision,
+                senderId,
+              });
+            } else if (markRes.reason === 'cas_conflict' || markRes.reason === 'epoch_mismatch') {
+              const latest = await loadYearPartitionV2(targetScope, yk);
+              if (latest.status === 'ok' && latest.partition) {
+                nextPartitions[yk] = latest.partition;
+              }
+            } else {
+              nextPartitions[yk] = {
+                state: {
+                  ...loadedPart.state,
+                  state: {
+                    status: 'recoveryRequired',
+                    previousMode: getYearTrackMode(loadedPart.state.state),
+                    reason: rebuilt.reason,
+                  },
+                  needsEngineRebuild: false,
+                },
+                sources: loadedPart.sources,
+              };
+              rebuildWarning = '错误：历史缓存恢复标记未能写入本地存储，请及时重试或重置该年度。';
+            }
+          }
+        }
+
         dirtyTrackerRef.current?.resetAll();
         for (const yr of SUMMARY_YEARS) {
           const yk = yearKey(yr);
-          const p = loadRes.partitions[yk];
+          const p = nextPartitions[yk];
           if (p) {
             syncLoadedPartitionToTrackers(yk, p, loadRes.meta.dbInstanceId);
           }
         }
 
-        partitionsRef.current = loadRes.partitions;
-        setPartitionsByYear(loadRes.partitions);
+        partitionsRef.current = nextPartitions;
+        setPartitionsByYear(nextPartitions);
         selectedYearRef.current = targetYear;
         setSelectedYear(targetYear);
         hydrationFailedRef.current = false;
+        if (rebuildWarning) {
+          updateStoreError(rebuildWarning);
+        }
         updateCanWriteDb(true);
         isHydratedRef.current = true;
         setIsHydrated(true);
 
         if (!loadRes.isEmpty) {
-          setSaveStatus('saved');
+          setSaveStatus(rebuildWarning ? 'failed' : 'saved');
         } else {
           setSaveStatus('idle');
         }
@@ -799,7 +948,7 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
         setIsHydrated(true);
       }
     },
-    [syncLoadedPartitionToTrackers, updateCanWriteDb, updateStoreError],
+    [senderId, syncLoadedPartitionToTrackers, updateCanWriteDb, updateStoreError],
   );
 
   useEffect(() => {
@@ -1549,6 +1698,7 @@ export function useAnnualSession(options?: UseAnnualSessionOptions): UseAnnualSe
       const promise = (async (): Promise<SessionOperationResult> => {
         await retryHydration();
         if (canWriteDbRef.current) {
+          failedOperationRef.current = null;
           return { ok: true };
         }
         return {

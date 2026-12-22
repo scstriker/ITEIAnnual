@@ -168,6 +168,7 @@ export interface PersistedPartitionStateRecord {
   optionsRevision: number;
   sourceManifestHash: string | null;
   hasRawSources: boolean;
+  needsEngineRebuild?: boolean;
   engineVersion: string;
   templateVersion: string;
   generatedDate: string;
@@ -838,6 +839,7 @@ export function createEmptyPartitionStateRecord(params: {
     optionsRevision: 0,
     sourceManifestHash: null,
     hasRawSources: true,
+    needsEngineRebuild: false,
     engineVersion: DEFAULT_ENGINE_VERSION,
     templateVersion: DEFAULT_TEMPLATE_VERSION,
     generatedDate: params.generatedDate ?? formatGeneratedDate(now),
@@ -1157,6 +1159,8 @@ function buildMigratedYearRecords(params: {
           jobTitle: '',
         };
   delete cleanMeta.attachments;
+  delete (cleanMeta as unknown as Record<string, unknown>).horizontalContractCount;
+  delete (cleanMeta as unknown as Record<string, unknown>).horizontalRevenueWan;
 
   const computedManifestHash =
     validFileCount > 0 ? computeManifestHashFromSourcesRecord(v2FilesByMonth) : '';
@@ -1245,6 +1249,7 @@ function buildMigratedYearRecords(params: {
         documentRevision: 1,
         optionsRevision: 0,
         hasRawSources,
+        needsEngineRebuild: true,
         sourceManifestHash: effectiveManifestHash,
       },
       sourcesRecord,
@@ -1261,6 +1266,7 @@ function buildMigratedYearRecords(params: {
       documentRevision: 0,
       optionsRevision: 0,
       hasRawSources: true,
+      needsEngineRebuild: false,
       sourceManifestHash: null,
     },
     sourcesRecord,
@@ -3590,6 +3596,199 @@ export async function resetYearPartitionCas(
       ok: false,
       reason: errName === 'QuotaExceededError' ? 'quota_exceeded' : 'tx_aborted',
     };
+  }
+}
+
+export interface MarkMigratedYearRecoveryCasInput {
+  accountScope: string;
+  yearKey: YearKey;
+  expectedDbInstanceId?: string;
+  requireExistingDbInstance?: boolean;
+  expectedSessionEpoch: number;
+  expectedRevision: number;
+  reason: string;
+}
+
+/**
+ * 仅供旧版迁移分区的真实新引擎重建返回 `recovery_required` 时使用：
+ * 在严格 CAS 校验下将目标年度单独标记为 `recoveryRequired`（保留原模式），绝不开放普通写入越权跳转。
+ */
+export async function markMigratedYearRecoveryCas(
+  input: MarkMigratedYearRecoveryCasInput,
+): Promise<CommitYearPartitionCasResult> {
+  try {
+    if (
+      !input ||
+      typeof input !== 'object' ||
+      typeof input.accountScope !== 'string' ||
+      input.accountScope.trim().length === 0 ||
+      !isValidYearKey(input.yearKey) ||
+      !isNonNegativeSafeInt(input.expectedSessionEpoch) ||
+      !isNonNegativeSafeInt(input.expectedRevision)
+    ) {
+      return { ok: false, reason: 'invalid_input' };
+    }
+    const idb = getIndexedDbFactory();
+    if (!idb) return { ok: false, reason: 'storage_unavailable' };
+    const accountScope = input.accountScope;
+    const targetYearKey = input.yearKey;
+    const requireExisting = input.requireExistingDbInstance !== false;
+    const dbName = getAccountDbName(accountScope);
+    const openRes = await openAccountDatabaseV2(idb, dbName, { createIfMissing: !requireExisting });
+    if (openRes.kind === 'not_found') return { ok: false, reason: 'db_not_initialized' };
+    if (openRes.kind !== 'opened') return { ok: false, reason: openRes.kind };
+    const db = openRes.db;
+
+    const requiredStores = [ACCOUNT_META_STORE, PARTITION_STATE_STORE, PARTITION_SOURCES_STORE];
+    if (requiredStores.some((s) => !db.objectStoreNames.contains(s))) {
+      safeCloseDb(db);
+      return { ok: false, reason: 'tx_aborted' };
+    }
+
+    return await new Promise<CommitYearPartitionCasResult>((resolve) => {
+      let settled = false;
+      let outcome: CommitYearPartitionCasResult | null = null;
+      let requestErrName = '';
+      const finish = (res: CommitYearPartitionCasResult) => {
+        safeCloseDb(db);
+        if (settled) return;
+        settled = true;
+        resolve(res);
+      };
+
+      try {
+        const tx = db.transaction(requiredStores, 'readwrite');
+        tx.oncomplete = () => finish(outcome ?? { ok: false, reason: 'tx_aborted' });
+        tx.onerror = () => {
+          if (outcome && !outcome.ok) {
+            finish(outcome);
+            return;
+          }
+          const errName = tx.error?.name || requestErrName;
+          finish({ ok: false, reason: errName === 'QuotaExceededError' ? 'quota_exceeded' : 'tx_aborted' });
+        };
+        tx.onabort = () => {
+          if (outcome && !outcome.ok) {
+            finish(outcome);
+            return;
+          }
+          const errName = tx.error?.name || requestErrName;
+          finish({ ok: false, reason: errName === 'QuotaExceededError' ? 'quota_exceeded' : 'tx_aborted' });
+        };
+
+        const metaStore = tx.objectStore(ACCOUNT_META_STORE);
+        const stateStore = tx.objectStore(PARTITION_STATE_STORE);
+        const sourcesStore = tx.objectStore(PARTITION_SOURCES_STORE);
+
+        let gotMeta = false;
+        let gotState = false;
+        let gotSrc = false;
+        let currentMeta: PersistedAccountMetaRecord | undefined;
+        let currentState: PersistedPartitionStateRecord | undefined;
+        let currentSrc: PersistedPartitionSourcesRecord | null = null;
+
+        const maybeApply = () => {
+          if (!gotMeta || !gotState || !gotSrc) return;
+          if (!currentMeta || typeof currentMeta !== 'object') {
+            outcome = { ok: false, reason: 'db_not_initialized' };
+            return;
+          }
+          if (currentMeta.accountScope !== accountScope) {
+            outcome = { ok: false, reason: 'tampered_account' };
+            return;
+          }
+          if (currentMeta.schemaVersion !== ACCOUNT_SCHEMA_VERSION) {
+            outcome = { ok: false, reason: 'unsupported_version' };
+            return;
+          }
+          if (
+            input.expectedDbInstanceId !== undefined &&
+            currentMeta.dbInstanceId !== input.expectedDbInstanceId
+          ) {
+            outcome = { ok: false, reason: 'instance_mismatch', dbInstanceId: currentMeta.dbInstanceId };
+            return;
+          }
+          if (!currentState || typeof currentState !== 'object') {
+            outcome = { ok: false, reason: 'cas_conflict', dbInstanceId: currentMeta.dbInstanceId, currentState: null };
+            return;
+          }
+          if (currentState.accountScope !== accountScope) {
+            outcome = { ok: false, reason: 'tampered_account' };
+            return;
+          }
+          if (currentState.sessionEpoch !== input.expectedSessionEpoch) {
+            outcome = { ok: false, reason: 'epoch_mismatch', dbInstanceId: currentMeta.dbInstanceId, currentState };
+            return;
+          }
+          if (currentState.revision !== input.expectedRevision) {
+            outcome = { ok: false, reason: 'cas_conflict', dbInstanceId: currentMeta.dbInstanceId, currentState };
+            return;
+          }
+          if (currentState.state.status === 'uploading') {
+            outcome = { ok: false, reason: 'invalid_transition', dbInstanceId: currentMeta.dbInstanceId, currentState };
+            return;
+          }
+          if (currentState.state.status === 'recoveryRequired') {
+            outcome = {
+              ok: true,
+              dbInstanceId: currentMeta.dbInstanceId,
+              stateRecord: currentState,
+              sourcesRecord: currentSrc,
+            };
+            return;
+          }
+
+          const now = Date.now();
+          const nextStateRecord: PersistedPartitionStateRecord = {
+            ...currentState,
+            state: {
+              status: 'recoveryRequired',
+              previousMode: getLockedTrackMode(currentState.state),
+              reason: input.reason || '旧版年度缓存无法安全重建',
+            },
+            needsEngineRebuild: false,
+            revision: currentState.revision + 1,
+            updatedAt: now,
+          };
+          const nextMeta: PersistedAccountMetaRecord = {
+            ...currentMeta,
+            migrationByYear: {
+              ...(currentMeta.migrationByYear ?? {}),
+              [targetYearKey]: 'corrupted',
+            },
+            updatedAt: now,
+          };
+
+          const putState = stateStore.put(nextStateRecord);
+          putState.onerror = () => { requestErrName = putState.error?.name ?? ''; };
+          const putMeta = metaStore.put(nextMeta);
+          putMeta.onerror = () => { requestErrName = putMeta.error?.name ?? ''; };
+
+          outcome = {
+            ok: true,
+            dbInstanceId: currentMeta.dbInstanceId,
+            stateRecord: nextStateRecord,
+            sourcesRecord: currentSrc,
+          };
+        };
+
+        const mReq = metaStore.get(ACCOUNT_META_RECORD_ID);
+        mReq.onsuccess = () => { gotMeta = true; currentMeta = mReq.result as PersistedAccountMetaRecord | undefined; maybeApply(); };
+        mReq.onerror = () => { requestErrName = mReq.error?.name ?? ''; };
+        const sReq = stateStore.get(targetYearKey);
+        sReq.onsuccess = () => { gotState = true; currentState = sReq.result as PersistedPartitionStateRecord | undefined; maybeApply(); };
+        sReq.onerror = () => { requestErrName = sReq.error?.name ?? ''; };
+        const srcReq = sourcesStore.get(targetYearKey);
+        srcReq.onsuccess = () => { gotSrc = true; currentSrc = (srcReq.result as PersistedPartitionSourcesRecord | undefined) ?? null; maybeApply(); };
+        srcReq.onerror = () => { requestErrName = srcReq.error?.name ?? ''; };
+      } catch (err) {
+        const errName = err instanceof Error ? err.name : '';
+        finish({ ok: false, reason: errName === 'QuotaExceededError' ? 'quota_exceeded' : 'tx_aborted' });
+      }
+    });
+  } catch (err) {
+    const errName = err instanceof Error ? err.name : '';
+    return { ok: false, reason: errName === 'QuotaExceededError' ? 'quota_exceeded' : 'tx_aborted' };
   }
 }
 
