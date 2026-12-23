@@ -301,7 +301,7 @@ function extractOoxmlStructure(xml: string): OoxmlStructure {
 /**
  * Detect whether a paragraph is a category heading (1..8) matching official ITEI category names.
  * Distinguishes true category headings like "（1）纵向项目执行（71天）" from numbered sub-items
- * like "（1）【22超声】..." or "（1）支撑类：...".
+ * like "（1）【25传感】..." or "（1）支撑类：...".
  */
 function matchCategoryHeading(
   line: string,

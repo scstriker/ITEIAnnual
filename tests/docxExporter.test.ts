@@ -7,14 +7,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
+  DEFAULT_NEXT_YEAR_MOTTO,
   ITEI_CATEGORIES,
   type AttachmentImage,
   type CanonicalAnnualLedger,
   type CategoryLedger,
+  type FinalizedCategoryBlock,
+  type FinalizedDocument,
   type ITEICategoryId,
   type RevisionSegment,
+  type SlideDeckCompiled,
 } from '../src/core/contract';
-import { exportAnnualDocx } from '../src/exporters/docxExporter';
+import { exportAnnualDocx, exportFinalizedDocx } from '../src/exporters/docxExporter';
+import { exportDeliverableBundleZip } from '../src/exporters/zipExporter';
 
 const domWindow = new Window();
 
@@ -925,4 +930,349 @@ describe('AC-008: docxExporter — 《仪综所年度考核表》清稿版与原
     expect(cleanPdf.byteLength).toBeGreaterThan(5000);
     expect(trackPdf.byteLength).toBeGreaterThan(5000);
   }, 60000);
+});
+
+function buildSampleFinalizedDocument(overrides?: Partial<FinalizedDocument>): FinalizedDocument {
+  const categories = {} as Record<ITEICategoryId, FinalizedCategoryBlock>;
+  const orderedCategoryBlocks: FinalizedCategoryBlock[] = [];
+
+  for (const def of ITEI_CATEGORIES) {
+    const centiMap: Record<ITEICategoryId, number> = {
+      1: 125, // 1.25天 精确校验
+      2: 0, // 0天类别：仅加粗标题，无（0天）无"无"
+      3: 334, // 3.34天 精确校验
+      4: 0,
+      5: 0,
+      6: 0,
+      7: 0,
+      8: 200,
+    };
+    const reconciledCentiDays = centiMap[def.id];
+    const block: FinalizedCategoryBlock = {
+      categoryId: def.id,
+      categoryName: def.name,
+      fullLabel: def.fullLabel,
+      reconciledCentiDays,
+      nonProjectAdjustmentCentiDays: def.id === 8 ? 200 : 0,
+      validItemCount: def.id === 1 ? 2 : def.id === 3 ? 1 : 0,
+      ...(def.id === 1 ? { introText: '共承担纵向课题2项，精确工时1.25天。' } : {}),
+      segments:
+        def.id === 1
+          ? [
+              {
+                segmentId: 'seg-fin-1',
+                entityId: 'ent-1',
+                categoryId: 1,
+                role: 'project',
+                spanSignature: '10:M01#actual',
+                titlePrefix: '【23球管】',
+                resolvedBodyText: '完成可靠性试验；核验数据口径并归档报告。',
+                renderedFullText: '【23球管】完成可靠性试验；核验数据口径并归档报告。',
+                isCustomOverridden: true,
+                reconciledCentiDays: 125,
+                activeMonths: [1, 2],
+                clauses: [],
+                sourceSpanIds: ['M01#actual'],
+              },
+              {
+                segmentId: 'seg-fin-cleared',
+                entityId: 'ent-cleared',
+                categoryId: 1,
+                role: 'project',
+                spanSignature: '10:M02#actual',
+                listIndexLabel: '（2）',
+                titlePrefix: '【已清空项目】',
+                resolvedBodyText: '',
+                renderedFullText: '',
+                isCustomOverridden: true,
+                reconciledCentiDays: 0,
+                activeMonths: [2],
+                clauses: [],
+                sourceSpanIds: ['M02#actual'],
+              },
+            ]
+          : def.id === 3
+            ? [
+                {
+                  segmentId: 'seg-fin-scattered',
+                  categoryId: 3,
+                  role: 'scattered_item',
+                  spanSignature: '10:M03#actual',
+                  listIndexLabel: '（1）',
+                  titlePrefix: '',
+                  resolvedBodyText: '完成横向专题资料搜集与方案论证。',
+                  renderedFullText: '（1）完成横向专题资料搜集与方案论证。',
+                  isCustomOverridden: false,
+                  reconciledCentiDays: 334,
+                  activeMonths: [3],
+                  clauses: [],
+                  sourceSpanIds: ['M03#actual'],
+                },
+              ]
+            : def.id === 8
+              ? [
+                  {
+                    segmentId: 'seg-fin-adj',
+                    categoryId: 8,
+                    role: 'category_adjustment',
+                    spanSignature: 'cat_adj:8',
+                    titlePrefix: '',
+                    resolvedBodyText: '本类别核定未列明项目工时2天，按原表汇总保留。',
+                    renderedFullText: '本类别核定未列明项目工时2天，按原表汇总保留。',
+                    isCustomOverridden: false,
+                    reconciledCentiDays: 200,
+                    activeMonths: [9],
+                    clauses: [],
+                    sourceSpanIds: [],
+                  },
+                ]
+              : [],
+    };
+    categories[def.id] = block;
+    orderedCategoryBlocks.push(block);
+  }
+
+  return {
+    documentRevision: 3,
+    accountScope: 'acct-test',
+    yearKey: 'year:2026',
+    sessionEpoch: 2,
+    sourceManifestHash: 'manifest-abc',
+    coverYear: 2026,
+    employeeName: '林远航',
+    department: '测试部门',
+    jobTitle: '高级工程师',
+    coveredMonths: [1, 2, 3, 9],
+    missingMonths: [4, 5, 6, 7, 8, 10, 11, 12],
+    totalAnnualCentiDays: 659,
+    goalsOverview: '聚焦全年主责目标；强化证据可追溯性。',
+    categoryGoals: {
+      1: '推进纵向研究。',
+      2: '',
+      3: '完成横向论证。',
+      4: '',
+      5: '',
+      6: '',
+      7: '',
+      8: '',
+    },
+    reportOverviewIntro: '2026年累计核定工作量6.59天，其中纵向1.25天、横向3.34天。',
+    reportOverviewPillars: '1）纵向试验验证；2）横向论证交付。',
+    flagshipProjectIds: ['ent-1'],
+    flagshipSupportAchievements: '完成关键支撑报告1份。',
+    flagshipTechAchievements: '完成可靠性验证闭环；形成标准建议。',
+    categoryExecutionIntro: {
+      1: '共承担纵向课题2项，精确工时1.25天。',
+    },
+    categories,
+    orderedCategoryBlocks,
+    selfEvaluation: '工作严谨；注重事实与数据闭环。',
+    effortDirections: '持续深化核心技术攻关。',
+    suggestions: '加强共性工具复用。',
+    nextYearMotto: DEFAULT_NEXT_YEAR_MOTTO,
+    ...overrides,
+  };
+}
+
+function buildMinimalStubDeck(documentRevision: number): SlideDeckCompiled {
+  return {
+    documentRevision,
+    optionsRevision: 1,
+    density: 'comprehensive',
+    nextYearMotto: DEFAULT_NEXT_YEAR_MOTTO,
+    widthEmu: 12_192_000,
+    heightEmu: 6_858_000,
+    widthPt: 960,
+    heightPt: 540,
+    widthIn: 13.333333333333334,
+    heightIn: 7.5,
+    totalSlides: 1,
+    slides: [],
+    scope: {
+      density: 'comprehensive',
+      nextYearMotto: DEFAULT_NEXT_YEAR_MOTTO,
+      includedCategoryIds: [1, 3, 8],
+      skippedZeroCategoryIds: [2, 4, 5, 6, 7],
+      includedSegmentIds: [],
+      selectedClauseIdsBySegment: {},
+      summaryNote: 'test',
+    },
+    capacityWarnings: [],
+  };
+}
+
+describe('P03/P05: exportFinalizedDocx & exportDeliverableBundleZip', () => {
+  it('contains zero Node-only imports or Buffer globals in src/exporters/zipExporter.ts', () => {
+    const source = readFileSync(join(process.cwd(), 'src/exporters/zipExporter.ts'), 'utf8');
+    expect(source).not.toMatch(/from\s+['"]node:/);
+    expect(source).not.toMatch(/from\s+['"](?:fs|path|child_process|crypto|stream|buffer|os)['"]/);
+    expect(source).not.toMatch(/\bBuffer\b/);
+  });
+
+  it('exportFinalizedDocx produces a pure clean OOXML docx honoring exact CentiDays, listIndexLabel, active clears, and zero comments/revisions/media', async () => {
+    const finalized = buildSampleFinalizedDocument();
+    const bytes = await exportFinalizedDocx(finalized, {
+      exportedAtIso: '2026-12-21T08:00:00Z',
+    });
+
+    const zip = await JSZip.loadAsync(bytes);
+    expect(zip.file('word/comments.xml')).toBeNull();
+    expect(Object.keys(zip.files).some((k) => k.startsWith('word/media/'))).toBe(false);
+
+    const settingsXml = await zip.file('word/settings.xml')!.async('string');
+    expect(settingsXml).not.toContain('trackChanges');
+    expect(settingsXml).not.toContain('trackRevisions');
+
+    const docXml = await zip.file('word/document.xml')!.async('string');
+    expect(docXml).not.toContain('<w:del ');
+    expect(docXml).not.toContain('<w:ins ');
+    expect(docXml).not.toContain('<w:commentRangeStart');
+    expect(docXml).not.toContain('<w:commentRangeEnd');
+    expect(docXml).not.toContain('<w:commentReference');
+    expect(docXml).not.toContain('<wp:inline');
+    expect(docXml).not.toContain('<a:blip');
+
+    // Exact CentiDays formatting (never 1.3天 or 3.3天)
+    expect(docXml).toContain('（1）纵向项目执行（1.25天）');
+    expect(docXml).toContain('（3）横向项目执行（3.34天）');
+    expect(docXml).toContain('（8）其他（2天）');
+    expect(docXml).not.toContain('1.3天');
+    expect(docXml).not.toContain('（0天）');
+
+    // Active clear "" MUST NOT render fallback text or dangling prefix/index
+    expect(docXml).not.toContain('已清空项目');
+
+    // listIndexLabel and titlePrefix rendered cleanly
+    const xmlDoc = parseXmlDocument(docXml);
+    expect(xmlDoc.getElementsByTagName('parsererror').length).toBe(0);
+    const tbl = xmlDoc.getElementsByTagName('w:tbl')[0];
+    const gridCols = Array.from(tbl.getElementsByTagName('w:gridCol')).map((c) =>
+      Number(c.getAttribute('w:w')),
+    );
+    expect(gridCols.reduce((a, b) => a + b, 0)).toBe(8666);
+    expect(Array.from(tbl.children).filter((el) => isTag(el, 'w:tr')).length).toBe(32);
+
+    const tr08 = Array.from(tbl.children).filter((el) => isTag(el, 'w:tr'))[8];
+    const paraTexts = Array.from(tr08.getElementsByTagName('w:p')).map((p) =>
+      Array.from(p.getElementsByTagName('w:t'))
+        .map((t) => t.textContent ?? '')
+        .join(''),
+    );
+    expect(paraTexts).toContain('【23球管】完成可靠性试验；核验数据口径并归档报告。');
+    expect(paraTexts).toContain('（1）完成横向专题资料搜集与方案论证。');
+    expect(paraTexts).toContain('（2）纵向项目申报');
+    expect(paraTexts.some((t) => t.trim() === '无')).toBe(false);
+    expect(docXml).toContain('工作严谨；注重事实与数据闭环。');
+    expect(docXml).toContain('林远航');
+    expect(docXml).toContain('高级工程师');
+  });
+
+  it('exportDeliverableBundleZip strictly emits exactly 2 whitelisted files (.docx + .pptx) from the same snapshot', async () => {
+    const finalized = buildSampleFinalizedDocument();
+    const deck = buildMinimalStubDeck(finalized.documentRevision);
+    const expectedDocx = await exportFinalizedDocx(finalized, {
+      exportedAtIso: '2026-12-21T08:00:00Z',
+    });
+    const expectedPptx = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 1, 2, 3, 4]);
+
+    const result = await exportDeliverableBundleZip({
+      finalized,
+      slideDeck: deck,
+      exportedAtIso: '2026-12-21T08:00:00Z',
+      generatePptx: async () => expectedPptx,
+    });
+
+    expect(result.filenames).toEqual([
+      '仪综所2026年度考核表_林远航.docx',
+      '2026年度工作总结述职报告_林远航.pptx',
+    ]);
+    expect(result.docxBytes).toEqual(expectedDocx);
+    expect(result.pptxBytes).toEqual(expectedPptx);
+
+    const zip = await JSZip.loadAsync(result.zipBytes);
+    const entryNames = Object.keys(zip.files).filter((k) => !zip.files[k].dir);
+    expect(entryNames).toHaveLength(2);
+    expect(entryNames.sort()).toEqual([...result.filenames].sort());
+    expect(entryNames.some((n) => /\.(xlsx|json)$/i.test(n))).toBe(false);
+
+    const zippedDocx = await zip.file(result.filenames[0])!.async('uint8array');
+    const zippedPptx = await zip.file(result.filenames[1])!.async('uint8array');
+    expect(zippedDocx).toEqual(expectedDocx);
+    expect(zippedPptx).toEqual(expectedPptx);
+  });
+
+  it('exportDeliverableBundleZip atomically rejects on failure, empty bytes, stale deck revision, or invalid filenames', async () => {
+    const finalized = buildSampleFinalizedDocument();
+    const deck = buildMinimalStubDeck(finalized.documentRevision);
+    const nonEmpty = new Uint8Array([0x50, 0x4b, 0x03, 0x04]);
+
+    await expect(
+      exportDeliverableBundleZip({
+        finalized,
+        slideDeck: deck,
+        generateDocx: async () => {
+          throw new Error('docx failed');
+        },
+        generatePptx: async () => nonEmpty,
+      }),
+    ).rejects.toThrow('docx failed');
+
+    await expect(
+      exportDeliverableBundleZip({
+        finalized,
+        slideDeck: deck,
+        generateDocx: async () => nonEmpty,
+        generatePptx: async () => {
+          throw new Error('pptx failed');
+        },
+      }),
+    ).rejects.toThrow('pptx failed');
+
+    await expect(
+      exportDeliverableBundleZip({
+        finalized,
+        slideDeck: deck,
+        generateDocx: async () => new Uint8Array(0),
+        generatePptx: async () => nonEmpty,
+      }),
+    ).rejects.toThrow(/为空/);
+
+    await expect(
+      exportDeliverableBundleZip({
+        finalized,
+        slideDeck: deck,
+        generateDocx: async () => nonEmpty,
+        generatePptx: async () => new Uint8Array(0),
+      }),
+    ).rejects.toThrow(/为空/);
+
+    await expect(
+      exportDeliverableBundleZip({
+        finalized,
+        slideDeck: buildMinimalStubDeck(finalized.documentRevision + 1),
+        generateDocx: async () => nonEmpty,
+        generatePptx: async () => nonEmpty,
+      }),
+    ).rejects.toThrow(/不一致/);
+
+    await expect(
+      exportDeliverableBundleZip({
+        finalized,
+        slideDeck: deck,
+        docxFilename: '../evil.xlsx',
+        generateDocx: async () => nonEmpty,
+        generatePptx: async () => nonEmpty,
+      }),
+    ).rejects.toThrow(/路径分隔符/);
+
+    await expect(
+      exportDeliverableBundleZip({
+        finalized,
+        slideDeck: deck,
+        pptxFilename: 'ledger.xlsx',
+        generateDocx: async () => nonEmpty,
+        generatePptx: async () => nonEmpty,
+      }),
+    ).rejects.toThrow(/扩展名必须为 \.pptx/);
+  });
 });

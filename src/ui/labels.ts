@@ -3,19 +3,24 @@ import type {
   IngestionAnomalyType,
   RevisionDecisionMode,
 } from '../core/contract';
+import { formatCentiDays, formatSignedCentiDays, toCentiDays } from '../core/workdays';
 
 export function formatDaysValue(val: number): string {
-  const rounded = Math.round(val * 100) / 100;
-  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+  if (!Number.isFinite(val) || val <= 0) {
+    if (Number.isFinite(val) && val < 0) {
+      return `-${formatCentiDays(toCentiDays(-val))}`;
+    }
+    return '0';
+  }
+  return formatCentiDays(toCentiDays(val));
 }
 
 export function formatSignedDaysValue(val: number): string {
-  const rounded = Math.round(val * 100) / 100;
-  if (Math.abs(rounded) < 1e-6) {
+  if (!Number.isFinite(val)) {
     return '0';
   }
-  const prefix = rounded > 0 ? '+' : '';
-  return `${prefix}${formatDaysValue(rounded)}`;
+  const signedCenti = val >= 0 ? toCentiDays(val) : -toCentiDays(-val);
+  return formatSignedCentiDays(signedCenti);
 }
 
 export function getArbitrationKindLabel(kind: ArbitrationKind): string {
@@ -64,6 +69,14 @@ export function getAnomalyTypeLabel(type: IngestionAnomalyType): string {
       return '缺少部分月份';
     case 'DUPLICATE_MONTH_OVERRIDDEN':
       return '同月份已按新文件更新';
+    case 'UNASSIGNED_MONTH':
+      return '待人工指定月份';
+    case 'CONFLICTING_SHEET_PERIOD':
+      return '表内周期月份存在冲突';
+    case 'MONTH_SLOT_DISCREPANCY':
+      return '已按人工指定月份绑定';
+    case 'INVALID_WORKDAY_VALUE':
+      return '工时数值异常';
   }
 }
 

@@ -1,35 +1,570 @@
 import {
+  DEFAULT_NEXT_YEAR_MOTTO,
   ITEI_CATEGORIES,
   ITEI_CATEGORY_MAP,
   PROJECT_PHASE_ORDER,
+  resolveActiveSegmentText,
   type CanonicalAnnualLedger,
   type CanonicalProject,
   type CategoryLedger,
+  type CentiDays,
+  type ClauseOriginKind,
+  type ClauseProvenance,
+  type ClauseSourceAnchor,
+  type FinalizedCategoryBlock,
+  type FinalizedDocument,
+  type FinalizedSegmentSnapshot,
   type ITEICategoryId,
   type LinterFixRecord,
   type LlmSynthesisPatch,
   type MetricRecord,
+  type NextYearMotto,
+  type OrphanedDraftReference,
+  type PersistedSegmentOverrideRecord,
   type PriorDocxBaseline,
+  type ProseVerbosityOption,
   type ProvenanceBadge,
+  type QuickPresetSelections,
   type RevisionSegment,
+  type RoleFocusOption,
+  type SegmentRoleKind,
+  type SelfEvalTagOption,
+  type SourceSpanId,
+  type SourceSpanIndex,
   type SynthesizedAssessmentDoc,
+  type YearKey,
 } from './contract';
+import {
+  centiDaysToDays,
+  formatCentiDays,
+  parseDecimalWorkdaysToCentiDays,
+  resolveCentiDaysFromNumberOrCenti,
+  toCentiDays,
+} from './workdays';
+import { stripExactMergeTitlePrefix } from './entityPartition';
+
+export interface SynthesisDocumentOptions {
+  accountScope?: string;
+  yearKey?: YearKey;
+  sessionEpoch?: number;
+  documentRevision?: number;
+  sourceManifestHash?: string | null;
+  quickSelections?: Partial<QuickPresetSelections>;
+  docFieldOverrides?: Record<string, string | undefined>;
+  segmentOverrides?: Record<string, PersistedSegmentOverrideRecord>;
+  scatteredProjectIds?: ReadonlySet<string>;
+}
+
+export interface SegmentEditDraftState {
+  segmentKey: string;
+  committedText: string;
+  draftText: string;
+  isDirty: boolean;
+}
+
+export function createSegmentEditDraft(params: {
+  segmentKey: string;
+  committedText: string;
+}): SegmentEditDraftState {
+  return {
+    segmentKey: params.segmentKey,
+    committedText: params.committedText,
+    draftText: params.committedText,
+    isDirty: false,
+  };
+}
+
+export function updateSegmentEditDraft(
+  state: SegmentEditDraftState,
+  nextDraftText: string,
+): SegmentEditDraftState {
+  return {
+    ...state,
+    draftText: nextDraftText,
+    isDirty: nextDraftText !== state.committedText,
+  };
+}
+
+export function cancelSegmentEditDraft(state: SegmentEditDraftState): SegmentEditDraftState {
+  return {
+    ...state,
+    draftText: state.committedText,
+    isDirty: false,
+  };
+}
+
+export function confirmSegmentEditDraft(state: SegmentEditDraftState): {
+  nextState: SegmentEditDraftState;
+  shouldCommit: boolean;
+  confirmedText: string;
+} {
+  if (!state.isDirty) {
+    return {
+      nextState: state,
+      shouldCommit: false,
+      confirmedText: state.committedText,
+    };
+  }
+  return {
+    nextState: {
+      ...state,
+      committedText: state.draftText,
+      isDirty: false,
+    },
+    shouldCommit: true,
+    confirmedText: state.draftText,
+  };
+}
+
+/**
+ * Deduplicate non-empty SourceSpanIds, sort lexicographically, and serialize
+ * with unambiguous length-prefixed encoding (`${s.length}:${s}` joined by `|`).
+ */
+export function computeSpanSignature(spanIds: ReadonlyArray<SourceSpanId>): string {
+  const unique = Array.from(
+    new Set(spanIds.filter((s): s is SourceSpanId => typeof s === 'string' && s.length > 0)),
+  );
+  unique.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return unique.map((s) => `${s.length}:${s}`).join('|');
+}
+
+export function normalizeOverrideLookupRole(
+  role: SegmentRoleKind,
+): 'project' | 'category_adjustment' | 'category_intro' {
+  if (role === 'project' || role === 'scattered_item') {
+    return 'project';
+  }
+  return role;
+}
+
+function resolveRoleSpanSignature(
+  role: SegmentRoleKind,
+  spanSignature: string,
+  categoryId?: ITEICategoryId,
+): string {
+  if (role === 'category_adjustment') {
+    return spanSignature || (categoryId !== undefined ? `cat_adj:${categoryId}` : 'cat_adj:unknown');
+  }
+  if (role === 'category_intro') {
+    return spanSignature || (categoryId !== undefined ? `cat_intro:${categoryId}` : 'cat_intro:unknown');
+  }
+  return spanSignature;
+}
+
+export function buildSegmentOverrideStorageKey(params: {
+  accountScope: string;
+  yearKey: YearKey;
+  sessionEpoch: number;
+  role: SegmentRoleKind;
+  spanSignature: string;
+  categoryId?: ITEICategoryId;
+}): string {
+  const canonicalRole = normalizeOverrideLookupRole(params.role);
+  const resolvedSignature = resolveRoleSpanSignature(
+    params.role,
+    params.spanSignature,
+    params.categoryId,
+  );
+  return `${params.accountScope}::${params.yearKey}::e${params.sessionEpoch}::${canonicalRole}::${resolvedSignature}`;
+}
+
+function parseSpanSignature(spanSignature: string): SourceSpanId[] {
+  if (!spanSignature) return [];
+  const result: SourceSpanId[] = [];
+  let cursor = 0;
+  while (cursor < spanSignature.length) {
+    const colonIdx = spanSignature.indexOf(':', cursor);
+    if (colonIdx === -1) break;
+    const lenStr = spanSignature.slice(cursor, colonIdx);
+    if (!/^\d+$/.test(lenStr)) break;
+    const len = Number(lenStr);
+    const valStart = colonIdx + 1;
+    const valEnd = valStart + len;
+    if (valEnd > spanSignature.length) break;
+    const spanId = spanSignature.slice(valStart, valEnd);
+    if (spanId.length > 0) {
+      result.push(spanId);
+    }
+    cursor = valEnd;
+    if (cursor < spanSignature.length && spanSignature[cursor] === '|') {
+      cursor += 1;
+    }
+  }
+  return result;
+}
+
+function lookupExactSegmentOverride(params: {
+  segmentOverrides: Record<string, PersistedSegmentOverrideRecord> | undefined;
+  accountScope: string | undefined;
+  yearKey: YearKey | undefined;
+  sessionEpoch: number | undefined;
+  role: SegmentRoleKind;
+  spanSignature: string;
+  categoryId?: ITEICategoryId;
+}): PersistedSegmentOverrideRecord | undefined {
+  const { segmentOverrides, accountScope, yearKey, sessionEpoch } = params;
+  if (
+    !segmentOverrides ||
+    accountScope === undefined ||
+    yearKey === undefined ||
+    sessionEpoch === undefined
+  ) {
+    return undefined;
+  }
+
+  const resolvedSig = resolveRoleSpanSignature(
+    params.role,
+    params.spanSignature,
+    params.categoryId,
+  );
+  if (!resolvedSig) return undefined;
+
+  const expectedRole = normalizeOverrideLookupRole(params.role);
+  const matchesRecord = (rec: PersistedSegmentOverrideRecord | undefined): boolean => {
+    if (!rec) return false;
+    return (
+      rec.accountScope === accountScope &&
+      rec.yearKey === yearKey &&
+      rec.sessionEpoch === sessionEpoch &&
+      normalizeOverrideLookupRole(rec.role) === expectedRole &&
+      resolveRoleSpanSignature(rec.role, rec.spanSignature, rec.categoryId) === resolvedSig
+    );
+  };
+
+  const canonicalKey = buildSegmentOverrideStorageKey({
+    accountScope,
+    yearKey,
+    sessionEpoch,
+    role: params.role,
+    spanSignature: resolvedSig,
+    categoryId: params.categoryId,
+  });
+  const direct = segmentOverrides[canonicalKey];
+  if (matchesRecord(direct)) {
+    return direct;
+  }
+
+  if (expectedRole === 'project') {
+    const altKey = `${accountScope}::${yearKey}::e${sessionEpoch}::scattered_item::${resolvedSig}`;
+    const alt = segmentOverrides[altKey];
+    if (matchesRecord(alt)) {
+      return alt;
+    }
+  }
+
+  return undefined;
+}
+
+function detectHoursConflictWarning(
+  customText: string,
+  reconciledCentiDays: CentiDays,
+): string | undefined {
+  if (!customText || !customText.trim()) return undefined;
+
+  const totalPrefixedRe =
+    /(?:共|共计|合计|总计|累计|核定(?:工时)?|投入(?:工时)?)\s*(\d+(?:\.\d+)?)\s*(?:个)?(?:工作日|天)/g;
+  const totalMentions: Array<{ raw: string; centi: CentiDays }> = [];
+  for (const m of customText.matchAll(totalPrefixedRe)) {
+    const parsed = parseDecimalWorkdaysToCentiDays(m[1]);
+    if (parsed.kind === 'valid') {
+      totalMentions.push({ raw: `${m[1]}天`, centi: parsed.centiDays });
+    }
+  }
+
+  if (totalMentions.length > 0) {
+    const mismatchedTotals = totalMentions.filter((m) => m.centi !== reconciledCentiDays);
+    if (mismatchedTotals.length > 0) {
+      const labels = Array.from(new Set(mismatchedTotals.map((m) => m.raw)));
+      return `手改正文内工时表述（${labels.join('、')}）与当前核定工时（${formatCentiDays(reconciledCentiDays)}天）不一致，请核对。`;
+    }
+    return undefined;
+  }
+
+  const anyDayRe = /(?<![\d.])(\d+(?:\.\d+)?)\s*(?:个)?(?:工作日|天)/g;
+  const mentions: Array<{ raw: string; centi: CentiDays }> = [];
+  for (const m of customText.matchAll(anyDayRe)) {
+    const parsed = parseDecimalWorkdaysToCentiDays(m[1]);
+    if (parsed.kind === 'valid') {
+      mentions.push({ raw: `${m[1]}天`, centi: parsed.centiDays });
+    }
+  }
+
+  if (mentions.length === 0) return undefined;
+
+  if (mentions.length > 1) {
+    const sumCenti = mentions.reduce((acc, item) => acc + item.centi, 0);
+    if (
+      sumCenti === reconciledCentiDays ||
+      mentions.some((m) => m.centi === reconciledCentiDays)
+    ) {
+      return undefined;
+    }
+  }
+
+  const mismatched = mentions.filter((m) => m.centi !== reconciledCentiDays);
+  if (mismatched.length > 0) {
+    const labels = Array.from(new Set(mismatched.map((m) => m.raw)));
+    return `手改正文内工时表述（${labels.join('、')}）与当前核定工时（${formatCentiDays(reconciledCentiDays)}天）不一致，请核对。`;
+  }
+  return undefined;
+}
+
+function normalizeVerbatimClauseKey(text: string): string {
+  return text.trim().replace(/^，+/, '').replace(/[。；;！？]+$/g, '').trim();
+}
+
+function buildCustomOverrideClauses(params: {
+  customText: string;
+  autoClauses: ReadonlyArray<ClauseProvenance>;
+  segmentSourceSpanIds: ReadonlyArray<SourceSpanId>;
+  role: SegmentRoleKind;
+  spanSignature: string;
+}): ClauseProvenance[] {
+  const trimmed = params.customText.trim();
+  if (!trimmed) {
+    return [];
+  }
+
+  const autoKeys = params.autoClauses.map((c) => normalizeVerbatimClauseKey(c.clauseText));
+
+  // Split by sentence terminators first; only split a sentence by semicolons if at least one sub-clause matches an autoClause verbatim
+  const rawSentences = trimmed
+    .split(/[。！？\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const candidateParts: string[] = [];
+  for (const sentence of rawSentences) {
+    const semiSubs = sentence
+      .split(/[；;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (
+      semiSubs.length > 1 &&
+      semiSubs.some((sub) => autoKeys.includes(normalizeVerbatimClauseKey(sub)))
+    ) {
+      candidateParts.push(...semiSubs);
+    } else {
+      candidateParts.push(sentence);
+    }
+  }
+
+  const usedAutoIndices = new Set<number>();
+  const matchedAutoByPartIndex = new Map<number, ClauseProvenance>();
+
+  candidateParts.forEach((part, partIdx) => {
+    const key = normalizeVerbatimClauseKey(part);
+    if (!key) return;
+    for (let i = 0; i < params.autoClauses.length; i += 1) {
+      if (usedAutoIndices.has(i)) continue;
+      if (autoKeys[i] === key) {
+        usedAutoIndices.add(i);
+        matchedAutoByPartIndex.set(partIdx, params.autoClauses[i]);
+        break;
+      }
+    }
+  });
+
+  // Full-paragraph free rewrite (zero verbatim original clauses matched): keep as a single whole-paragraph clause
+  // referencing segmentSourceSpanIds without splitting on punctuation (§4.5 L259).
+  if (usedAutoIndices.size === 0) {
+    const wholeClean =
+      trimmed.replace(/^，+/, '').replace(/[。；;]+$/g, '').trim() || trimmed;
+    return [
+      {
+        clauseId: `cl:manual:${params.role}:primary:${params.spanSignature}`,
+        originKind: 'manual',
+        clauseText: wholeClean,
+        sourceSpanIds: [...params.segmentSourceSpanIds],
+        anchors: [],
+      },
+    ];
+  }
+
+  const unmatchedAutoSlots = Math.max(0, params.autoClauses.length - usedAutoIndices.size);
+  let assignedRewriteSlots = 0;
+  let manualAddedCounter = 0;
+
+  const result: ClauseProvenance[] = [];
+  candidateParts.forEach((part, partIdx) => {
+    const verbatim = matchedAutoByPartIndex.get(partIdx);
+    if (verbatim) {
+      result.push({
+        ...verbatim,
+        sourceSpanIds: [...verbatim.sourceSpanIds],
+        anchors: verbatim.anchors.map((a) => ({ ...a })),
+      });
+      return;
+    }
+
+    const cleanPart = part.replace(/^，+/, '').replace(/[。；;]+$/g, '').trim() || part.trim();
+    if (params.segmentSourceSpanIds.length > 0 && assignedRewriteSlots < unmatchedAutoSlots) {
+      assignedRewriteSlots += 1;
+      const slotSuffix = assignedRewriteSlots === 1 ? 'primary' : `rewrite${assignedRewriteSlots}`;
+      result.push({
+        clauseId: `cl:manual:${params.role}:${slotSuffix}:${params.spanSignature}`,
+        originKind: 'manual',
+        clauseText: cleanPart,
+        sourceSpanIds: [...params.segmentSourceSpanIds],
+        anchors: [],
+      });
+      return;
+    }
+
+    manualAddedCounter += 1;
+    result.push({
+      clauseId: `cl:manual:${params.role}:added${manualAddedCounter}:${params.spanSignature}`,
+      originKind: 'manual',
+      clauseText: cleanPart,
+      sourceSpanIds: [],
+      anchors: [],
+    });
+  });
+
+  return result;
+}
+
+export function reconcileFlagshipSelections(
+  selectedIds: ReadonlyArray<string>,
+  previousSigById: Readonly<Record<string, string>>,
+  currentProjects: ReadonlyArray<CanonicalProject>,
+): {
+  validProjectIds: string[];
+  invalidatedProjectIds: string[];
+} {
+  const currentSigById = new Map<string, string>();
+  for (const proj of currentProjects) {
+    const actualSpans = proj.allSourceSpanIds.filter((sid) => !isPlanSpanId(sid));
+    currentSigById.set(proj.projectId, computeSpanSignature(actualSpans));
+  }
+
+  const seen = new Set<string>();
+  const validProjectIds: string[] = [];
+  const invalidatedProjectIds: string[] = [];
+
+  for (const id of selectedIds) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+
+    const currentSig = currentSigById.get(id);
+    if (currentSig === undefined) {
+      invalidatedProjectIds.push(id);
+      continue;
+    }
+
+    if (
+      Object.prototype.hasOwnProperty.call(previousSigById, id) &&
+      previousSigById[id] !== undefined &&
+      previousSigById[id] !== currentSig
+    ) {
+      invalidatedProjectIds.push(id);
+      continue;
+    }
+
+    validProjectIds.push(id);
+  }
+
+  return { validProjectIds, invalidatedProjectIds };
+}
+
+export function computeOrphanedDraftReferences(params: {
+  accountScope: string;
+  yearKey: YearKey;
+  sessionEpoch: number;
+  activeSegments: ReadonlyArray<RevisionSegment>;
+  segmentOverrides: Record<string, PersistedSegmentOverrideRecord>;
+}): {
+  orphanedDrafts: OrphanedDraftReference[];
+  orphanedBySegmentId: Record<string, OrphanedDraftReference[]>;
+} {
+  const activeEntitySignatures = new Set<string>();
+  const spansBySegmentId = new Map<string, Set<SourceSpanId>>();
+
+  for (const seg of params.activeSegments) {
+    const role = seg.role ?? 'project';
+    if (normalizeOverrideLookupRole(role) !== 'project') {
+      continue;
+    }
+    const decodedFromSig = seg.spanSignature ? parseSpanSignature(seg.spanSignature) : [];
+    const fromProvenance = seg.provenance.map((p) => p.spanId).filter(Boolean);
+    const spanList = decodedFromSig.length > 0 ? decodedFromSig : fromProvenance;
+    const effectiveSig = seg.spanSignature || computeSpanSignature(spanList);
+    if (effectiveSig) {
+      activeEntitySignatures.add(effectiveSig);
+    }
+    spansBySegmentId.set(seg.segmentId, new Set(spanList));
+  }
+
+  const seenOrphanSignatures = new Set<string>();
+  const candidateRecords = Object.values(params.segmentOverrides)
+    .filter(
+      (rec) =>
+        Boolean(rec) &&
+        rec.accountScope === params.accountScope &&
+        rec.yearKey === params.yearKey &&
+        rec.sessionEpoch === params.sessionEpoch &&
+        normalizeOverrideLookupRole(rec.role) === 'project' &&
+        Boolean(rec.spanSignature) &&
+        !activeEntitySignatures.has(rec.spanSignature),
+    )
+    .sort(
+      (a, b) =>
+        b.updatedAtRevision - a.updatedAtRevision ||
+        (a.spanSignature < b.spanSignature ? -1 : a.spanSignature > b.spanSignature ? 1 : 0),
+    );
+
+  const orphanedDrafts: OrphanedDraftReference[] = [];
+  const orphanedBySegmentId: Record<string, OrphanedDraftReference[]> = {};
+
+  for (const rec of candidateRecords) {
+    if (seenOrphanSignatures.has(rec.spanSignature)) continue;
+    const anchorSpanIds =
+      rec.anchorSpanIds.length > 0
+        ? Array.from(new Set(rec.anchorSpanIds))
+        : parseSpanSignature(rec.spanSignature);
+    if (anchorSpanIds.length === 0) continue;
+
+    const intersectingSegmentIds: string[] = [];
+    for (const [segmentId, segSpans] of spansBySegmentId.entries()) {
+      if (anchorSpanIds.some((sid) => segSpans.has(sid))) {
+        intersectingSegmentIds.push(segmentId);
+      }
+    }
+
+    if (intersectingSegmentIds.length === 0) continue;
+
+    seenOrphanSignatures.add(rec.spanSignature);
+    const orphanRef: OrphanedDraftReference = {
+      id: `orphan::${rec.accountScope}::${rec.yearKey}::e${rec.sessionEpoch}::${rec.spanSignature}`,
+      spanSignature: rec.spanSignature,
+      anchorSpanIds,
+      originalProjectName: rec.originalProjectName,
+      months: Array.from(new Set(rec.months)).sort((a, b) => a - b),
+      customText: rec.customText,
+      createdAtRevision: rec.updatedAtRevision,
+    };
+    orphanedDrafts.push(orphanRef);
+    for (const segId of intersectingSegmentIds) {
+      if (!orphanedBySegmentId[segId]) {
+        orphanedBySegmentId[segId] = [];
+      }
+      orphanedBySegmentId[segId].push(orphanRef);
+    }
+  }
+
+  return { orphanedDrafts, orphanedBySegmentId };
+}
 
 // ============================================================================
 // 1. 数值与时间区间格式化工具
 // ============================================================================
 
-function roundWorkdays(days: number): number {
-  if (!Number.isFinite(days)) return 0;
-  return Math.round(days * 10) / 10;
-}
-
-function formatWorkdays(days: number): string {
-  const rounded = roundWorkdays(days);
-  if (Number.isInteger(rounded)) {
-    return String(rounded);
-  }
-  return rounded.toFixed(1).replace(/\.0$/, '');
+function formatWorkdays(days: number, centiDays?: number): string {
+  const resolved = resolveCentiDaysFromNumberOrCenti(
+    centiDays,
+    Number.isFinite(days) && days >= 0 ? days : 0,
+  );
+  return formatCentiDays(resolved ?? 0);
 }
 
 function formatMonthSpanLabel(months: number[]): string {
@@ -106,6 +641,13 @@ const SPACED_TRAILING_DAYS_RE =
 const CJK_TRAILING_DAYS_RE =
   /(?<=[\u4e00-\u9fff。；;，,）)】》)])(-[ \t]*\d{1,2}(?:\.\d+)?[ \t]*(?:天)?)(?=[ \t]*[；;。]?[ \t]*(?:$|\n))/gm;
 
+// 分支3：句末括号包裹的工时标记，如 "（4天）"、"(2.5天)"、"（3个工作日）"
+const PAREN_TRAILING_DAYS_RE =
+  /([ \t]*[（(][ \t]*\d{1,2}(?:\.\d+)?[ \t]*(?:个)?(?:天|工作日)[ \t]*[)）])(?=[ \t]*[；;。]?[ \t]*(?:$|\n))/gm;
+
+const LEADING_LIST_NUMBER_RE =
+  /^\s*(?:[（(]\s*\d{1,2}\s*[)）]|[①②③④⑤⑥⑦⑧⑨⑩]|\d{1,2}\s*[.、)）](?!\d))\s*/;
+
 /**
  * 所内正式考核表公文用语与标点规范化 Linter：
  * 1. "卡脖子" -> "关键核心技术"（遵循所内正式报告规范用语）
@@ -156,7 +698,11 @@ export function lintInstitutionalText(text: string): {
     return '';
   });
 
-  // 4. 剥离月报子项泄露的尾随 "- 3" / "-2.5" 工时后缀
+  // 4. 剥离月报子项泄露的尾随 "- 3" / "-2.5" / "（4天）" 工时后缀
+  current = current.replace(PAREN_TRAILING_DAYS_RE, (match) => {
+    pushFix(match.trim(), '', '清理月报遗留工时尾缀');
+    return '';
+  });
   current = current.replace(SPACED_TRAILING_DAYS_RE, (match) => {
     pushFix(match.trim(), '', '清理月报遗留工时尾缀');
     return '';
@@ -208,6 +754,20 @@ export function lintInstitutionalText(text: string): {
 // 3. 溯源徽章、指标拼装与标准书名号处理辅助函数
 // ============================================================================
 
+function parseRowFromCellRef(cellRef: string, fallbackRow: number): number {
+  const m = cellRef.match(/^[A-Z]+(\d+)$/i);
+  return m ? Number(m[1]) : fallbackRow;
+}
+
+function isPlanSpanId(spanId: SourceSpanId, sourceSpanIndex?: SourceSpanIndex): boolean {
+  const rec = sourceSpanIndex?.spansById[spanId];
+  if (rec) {
+    return rec.section === 'plan';
+  }
+  const tail = spanId.includes('#') ? spanId.slice(spanId.lastIndexOf('#') + 1) : spanId;
+  return /^plan(?:\.|\b|$)/i.test(tail);
+}
+
 function parseSpanMetadata(
   spanId: string,
   fallbackMonth: number,
@@ -216,31 +776,62 @@ function parseSpanMetadata(
   month: number;
   originalCategoryId: ITEICategoryId;
   cellRef: string;
+  cellRow: number;
+  itemIndex: number;
 } {
-  const monthMatch = spanId.match(/M(\d{1,2})\b/i);
+  const monthMatch = spanId.match(/^M(\d{1,2})(?=#|\b)/i);
   const month = monthMatch ? Number(monthMatch[1]) : fallbackMonth;
 
-  const catMatch = spanId.match(/cat([1-8])\b/i);
+  const tail = spanId.includes('#') ? spanId.slice(spanId.lastIndexOf('#') + 1) : spanId;
+
+  const catMatch = tail.match(/(?:^|\.)cat([1-8])(?=\.|\b|$)/i) ?? tail.match(/cat([1-8])\b/i);
   const originalCategoryId = catMatch
     ? (Number(catMatch[1]) as ITEICategoryId)
     : fallbackCategoryId;
 
-  const explicitCellMatch = spanId.match(/\b([A-C]\d{1,2})\b/);
+  const itemMatch = tail.match(/(?:^|\.)i(\d+)(?=\.|\b|$)/i);
+  const itemIndex = itemMatch ? Number(itemMatch[1]) : 0;
+
+  const explicitCellMatch = tail.match(/(?:^|\.)([A-C]\d{1,2})(?=\.|\b|$)/);
   if (explicitCellMatch) {
-    return { month, originalCategoryId, cellRef: explicitCellMatch[1] };
+    const cellRef = explicitCellMatch[1];
+    return {
+      month,
+      originalCategoryId,
+      cellRef,
+      cellRow: parseRowFromCellRef(cellRef, originalCategoryId + 2),
+      itemIndex,
+    };
   }
 
-  const isPlan = /\bplan\b/i.test(spanId);
+  const isPlan = /^plan(?:\.|\b|$)/i.test(tail);
   const rowNumber = isPlan ? originalCategoryId + 12 : originalCategoryId + 2;
   return {
     month,
     originalCategoryId,
     cellRef: `B${rowNumber}`,
+    cellRow: rowNumber,
+    itemIndex,
   };
 }
 
-function buildProjectProvenance(project: CanonicalProject): ProvenanceBadge[] {
-  const badgesBySpan = new Map<string, ProvenanceBadge>();
+interface ResolvedProjectSpanItem {
+  spanId: SourceSpanId;
+  confirmedMonth: number;
+  cellRef: string;
+  cellRow: number;
+  itemIndex: number;
+  originalCategoryId: ITEICategoryId;
+  rawStart: number;
+  rawEnd: number;
+  rawText: string;
+  cleanedItemText: string;
+}
+
+function resolveProjectActualSpanItems(
+  project: CanonicalProject,
+  sourceSpanIndex?: SourceSpanIndex,
+): ResolvedProjectSpanItem[] {
   const supersededTextBySpan = new Map<string, string>();
   for (const sm of project.supersededMilestones) {
     if (sm.sourceSpanId && sm.text) {
@@ -248,75 +839,156 @@ function buildProjectProvenance(project: CanonicalProject): ProvenanceBadge[] {
     }
   }
 
-  const cells = Object.values(project.monthlyMatrix).sort(
-    (a, b) => a.month - b.month,
+  const matrixSpanIds = Object.values(project.monthlyMatrix)
+    .sort((a, b) => a.month - b.month)
+    .flatMap((c) => c.sourceSpanIds);
+
+  const rawCandidateIds =
+    project.allSourceSpanIds.length > 0 ? project.allSourceSpanIds : matrixSpanIds;
+
+  const uniqueActualIds = Array.from(
+    new Set(
+      rawCandidateIds.filter(
+        (sid) => Boolean(sid && sid.length > 0) && !isPlanSpanId(sid, sourceSpanIndex),
+      ),
+    ),
   );
 
-  for (const cell of cells) {
-    if (!cell.active && cell.sourceSpanIds.length === 0 && !cell.summaryText) {
-      continue;
-    }
-    const baseCat = cell.originalCategoryId ?? project.categoryId;
-    const rawQuote = lintInstitutionalText(cell.summaryText || project.finalMilestoneSummary).text;
-
-    if (cell.sourceSpanIds.length === 0) {
-      const syntheticId = `M${String(cell.month).padStart(2, '0')}#actual.cat${baseCat}.i0`;
-      const meta = parseSpanMetadata(syntheticId, cell.month, baseCat);
-      badgesBySpan.set(syntheticId, {
-        spanId: syntheticId,
-        month: meta.month,
-        cellRef: meta.cellRef,
-        originalCategoryId: meta.originalCategoryId,
-        quote: rawQuote,
-      });
-      continue;
-    }
-
-    const splitClauses = cell.summaryText
+  // Precompute fallback per-span text & synthetic non-overlapping offsets within monthly cells
+  const fallbackBySpanId = new Map<
+    SourceSpanId,
+    { text: string; rawStart: number; rawEnd: number; month: number; origCat?: ITEICategoryId }
+  >();
+  for (const cell of Object.values(project.monthlyMatrix).sort((a, b) => a.month - b.month)) {
+    const activeCellSpans = cell.sourceSpanIds.filter((sid) => !isPlanSpanId(sid, sourceSpanIndex));
+    if (activeCellSpans.length === 0) continue;
+    const newlineParts = cell.summaryText
       .split(/\n+/)
       .map((s) => s.trim())
       .filter(Boolean);
+    const semiParts = cell.summaryText
+      .split(/[；;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const matchedParts =
+      newlineParts.length === activeCellSpans.length
+        ? newlineParts
+        : semiParts.length === activeCellSpans.length
+          ? semiParts
+          : null;
 
-    cell.sourceSpanIds.forEach((spanId, idx) => {
-      const meta = parseSpanMetadata(spanId, cell.month, baseCat);
-      const specificQuote =
-        supersededTextBySpan.get(spanId) ??
-        (splitClauses.length === cell.sourceSpanIds.length
-          ? splitClauses[idx]
-          : cell.summaryText) ??
+    let runningOffset = 0;
+    activeCellSpans.forEach((sid, idx) => {
+      const partText =
+        supersededTextBySpan.get(sid) ??
+        (matchedParts ? matchedParts[idx] : cell.summaryText) ??
         project.finalMilestoneSummary;
-      badgesBySpan.set(spanId, {
-        spanId,
-        month: meta.month,
-        cellRef: meta.cellRef,
-        originalCategoryId: meta.originalCategoryId,
-        quote: lintInstitutionalText(specificQuote).text,
+      const start = runningOffset;
+      const end = start + partText.length;
+      runningOffset = end + 1;
+      fallbackBySpanId.set(sid, {
+        text: partText,
+        rawStart: start,
+        rawEnd: end,
+        month: cell.month,
+        origCat: cell.originalCategoryBySpanId?.[sid] ?? cell.originalCategoryId,
       });
     });
   }
 
-  for (const spanId of project.allSourceSpanIds) {
-    if (!badgesBySpan.has(spanId)) {
-      const fallbackMonth = project.activeMonths[0] ?? 1;
-      const meta = parseSpanMetadata(spanId, fallbackMonth, project.categoryId);
-      const cellQuote = project.monthlyMatrix[meta.month]?.summaryText;
-      const quote =
-        supersededTextBySpan.get(spanId) ??
-        cellQuote ??
-        project.finalMilestoneSummary;
-      badgesBySpan.set(spanId, {
+  const items: ResolvedProjectSpanItem[] = [];
+  for (const spanId of uniqueActualIds) {
+    const indexed = sourceSpanIndex?.spansById[spanId];
+    if (indexed) {
+      if (indexed.section === 'plan') continue;
+      items.push({
         spanId,
-        month: meta.month,
-        cellRef: meta.cellRef,
-        originalCategoryId: meta.originalCategoryId,
-        quote: lintInstitutionalText(quote).text,
+        confirmedMonth: indexed.confirmedMonth,
+        cellRef: indexed.cellRef,
+        cellRow: parseRowFromCellRef(indexed.cellRef, indexed.originalCategoryId + 2),
+        itemIndex: indexed.itemIndex,
+        originalCategoryId: indexed.originalCategoryId,
+        rawStart: indexed.rawStart,
+        rawEnd: indexed.rawEnd,
+        rawText: indexed.rawText,
+        cleanedItemText: indexed.cleanedText || indexed.rawText,
       });
+      continue;
     }
+
+    const fb = fallbackBySpanId.get(spanId);
+    const fallbackMonth = fb?.month ?? project.activeMonths[0] ?? 1;
+    const fallbackCat = fb?.origCat ?? project.categoryId;
+    const meta = parseSpanMetadata(spanId, fallbackMonth, fallbackCat);
+    const fallbackText =
+      fb?.text ??
+      supersededTextBySpan.get(spanId) ??
+      project.monthlyMatrix[meta.month]?.summaryText ??
+      project.finalMilestoneSummary;
+    const start = fb?.rawStart ?? 0;
+    const end = fb?.rawEnd ?? fallbackText.length;
+    items.push({
+      spanId,
+      confirmedMonth: meta.month,
+      cellRef: meta.cellRef,
+      cellRow: meta.cellRow,
+      itemIndex: meta.itemIndex,
+      originalCategoryId: meta.originalCategoryId,
+      rawStart: start,
+      rawEnd: end,
+      rawText: fallbackText,
+      cleanedItemText: fallbackText,
+    });
   }
 
-  return Array.from(badgesBySpan.values()).sort(
-    (a, b) => a.month - b.month || a.spanId.localeCompare(b.spanId),
+  if (items.length === 0) {
+    const fallbackMonth = project.activeMonths[0] ?? 1;
+    const syntheticId = `M${String(fallbackMonth).padStart(2, '0')}#actual.cat${project.categoryId}.i0`;
+    const meta = parseSpanMetadata(syntheticId, fallbackMonth, project.categoryId);
+    const fallbackText =
+      project.finalMilestoneSummary.trim() ||
+      `完成${project.canonicalName}年度既定工作任务`;
+    items.push({
+      spanId: syntheticId,
+      confirmedMonth: meta.month,
+      cellRef: meta.cellRef,
+      cellRow: meta.cellRow,
+      itemIndex: meta.itemIndex,
+      originalCategoryId: meta.originalCategoryId,
+      rawStart: 0,
+      rawEnd: fallbackText.length,
+      rawText: fallbackText,
+      cleanedItemText: fallbackText,
+    });
+  }
+
+  items.sort(
+    (a, b) =>
+      a.confirmedMonth - b.confirmedMonth ||
+      a.cellRow - b.cellRow ||
+      a.itemIndex - b.itemIndex ||
+      (a.spanId < b.spanId ? -1 : a.spanId > b.spanId ? 1 : 0),
   );
+
+  return items;
+}
+
+function buildProjectProvenance(
+  project: CanonicalProject,
+  sourceSpanIndex?: SourceSpanIndex,
+): ProvenanceBadge[] {
+  const resolvedItems = resolveProjectActualSpanItems(project, sourceSpanIndex);
+  return resolvedItems.map((item) => ({
+    spanId: item.spanId,
+    month: item.confirmedMonth,
+    cellRef: item.cellRef,
+    originalCategoryId: item.originalCategoryId,
+    quote: item.cleanedItemText || item.rawText,
+  }));
+}
+
+function stripLeadingListNumber(text: string): string {
+  return text.replace(LEADING_LIST_NUMBER_RE, '').trim();
 }
 
 function stripRedundantLeadingName(
@@ -324,18 +996,31 @@ function stripRedundantLeadingName(
   project: CanonicalProject,
 ): string {
   let out = text.trim();
-  const candidates = [
-    project.canonicalName,
-    project.shortCode,
-    ...project.aliases,
-  ].filter((x): x is string => Boolean(x && x.trim()));
+  const candidates = Array.from(
+    new Set(
+      [project.canonicalName, project.shortCode, ...project.aliases]
+        .filter((x): x is string => Boolean(x && x.trim()))
+        .map((x) => x.trim()),
+    ),
+  ).sort((a, b) => b.length - a.length);
 
   for (const name of candidates) {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const prefixRe = new RegExp(`^(?:【${escaped}】|\\[${escaped}\\]|${escaped})[：:，,\\s]+`);
-    if (prefixRe.test(out)) {
-      out = out.replace(prefixRe, '').trim();
-      break;
+    const bracketRe = new RegExp(`^(?:【${escaped}】|\\[${escaped}\\])[：:，,\\s]*`);
+    if (bracketRe.test(out)) {
+      const remainder = out.replace(bracketRe, '').trim();
+      if (remainder.length > 0) {
+        out = remainder;
+        break;
+      }
+    }
+    const bareRe = new RegExp(`^${escaped}[：:，,\\s]+`);
+    if (bareRe.test(out)) {
+      const remainder = out.replace(bareRe, '').trim();
+      if (remainder.length > 0) {
+        out = remainder;
+        break;
+      }
     }
   }
   return out;
@@ -512,136 +1197,148 @@ function buildRawConcatFallbackText(project: CanonicalProject): string {
     .sort((a, b) => a.month - b.month);
 
   if (cells.length === 0) {
-    return ensureSentencePeriod(
-      lintInstitutionalText(project.finalMilestoneSummary).text,
-    );
+    return project.finalMilestoneSummary;
   }
 
-  const parts = cells.map((c) => {
-    const cleaned = lintInstitutionalText(c.summaryText).text.replace(/[。；;]+$/, '');
-    return `${c.month}月：${cleaned}`;
-  });
-
-  return ensureSentencePeriod(parts.join('；'));
+  return cells.map((c) => c.summaryText).join('；');
 }
 
-function buildSynthesizedProjectProse(project: CanonicalProject): {
+interface BuiltClauseDraft {
+  originKind: ClauseOriginKind;
+  clauseText: string;
+  bodyStart: number;
+  bodyEnd: number;
+  sourceSpanIds: SourceSpanId[];
+  anchors: ClauseSourceAnchor[];
+  lastMonth: number;
+}
+
+function finalizeClauseDrafts(
+  drafts: BuiltClauseDraft[],
+  role: SegmentRoleKind,
+  spanSignature: string,
+): ClauseProvenance[] {
+  return drafts.map((draft, idx) => {
+    const anchorToken = draft.anchors
+      .map((a) => `${a.spanId}@${a.rawStart}-${a.rawEnd}`)
+      .join('+');
+    return {
+      clauseId: `cl:${role}:${draft.originKind}:${idx}:${anchorToken || spanSignature || 'none'}`,
+      originKind: draft.originKind,
+      clauseText: draft.clauseText,
+      bodyStart: draft.bodyStart,
+      bodyEnd: draft.bodyEnd,
+      sourceSpanIds: [...draft.sourceSpanIds],
+      anchors: draft.anchors.map((a) => ({ ...a })),
+    };
+  });
+}
+
+function buildSynthesizedProjectProse(
+  project: CanonicalProject,
+  params: {
+    sourceSpanIndex?: SourceSpanIndex;
+    isScattered: boolean;
+    proseVerbosity: ProseVerbosityOption;
+    applyLint: (raw: string) => string;
+  },
+): {
+  role: SegmentRoleKind;
+  spanSignature: string;
   titlePrefix: string;
   insertedFinalText: string;
   conciseFinalText: string;
+  clauses: ClauseProvenance[];
+  actualSpanIds: SourceSpanId[];
 } {
-  const rawBase =
-    project.finalMilestoneSummary.trim() ||
-    Object.values(project.monthlyMatrix)
-      .sort((a, b) => b.month - a.month)[0]
-      ?.summaryText.trim() ||
-    `完成${project.canonicalName}年度既定工作任务`;
+  const { sourceSpanIndex } = params;
+  const role: SegmentRoleKind = 'project';
+  const resolvedItems = resolveProjectActualSpanItems(project, sourceSpanIndex);
+  const actualSpanIds = Array.from(new Set(resolvedItems.map((it) => it.spanId)));
+  const spanSignature = computeSpanSignature(actualSpanIds);
 
-  const strippedBase = stripRedundantLeadingName(rawBase, project);
-  const cleanBase = lintInstitutionalText(strippedBase).text.replace(/[。；;]+$/, '');
-
-  const missingMetrics = collectMissingMetricPhrases(cleanBase, [
-    ...project.latestStateMetrics,
-    ...project.accumulatedDeliverables,
-  ]);
-  const metricSuffix =
-    missingMetrics.length > 0 ? `，${missingMetrics.join('，')}` : '';
-
-  const firstClause = cleanBase.split(/[；。]/)[0]?.trim() || cleanBase;
-  const topMetric = missingMetrics[0] ? `（${missingMetrics[0]}）` : '';
-
-  switch (project.categoryId) {
-    case 1:
-    case 2: {
-      // 纵向项目执行/申报：【简称】 + "，完成...。"
-      const label = (project.shortCode || project.canonicalName).trim();
-      const titlePrefix = `【${label}】`;
-      let body = `${cleanBase}${metricSuffix}`;
-      if (!/(?:完成|推进|开展|提交|形成|取得|配合)/.test(body)) {
-        body = `完成${body}`;
-      } else if (!body.includes('完成') && project.categoryId === 1) {
-        body = `${body}，完成年度阶段任务`;
-      }
-      const insertedFinalText = `，${ensureSentencePeriod(body).replace(/^，+/, '')}`;
-
-      let conciseBody = `${firstClause}${topMetric}`;
-      if (!conciseBody.includes('完成') && project.categoryId === 1) {
-        conciseBody = `${conciseBody}，完成年度节点任务`;
-      }
-      let conciseFinalText = `，${ensureSentencePeriod(conciseBody).replace(/^，+/, '')}`;
-      if (conciseFinalText.length > insertedFinalText.length) {
-        conciseFinalText = insertedFinalText;
-      }
-      return { titlePrefix, insertedFinalText, conciseFinalText };
-    }
-
-    case 3:
-    case 4: {
-      // 横向项目执行/策划：[项目全称]： + 闭环交付表述
-      const titlePrefix = `[${project.canonicalName.trim()}]：`;
-      let body = `${cleanBase}${metricSuffix}`;
-      if (
-        project.categoryId === 3 &&
-        !/(?:交付|闭环|验收|结题|完成)/.test(body)
-      ) {
-        body = `${body}，按合同要求完成交付闭环`;
-      } else if (
-        project.categoryId === 3 &&
-        !/(?:交付|闭环)/.test(body)
-      ) {
-        body = `${body}，形成合同履约交付闭环`;
-      }
-      const insertedFinalText = ensureSentencePeriod(body);
-      let conciseFinalText = ensureSentencePeriod(`${firstClause}${topMetric}`);
-      if (conciseFinalText.length > insertedFinalText.length) {
-        conciseFinalText = insertedFinalText;
-      }
-      return { titlePrefix, insertedFinalText, conciseFinalText };
-    }
-
-    case 7: {
-      // 标准化工作：确保标准/白皮书名称包裹在《...》中
-      const bodyWithMetrics = `${cleanBase}${metricSuffix}`;
-      const wrapped = ensureCat7Guillemets(project, bodyWithMetrics);
-      const insertedFinalText = ensureSentencePeriod(wrapped.bodyText);
-      const conciseWrapped = ensureCat7Guillemets(
-        project,
-        `${firstClause}${topMetric}`,
-      );
-      let conciseFinalText = ensureSentencePeriod(conciseWrapped.bodyText);
-      if (conciseFinalText.length > insertedFinalText.length) {
-        conciseFinalText = insertedFinalText;
-      }
-      return {
-        titlePrefix: wrapped.titlePrefix,
-        insertedFinalText,
-        conciseFinalText,
-      };
-    }
-
-    case 5:
-    case 6:
-    case 8:
-    default: {
-      const body = `${cleanBase}${metricSuffix}`;
-      const normName = project.canonicalName.trim().replace(/[。；;，,：:\s]/g, '');
-      const normBody = body.trim().replace(/[。；;，,：:\s]/g, '');
-      const isEcho = normName.length > 0 && normBody === normName;
-      const titlePrefix = isEcho ? '' : `${project.canonicalName.trim()}：`;
-      const effectiveBody =
-        isEcho && !/^(?:完成|开展|推进|编制|整理|撰写|支撑|开发|合并)/.test(body.trim())
-          ? `完成${body.trim()}`
-          : body;
-      const insertedFinalText = ensureSentencePeriod(effectiveBody);
-      let conciseFinalText = ensureSentencePeriod(
-        isEcho ? effectiveBody : `${firstClause}${topMetric}`,
-      );
-      if (conciseFinalText.length > insertedFinalText.length) {
-        conciseFinalText = insertedFinalText;
-      }
-      return { titlePrefix, insertedFinalText, conciseFinalText };
-    }
+  // T09: 未合并项原样输出单段（不加编号、不加标题、不加月份、不改写标点或措辞）
+  const isMerged = resolvedItems.length > 1 || project.mergeTitle !== undefined;
+  if (!isMerged) {
+    const item = resolvedItems[0];
+    const bodyText = item ? (item.cleanedItemText || item.rawText) : project.canonicalName;
+    const drafts: BuiltClauseDraft[] = item
+      ? [
+          {
+            originKind: 'raw',
+            clauseText: bodyText,
+            bodyStart: 0,
+            bodyEnd: bodyText.length,
+            sourceSpanIds: [item.spanId],
+            anchors: [
+              {
+                spanId: item.spanId,
+                rawStart: item.rawStart,
+                rawEnd: item.rawEnd,
+              },
+            ],
+            lastMonth: item.confirmedMonth,
+          },
+        ]
+      : [];
+    return {
+      role,
+      spanSignature,
+      titlePrefix: '',
+      insertedFinalText: bodyText,
+      conciseFinalText: bodyText,
+      clauses: finalizeClauseDrafts(drafts, role, spanSignature),
+      actualSpanIds,
+    };
   }
+
+  // T09/T13: 人工合并项：严格按 (month, rowNumber, itemIndex, spanId) 顺序拼接
+  // - mergeTitle 非空时加 【${mergeTitle}】，并仅剥离成员从第 0 字符起精确匹配的 `${title}：` / `${title}:`
+  // - mergeTitle 为空时不加前缀，不剥离任何原文前缀
+  // - 仅剥离成员末尾边界标点 [;；。.，,]+$，完整保留内部标点与换行符
+  // - 成员之间以「；」连接，段末以「。」收尾；不跨月去重
+  const trimmedTitle = (project.mergeTitle ?? '').trim();
+  const titlePrefix = trimmedTitle ? `【${trimmedTitle}】` : '';
+  const drafts: BuiltClauseDraft[] = [];
+  const parts: string[] = [];
+  let cursor = 0;
+
+  for (const item of resolvedItems) {
+    const rawEntry = (item.cleanedItemText || item.rawText).trim();
+    const afterTitle = stripExactMergeTitlePrefix(rawEntry, trimmedTitle);
+    const strippedPart = afterTitle.replace(/[;；。.，,]+$/g, '').trim();
+    const partText = strippedPart || afterTitle || rawEntry;
+    const bodyStart = cursor;
+    const bodyEnd = bodyStart + partText.length;
+    parts.push(partText);
+    drafts.push({
+      originKind: 'raw',
+      clauseText: partText,
+      bodyStart,
+      bodyEnd,
+      sourceSpanIds: [item.spanId],
+      anchors: [
+        {
+          spanId: item.spanId,
+          rawStart: item.rawStart,
+          rawEnd: item.rawEnd,
+        },
+      ],
+      lastMonth: item.confirmedMonth,
+    });
+    cursor = bodyEnd + 1; // '；' separator length
+  }
+
+  const insertedFinalText = parts.length > 0 ? `${parts.join('；')}。` : '';
+  return {
+    role,
+    spanSignature,
+    titlePrefix,
+    insertedFinalText,
+    conciseFinalText: insertedFinalText,
+    clauses: finalizeClauseDrafts(drafts, role, spanSignature),
+    actualSpanIds,
+  };
 }
 
 function buildProjectRationale(
@@ -717,58 +1414,73 @@ function buildProjectRationale(
 // 5. 各章节合成子模块
 // ============================================================================
 
+type ThemeBucketId = 'long' | 'horiz' | 'support' | 'platform' | 'std';
+
+const THEME_BUCKET_ORDER_BY_FOCUS: Record<RoleFocusOption, readonly ThemeBucketId[]> = {
+  balanced: ['long', 'horiz', 'support', 'platform', 'std'],
+  research: ['long', 'horiz', 'std', 'platform', 'support'],
+  support_std: ['support', 'std', 'long', 'horiz', 'platform'],
+  platform_mgmt: ['platform', 'long', 'horiz', 'support', 'std'],
+};
+
+const CN_ORDINALS = ['一是', '二是', '三是'] as const;
+
 function synthesizeGoalsOverview(
   ledgerCore: Omit<CanonicalAnnualLedger, 'document'>,
   department: string,
   priorBaseline?: PriorDocxBaseline | null,
+  roleFocus: RoleFocusOption = 'balanced',
 ): string {
   const cats = ledgerCore.categories;
-  const clauses: string[] = [];
 
-  // 一是：纵向/横向科研攻关与项目交付
+  let researchBody: string;
   if (cats[1].reconciledDays > 0 || cats[2].reconciledDays > 0) {
     const extraHoriz =
       cats[3].reconciledDays > 0 ? '，兼顾横向技术咨询与研制合同按期履约' : '';
-    clauses.push(
-      `一是保障纵向科研课题关键节点推进、专家论证与阶段成果高质量交付${extraHoriz}`,
-    );
+    researchBody = `保障纵向科研课题关键节点推进、专家论证与阶段成果高质量交付${extraHoriz}`;
   } else if (cats[3].reconciledDays > 0 || cats[4].reconciledDays > 0) {
-    clauses.push('一是推进横向技术研发与咨询服务合同高质量履约交付');
+    researchBody = '推进横向技术研发与咨询服务合同高质量履约交付';
   } else {
-    clauses.push('一是围绕中心重点科研方向推进关键技术研究与任务攻关');
+    researchBody = '围绕中心重点科研方向推进关键技术研究与任务攻关';
   }
 
-  // 二是：政府支撑与标准研制
+  let supportStdBody: string;
   if (cats[5].reconciledDays > 0 && cats[7].reconciledDays > 0) {
-    clauses.push(
-      '二是以高质量调研报告、政策支撑材料与技术标准研制支撑上级部门及所内重点任务',
-    );
+    supportStdBody =
+      '以高质量调研报告、政策支撑材料与技术标准研制支撑上级部门及所内重点任务';
   } else if (cats[5].reconciledDays > 0) {
-    clauses.push(
-      '二是以高质量行业研究报告与专项支撑材料服务上级主管部门及所内重点工作',
-    );
+    supportStdBody =
+      '以高质量行业研究报告与专项支撑材料服务上级主管部门及所内重点工作';
   } else if (cats[7].reconciledDays > 0) {
-    clauses.push(
-      '二是扎实推进国家标准、团体标准及行业白皮书研制与配套支撑工作',
-    );
+    supportStdBody = '扎实推进国家标准、团体标准及行业白皮书研制与配套支撑工作';
   } else {
-    clauses.push('二是以规范化技术材料与专题研究成果支撑所内重点业务布局');
+    supportStdBody = '以规范化技术材料与专题研究成果支撑所内重点业务布局';
   }
 
-  // 三是：平台建设与数字化工具链
-  if (cats[6].reconciledDays > 0) {
-    clauses.push(
-      '三是以产业数据平台、专业评价软件与数字化科研工具链建设提升团队科研与情报工作的效率、质量与可复用性',
-    );
-  } else {
-    clauses.push(
-      '三是持续完善科研方法沉淀、跨项目协同保障与成果转化支撑体系',
-    );
-  }
+  const platformBody =
+    cats[6].reconciledDays > 0
+      ? '以产业数据平台、专业评价软件与数字化科研工具链建设提升团队科研与情报工作的效率、质量与可复用性'
+      : '持续完善科研方法沉淀、跨项目协同保障与成果转化支撑体系';
 
-  // 若提供了上年度基线，参考其主线焦点定位但严格适配本年度年份
-  let focusPhrase = '聚焦“科研攻关、行业支撑与平台工具链能力建设”开展工作';
-  if (priorBaseline?.annualGoalsOverview) {
+  const orderedBodies =
+    roleFocus === 'support_std'
+      ? [supportStdBody, researchBody, platformBody]
+      : roleFocus === 'platform_mgmt'
+        ? [platformBody, researchBody, supportStdBody]
+        : [researchBody, supportStdBody, platformBody];
+
+  const clauses = orderedBodies.map((body, idx) => `${CN_ORDINALS[idx]}${body}`);
+
+  let focusPhrase =
+    roleFocus === 'research'
+      ? '聚焦“关键核心技术攻关、项目高质量履约与科研成果沉淀”开展工作'
+      : roleFocus === 'support_std'
+        ? '聚焦“行业政策支撑、技术标准研制与专项研究服务”开展工作'
+        : roleFocus === 'platform_mgmt'
+          ? '聚焦“科研数字化平台建设、工具链研发迭代与公共支撑保障”开展工作'
+          : '聚焦“科研攻关、行业支撑与平台工具链能力建设”开展工作';
+
+  if (roleFocus === 'balanced' && priorBaseline?.annualGoalsOverview) {
     const focusMatch = priorBaseline.annualGoalsOverview.match(/聚焦“([^”]+)”/);
     if (focusMatch) {
       focusPhrase = `聚焦“${focusMatch[1]}”开展${ledgerCore.meta.year}年度工作`;
@@ -801,7 +1513,7 @@ function synthesizeCategoryGoals(
     }
 
     const catLedger = ledgerCore.categories[cid];
-    // 0 天空类别严格置空字符串 ""，绝不输出 "无"（对齐陈实2025年度考核表）
+    // 0 天空类别严格置空字符串 ""，绝不输出 "无"（对齐所内标准年度考核表）
     if (!catLedger || catLedger.reconciledDays <= 0) {
       result[cid] = '';
       continue;
@@ -877,40 +1589,57 @@ function synthesizeCategoryGoals(
 
 function synthesizeReportOverviewIntro(
   ledgerCore: Omit<CanonicalAnnualLedger, 'document'>,
+  roleFocus: RoleFocusOption = 'balanced',
 ): string {
   const cats = ledgerCore.categories;
-  const activeThemes: string[] = [];
-  if (cats[1].reconciledDays > 0 || cats[2].reconciledDays > 0) {
-    activeThemes.push('纵向科研项目攻关');
+  const byBucket = new Map<ThemeBucketId, string>();
+  if (
+    resolveCategoryReconciledCentiDays(cats[1]) > 0 ||
+    resolveCategoryReconciledCentiDays(cats[2]) > 0
+  ) {
+    byBucket.set('long', '纵向科研项目攻关');
   }
-  if (cats[3].reconciledDays > 0 || cats[4].reconciledDays > 0) {
-    activeThemes.push('横向技术咨询交付');
+  if (
+    resolveCategoryReconciledCentiDays(cats[3]) > 0 ||
+    resolveCategoryReconciledCentiDays(cats[4]) > 0
+  ) {
+    byBucket.set('horiz', '横向技术咨询交付');
   }
-  if (cats[5].reconciledDays > 0) {
-    activeThemes.push('行业政策与专项材料支撑');
+  if (resolveCategoryReconciledCentiDays(cats[5]) > 0) {
+    byBucket.set('support', '行业政策与专项材料支撑');
   }
-  if (cats[6].reconciledDays > 0) {
-    activeThemes.push('数字化平台与工具链建设');
+  if (resolveCategoryReconciledCentiDays(cats[6]) > 0) {
+    byBucket.set('platform', '数字化平台与工具链建设');
   }
-  if (cats[7].reconciledDays > 0) {
-    activeThemes.push('技术标准研制');
+  if (resolveCategoryReconciledCentiDays(cats[7]) > 0) {
+    byBucket.set('std', '技术标准研制');
   }
+
+  const bucketOrder = THEME_BUCKET_ORDER_BY_FOCUS[roleFocus];
+  const activeThemes = bucketOrder
+    .map((b) => byBucket.get(b))
+    .filter((x): x is string => Boolean(x));
+
   if (activeThemes.length === 0) {
     activeThemes.push('部门重点科研与综合业务支撑');
   }
 
   const mainline = activeThemes.slice(0, 4).join('、');
   const rangeLabel = formatCoveredMonthsRange(ledgerCore.coveredMonths);
-  const daysStr = formatWorkdays(ledgerCore.totalAnnualDays);
+  const daysStr = formatWorkdays(
+    ledgerCore.totalAnnualDays,
+    ledgerCore.totalAnnualCentiDays,
+  );
 
   return `${ledgerCore.meta.year}年，围绕${mainline}主线并行推进年度工作，${rangeLabel}累计工作量 ${daysStr} 天。`;
 }
 
 function synthesizeReportOverviewPillars(
   ledgerCore: Omit<CanonicalAnnualLedger, 'document'>,
+  roleFocus: RoleFocusOption = 'balanced',
 ): string {
   const cats = ledgerCore.categories;
-  const pillars: string[] = [];
+  const byBucket = new Map<ThemeBucketId, string>();
 
   const summarizeProjs = (projs: CanonicalProject[], limit = 3): string =>
     projs
@@ -918,44 +1647,63 @@ function synthesizeReportOverviewPillars(
       .map((p) => p.shortCode || p.canonicalName)
       .join('、');
 
-  if (cats[1].reconciledDays > 0 || cats[2].reconciledDays > 0) {
+  if (
+    resolveCategoryReconciledCentiDays(cats[1]) > 0 ||
+    resolveCategoryReconciledCentiDays(cats[2]) > 0
+  ) {
     const pList = [...cats[1].projects, ...cats[2].projects];
     const detail = pList.length > 0 ? `（${summarizeProjs(pList, 4)}）` : '';
-    pillars.push(`纵向科研任务的持续推进与阶段性节点交付${detail}`);
+    byBucket.set('long', `纵向科研任务的持续推进与阶段性节点交付${detail}`);
   }
 
-  if (cats[3].reconciledDays > 0 || cats[4].reconciledDays > 0) {
+  if (
+    resolveCategoryReconciledCentiDays(cats[3]) > 0 ||
+    resolveCategoryReconciledCentiDays(cats[4]) > 0
+  ) {
     const pList = [...cats[3].projects, ...cats[4].projects];
     const detail = pList.length > 0 ? `（${summarizeProjs(pList, 3)}）` : '';
-    pillars.push(`横向技术咨询与研究报告按期履约交付${detail}`);
+    byBucket.set('horiz', `横向技术咨询与研究报告按期履约交付${detail}`);
   }
 
-  if (cats[5].reconciledDays > 0) {
+  if (resolveCategoryReconciledCentiDays(cats[5]) > 0) {
     const detail =
       cats[5].projects.length > 0
         ? `（${summarizeProjs(cats[5].projects, 3)}）`
         : '';
-    pillars.push(`完成上级部门与所内行业调研及专项支撑材料编制${detail}`);
+    byBucket.set(
+      'support',
+      `完成上级部门与所内行业调研及专项支撑材料编制${detail}`,
+    );
   }
 
-  if (cats[6].reconciledDays > 0) {
+  if (resolveCategoryReconciledCentiDays(cats[6]) > 0) {
     const detail =
       cats[6].projects.length > 0
         ? `（${summarizeProjs(cats[6].projects, 5)}等）`
         : '';
-    pillars.push(`推进产业数据底座、专业评价软件研发迭代与平台安全运维${detail}`);
+    byBucket.set(
+      'platform',
+      `推进产业数据底座、专业评价软件研发迭代与平台安全运维${detail}`,
+    );
   }
 
-  if (cats[7].reconciledDays > 0) {
+  if (resolveCategoryReconciledCentiDays(cats[7]) > 0) {
     const detail =
       cats[7].projects.length > 0
         ? `（${summarizeProjs(cats[7].projects, 3)}）`
         : '';
-    pillars.push(`开展技术标准草案研制、答辩支撑与标准化辅助工具开发${detail}`);
+    byBucket.set(
+      'std',
+      `开展技术标准草案研制、答辩支撑与标准化辅助工具开发${detail}`,
+    );
   }
 
-  if (pillars.length === 0 && cats[8].reconciledDays > 0) {
-    pillars.push('完成部门日常科研管理、总结归档及领导交办的各项支撑任务');
+  const pillars = THEME_BUCKET_ORDER_BY_FOCUS[roleFocus]
+    .map((b) => byBucket.get(b))
+    .filter((x): x is string => Boolean(x));
+
+  if (pillars.length === 0 && resolveCategoryReconciledCentiDays(cats[8]) > 0) {
+    pillars.push('完成部门日常科研管理、总结归档及综合协调支撑任务');
   }
 
   if (pillars.length === 0) {
@@ -987,14 +1735,20 @@ function selectFlagshipSupportProjects(
 
 function synthesizeFlagshipSupport(
   ledgerCore: Omit<CanonicalAnnualLedger, 'document'>,
+  explicitSelectedProjects?: ReadonlyArray<CanonicalProject>,
 ): string {
-  const candidates = selectFlagshipSupportProjects(ledgerCore);
+  const candidates =
+    explicitSelectedProjects !== undefined
+      ? explicitSelectedProjects.filter((p) =>
+          p.categoryId === 5 || p.categoryId === 7 || p.categoryId === 8,
+        )
+      : selectFlagshipSupportProjects(ledgerCore);
 
   if (candidates.length === 0) {
     return '（1）支撑类：围绕部门主责业务方向，高质量完成专项调研、技术材料编制及综合业务支撑工作。';
   }
 
-  const clauses = candidates.slice(0, 3).map((p) => {
+  const clauses = candidates.slice(0, 4).map((p) => {
     const clean = stripRedundantLeadingName(p.finalMilestoneSummary, p).replace(
       /[。；;]+$/,
       '',
@@ -1014,17 +1768,30 @@ function synthesizeFlagshipSupport(
 
 function synthesizeFlagshipTech(
   ledgerCore: Omit<CanonicalAnnualLedger, 'document'>,
+  explicitSelectedProjects?: ReadonlyArray<CanonicalProject>,
 ): string {
-  const usedSupportIds = new Set(
-    selectFlagshipSupportProjects(ledgerCore).map((p) => p.projectId),
-  );
-  const rawPool = [
-    ...ledgerCore.categories[6].projects,
-    ...ledgerCore.categories[1].projects,
-    ...ledgerCore.categories[3].projects,
-  ].sort((a, b) => b.totalDays - a.totalDays);
-  const deduped = rawPool.filter((p) => !usedSupportIds.has(p.projectId));
-  const candidates = deduped.length > 0 ? deduped : rawPool;
+  let candidates: CanonicalProject[];
+  if (explicitSelectedProjects !== undefined) {
+    candidates = explicitSelectedProjects.filter(
+      (p) =>
+        p.categoryId === 1 ||
+        p.categoryId === 2 ||
+        p.categoryId === 3 ||
+        p.categoryId === 4 ||
+        p.categoryId === 6,
+    );
+  } else {
+    const usedSupportIds = new Set(
+      selectFlagshipSupportProjects(ledgerCore).map((p) => p.projectId),
+    );
+    const rawPool = [
+      ...ledgerCore.categories[6].projects,
+      ...ledgerCore.categories[1].projects,
+      ...ledgerCore.categories[3].projects,
+    ].sort((a, b) => b.totalDays - a.totalDays);
+    const deduped = rawPool.filter((p) => !usedSupportIds.has(p.projectId));
+    candidates = deduped.length > 0 ? deduped : rawPool;
+  }
 
   if (candidates.length === 0) {
     return '（2）技术类：持续推进科研数据分析方法与数字化辅助工具应用，夯实团队技术沉淀与交付效率。';
@@ -1045,42 +1812,55 @@ function synthesizeFlagshipTech(
   );
 }
 
+function resolveCategoryReconciledCentiDays(catLedger: CategoryLedger | undefined): CentiDays {
+  if (!catLedger) return 0;
+  return (
+    resolveCentiDaysFromNumberOrCenti(
+      catLedger.reconciledCentiDays,
+      catLedger.reconciledDays,
+    ) ?? 0
+  );
+}
+
 function synthesizeCategoryIntro(
   catLedger: CategoryLedger,
   ledgerCore: Omit<CanonicalAnnualLedger, 'document'>,
 ): string | undefined {
   const cid = catLedger.categoryId;
-  // 0 天类别严格返回 undefined，绝不输出 "无"
-  if (catLedger.reconciledDays <= 0) {
+  const catCenti = resolveCategoryReconciledCentiDays(catLedger);
+  // 0 天空类别严格返回 undefined，绝不输出 "无"
+  if (catCenti <= 0 && catLedger.projects.length === 0) {
     return undefined;
   }
 
   const projCount = catLedger.projects.length;
-  const daysStr = formatWorkdays(catLedger.reconciledDays);
+  const daysStr = formatCentiDays(catCenti);
+
+  // 仅有调整工时的分类如实说明未列明项目，不虚报事项数
+  if (projCount === 0) {
+    return `围绕${catLedger.categoryName}主责方向，本年度有效列明事项0项，账面核定未单列项目调整工时${daysStr}天。`;
+  }
 
   switch (cid) {
     case 1: {
-      const count = projCount || 1;
       const doneCount = catLedger.projects.filter(
         (p) => p.currentPhase === '验收交付',
       ).length;
-      const ongoingCount = Math.max(0, count - doneCount);
+      const ongoingCount = Math.max(0, projCount - doneCount);
       if (doneCount > 0 && ongoingCount > 0) {
-        return `参与执行纵向项目${count}项（其中推进结题/绩效评价验收${doneCount}项，持续推进课题研究攻关${ongoingCount}项），各项目均按计划完成年度执行任务。`;
+        return `围绕纵向科研课题攻关主责方向，参与执行纵向项目${projCount}项（其中推进结题/绩效评价验收${doneCount}项，持续推进课题研究攻关${ongoingCount}项，核定工时${daysStr}天），各项目均按计划完成年度执行任务。`;
       }
       if (doneCount > 0) {
-        return `参与执行纵向项目${count}项，均按节点推进结题验收与绩效评价，完成年度执行任务。`;
+        return `围绕纵向科研课题攻关主责方向，参与执行纵向项目${projCount}项（核定工时${daysStr}天），均按节点推进结题验收与绩效评价，完成年度执行任务。`;
       }
-      return `参与执行纵向项目${count}项，各课题均按计划推进技术研究并完成年度阶段执行任务。`;
+      return `围绕纵向科研课题攻关主责方向，参与执行纵向项目${projCount}项（核定工时${daysStr}天），各课题均按计划推进技术研究并完成年度阶段执行任务。`;
     }
     case 2:
-      return `参与纵向项目申报论证${projCount || 1}项，围绕指南技术方向完成需求梳理与申报材料编制。`;
+      return `围绕纵向科研项目立项主责方向，参与纵向项目申报论证${projCount}项（核定工时${daysStr}天），围绕指南技术方向完成需求梳理与申报材料编制。`;
     case 3: {
-      const count =
-        ledgerCore.meta.horizontalContractCount ?? (projCount || 1);
+      const count = ledgerCore.meta.horizontalContractCount ?? projCount;
       let revenueWan = ledgerCore.meta.horizontalRevenueWan;
       if (revenueWan === undefined) {
-        // 按归一化项目名称跨月去重，取各月到款/合同额最大值，避免同一横向合同跨月重复累加
         const dedupByProject = new Map<
           string,
           { contractAmountWan: number | null; receivedAmountWan: number | null }
@@ -1120,22 +1900,20 @@ function synthesizeCategoryIntro(
         if (sheetSum > 0) revenueWan = sheetSum;
       }
       if (revenueWan !== undefined && revenueWan > 0) {
-        return `参与执行横向项目${count}项，累计横向收入${formatWorkdays(revenueWan)}万元，按合同节点高质量完成研究与报告编制交付。`;
+        return `围绕横向技术服务主责方向，参与执行横向项目${count}项，累计横向收入${formatWorkdays(revenueWan)}万元（核定工时${daysStr}天），按合同节点高质量完成研究与报告编制交付。`;
       }
-      return `参与执行横向项目${count}项，按合同技术要求完成专题研究与报告交付任务。`;
+      return `围绕横向技术服务主责方向，参与执行横向项目${count}项（核定工时${daysStr}天），按合同技术要求完成专题研究与报告交付任务。`;
     }
     case 4:
-      return `推进横向项目策划${projCount || 1}项，围绕企业技术需求完成方案设计与合作对接。`;
+      return `围绕横向技术策划与需求拓展主责方向，推进横向项目策划${projCount}项（核定工时${daysStr}天），围绕企业技术需求完成方案设计与合作对接。`;
     case 5:
-      return `全年围绕上级主管部门及所内专项任务开展行业调研与材料支撑，累计推进重点支撑任务${projCount || 1}项（核定工时${daysStr}天）。`;
+      return `围绕上级主管部门及所内专项任务主责方向，累计推进重点支撑事项${projCount}项（核定工时${daysStr}天）。`;
     case 6:
-      return `围绕科研数字化系统研发与公共服务平台安全运行，全年统筹推进${projCount || 1}项专用软件研发迭代与平台运维任务（核定工时${daysStr}天）。`;
+      return `围绕科研数字化系统研发与公共服务平台安全运行主责方向，统筹推进软件研发迭代与平台运维事项${projCount}项（核定工时${daysStr}天）。`;
     case 7:
-      return projCount > 1
-        ? `全年参与${projCount}项技术标准研制、答辩支撑及标准化配套工具建设工作：`
-        : undefined;
+      return `围绕技术标准研制与标准化支撑主责方向，全年参与技术标准研制、答辩支撑及配套工具建设事项${projCount}项（核定工时${daysStr}天）。`;
     case 8:
-      return undefined;
+      return `围绕部门综合事务与日常科研协同方向，全年推进其他有效事项${projCount}项（核定工时${daysStr}天）。`;
     default:
       return undefined;
   }
@@ -1145,29 +1923,125 @@ function buildFallbackNonProjectSegment(
   catLedger: CategoryLedger,
 ): RevisionSegment {
   const cid = catLedger.categoryId;
-  const daysStr = formatWorkdays(catLedger.reconciledDays);
-  const text =
-    cid === 8
-      ? '完成部门日常综合管理及领导交办的各项工作。'
-      : `完成${catLedger.categoryName}相关日常科研配合与阶段性支撑工作（核定工时${daysStr}天）。`;
-  const concise =
-    cid === 8
-      ? '完成领导交办的各项工作。'
-      : `完成${catLedger.categoryName}阶段支撑工作。`;
+  const catCenti = resolveCategoryReconciledCentiDays(catLedger);
+  const daysStr = formatCentiDays(catCenti);
+  const spanSignature = `cat_adj:${cid}`;
+  const clauseCore = `本类别账面记录未列明具体项目的核定调整工时${daysStr}天，原月报未填报单列事项明细`;
+  const text = `${clauseCore}。`;
+  const concise = `未列明具体项目的核定调整工时${daysStr}天。`;
 
   return {
     segmentId: `seg-cat${cid}-general`,
     categoryId: cid,
+    role: 'category_adjustment',
+    spanSignature,
     titlePrefix: '',
     insertedFinalText: text,
     conciseFinalText: concise,
     rawConcatFallbackText: text,
     mode: 'accepted',
+    clauses: [
+      {
+        clauseId: `cl:category_adjustment:synthesized:0:${spanSignature}`,
+        originKind: 'synthesized',
+        clauseText: clauseCore,
+        sourceSpanIds: [],
+        anchors: [],
+      },
+    ],
     provenance: [],
     aliasesMerged: [],
     phaseBadge: '持续运维(全年)',
-    rationale: `归集${catLedger.fullLabel}未单列项目之核定工时（${daysStr}天），按所内考核表规范生成常规述职表述。`,
+    rationale: `如实记录${catLedger.fullLabel}未列明具体项目之核定调整工时（${daysStr}天），不伪造项目业绩，支持人工审改。`,
   };
+}
+
+const SELF_EVAL_TAG_CLAUSES: Record<SelfEvalTagOption, string> = {
+  duty_owner:
+    '恪守岗位主责主业，坚持关键科研与支撑任务闭环管理及节点按期交付，保持高度责任担当',
+  quality_secrecy:
+    '严格执行科研质量管理、安全保密与数据合规制度，确保研究过程记录完整与证据链可追溯',
+  cross_team:
+    '注重跨课题组、跨部门及外部合作单位高效协同沟通，主动支撑团队重点专项攻关',
+  deep_innovation:
+    '聚焦行业共性痛点持续开展研究方法创新、关键技术攻关与数字化工具沉淀，提升科研创新效能',
+};
+
+const EFFORT_TAG_CLAUSES: Record<SelfEvalTagOption, string> = {
+  duty_owner:
+    '进一步强化多线并行任务下的关键路径统筹与里程碑闭环管控，确保重点项目按期高质量履约',
+  quality_secrecy:
+    '持续压实科研质量、安全保密与数据治理规范要求，提升技术报告与系统平台的一次交付通过率',
+  cross_team:
+    '深化跨部门、跨单位需求协同与前期口径对齐机制，提升复杂专项任务的协同响应效率',
+  deep_innovation:
+    '围绕关键技术攻关与科研数字化方法创新持续深耕，推动高价值专利、标准与工程化平台成果转化',
+};
+
+function synthesizeSelfEvaluationWithTags(
+  baseText: string,
+  tags?: ReadonlyArray<SelfEvalTagOption>,
+): string {
+  const uniqueTags = Array.from(
+    new Set((tags ?? []).filter((t): t is SelfEvalTagOption => t in SELF_EVAL_TAG_CLAUSES)),
+  );
+  if (uniqueTags.length === 0) {
+    return baseText;
+  }
+  const tagSummary = uniqueTags.map((t) => SELF_EVAL_TAG_CLAUSES[t]).join('；');
+  const trimmedBase = baseText.trim().replace(/^本人在年度工作执行中/, '在具体业务实践中，');
+  return ensureSentencePeriod(`本人在年度工作执行中，${tagSummary}。${trimmedBase}`);
+}
+
+function synthesizeEffortDirectionsWithPresets(
+  baseText: string,
+  tags?: ReadonlyArray<SelfEvalTagOption>,
+  nextYearMotto?: NextYearMotto,
+): string {
+  const uniqueTags = Array.from(
+    new Set((tags ?? []).filter((t): t is SelfEvalTagOption => t in EFFORT_TAG_CLAUSES)),
+  );
+  let body = baseText.trim();
+  if (uniqueTags.length > 0) {
+    const extraClauses = uniqueTags.map((t) => EFFORT_TAG_CLAUSES[t]).join('；');
+    body = ensureSentencePeriod(`${extraClauses}。同时，${body}`);
+  }
+  if (nextYearMotto) {
+    return ensureSentencePeriod(`下一年度将围绕“${nextYearMotto}”工作方针，${body}`);
+  }
+  return body;
+}
+
+function hasExplicitDocFieldOverride(
+  docFieldOverrides: Record<string, string | undefined> | undefined,
+  key: string,
+): docFieldOverrides is Record<string, string | undefined> {
+  return Boolean(
+    docFieldOverrides &&
+      Object.prototype.hasOwnProperty.call(docFieldOverrides, key) &&
+      docFieldOverrides[key] !== undefined,
+  );
+}
+
+const appliedSynthesisOptionsByDoc = new WeakMap<
+  SynthesizedAssessmentDoc,
+  SynthesisDocumentOptions | undefined
+>();
+
+function deepFreezeSnapshot<T>(value: T): T {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      deepFreezeSnapshot(item);
+    }
+  } else {
+    for (const prop of Object.values(value as Record<string, unknown>)) {
+      deepFreezeSnapshot(prop);
+    }
+  }
+  return Object.freeze(value);
 }
 
 // ============================================================================
@@ -1178,90 +2052,18 @@ export function synthesizeAssessmentDocument(
   ledgerCore: Omit<CanonicalAnnualLedger, 'document'>,
   priorBaseline?: PriorDocxBaseline | null,
   llmPatch?: LlmSynthesisPatch | null,
+  options?: SynthesisDocumentOptions,
 ): SynthesizedAssessmentDoc {
   const allFixes: LinterFixRecord[] = [];
+  const docFieldOverrides = options?.docFieldOverrides;
+  const quickSelections = options?.quickSelections;
+  const roleFocus: RoleFocusOption = quickSelections?.roleFocus ?? 'balanced';
+  const proseVerbosity: ProseVerbosityOption =
+    quickSelections?.proseVerbosity ?? 'full_preserve';
 
-  const applyLint = (raw: string): string => {
-    const { text, fixes } = lintInstitutionalText(raw);
-    for (const f of fixes) {
-      const dup = allFixes.some(
-        (existing) =>
-          existing.original === f.original &&
-          existing.replacement === f.replacement &&
-          existing.reason === f.reason,
-      );
-      if (!dup) {
-        allFixes.push(f);
-      }
-    }
-    return text;
-  };
+  // T10: 禁用一切自动润色、敏感词改写或标点篡改；保持原文逐字输出
+  const applyLint = (raw: string): string => raw;
 
-  const coverYear = ledgerCore.meta.year;
-  const employeeName =
-    ledgerCore.meta.employeeName.trim() ||
-    priorBaseline?.employeeName?.trim() ||
-    '未命名';
-  const department =
-    ledgerCore.meta.department.trim() ||
-    priorBaseline?.department?.trim() ||
-    '传感与仪器中心';
-  const jobTitle =
-    ledgerCore.meta.jobTitle.trim() ||
-    priorBaseline?.jobTitle?.trim() ||
-    '工程师';
-
-  // （一）1. 全所和部门重点工作目标：meta override > llmPatch > synthesized
-  const rawGoalsOverview =
-    (ledgerCore.meta.annualGoalsOverviewOverride?.trim()
-      ? ledgerCore.meta.annualGoalsOverviewOverride.trim()
-      : undefined) ??
-    (llmPatch?.goalsOverview?.trim() ? llmPatch.goalsOverview.trim() : undefined) ??
-    synthesizeGoalsOverview(ledgerCore, department, priorBaseline);
-  const goalsOverview = applyLint(rawGoalsOverview);
-
-  // （一）2. 部门各项工作目标（1..7，0天类别置 ""，第8类固定 ""）
-  const rawCategoryGoals = synthesizeCategoryGoals(ledgerCore);
-  const categoryGoals = {} as Record<ITEICategoryId, string>;
-  for (const def of ITEI_CATEGORIES) {
-    categoryGoals[def.id] = rawCategoryGoals[def.id]
-      ? applyLint(rawCategoryGoals[def.id])
-      : '';
-  }
-
-  // （二）1. 总体概述
-  const rawReportOverviewIntro =
-    (llmPatch?.reportOverviewIntro?.trim()
-      ? llmPatch.reportOverviewIntro.trim()
-      : undefined) ?? synthesizeReportOverviewIntro(ledgerCore);
-  const reportOverviewIntro = applyLint(rawReportOverviewIntro);
-
-  const rawReportOverviewPillars =
-    (llmPatch?.reportOverviewPillars?.trim()
-      ? llmPatch.reportOverviewPillars.trim()
-      : undefined) ?? synthesizeReportOverviewPillars(ledgerCore);
-  const reportOverviewPillars = applyLint(rawReportOverviewPillars);
-
-  // （二）2. 标志性工作成果说明
-  let rawSupportFlagship =
-    (llmPatch?.flagshipSupportAchievements?.trim()
-      ? llmPatch.flagshipSupportAchievements.trim()
-      : undefined) ?? synthesizeFlagshipSupport(ledgerCore);
-  if (!rawSupportFlagship.startsWith('（1）支撑类')) {
-    rawSupportFlagship = `（1）支撑类：${rawSupportFlagship}`;
-  }
-  const flagshipSupportAchievements = applyLint(rawSupportFlagship);
-
-  let rawTechFlagship =
-    (llmPatch?.flagshipTechAchievements?.trim()
-      ? llmPatch.flagshipTechAchievements.trim()
-      : undefined) ?? synthesizeFlagshipTech(ledgerCore);
-  if (!rawTechFlagship.startsWith('（2）技术类')) {
-    rawTechFlagship = `（2）技术类：${rawTechFlagship}`;
-  }
-  const flagshipTechAchievements = applyLint(rawTechFlagship);
-
-  // （二）3. 工作执行情况（8大类别导语与项目级修订红线段）
   const allProjectsById = new Map<string, CanonicalProject>();
   for (const p of ledgerCore.projects) {
     allProjectsById.set(p.projectId, p);
@@ -1272,87 +2074,179 @@ export function synthesizeAssessmentDocument(
     }
   }
 
+  const explicitFlagshipProjects: CanonicalProject[] | undefined =
+    quickSelections?.flagshipProjectIds !== undefined
+      ? Array.from(new Set(quickSelections.flagshipProjectIds))
+          .map((id) => allProjectsById.get(id))
+          .filter((p): p is CanonicalProject => p !== undefined)
+      : undefined;
+
+  const coverYear = ledgerCore.meta.year;
+  // T04: 仅保留显式传入或首屏手填的姓名与部门，不回填模板/旧基线/默认部门与默认职称
+  const employeeName =
+    hasExplicitDocFieldOverride(docFieldOverrides, 'employeeName')
+      ? docFieldOverrides.employeeName!.trim()
+      : ledgerCore.meta.employeeName.trim();
+  const department =
+    hasExplicitDocFieldOverride(docFieldOverrides, 'department')
+      ? docFieldOverrides.department!.trim()
+      : ledgerCore.meta.department.trim();
+  const jobTitle =
+    hasExplicitDocFieldOverride(docFieldOverrides, 'jobTitle')
+      ? docFieldOverrides.jobTitle!.trim()
+      : (quickSelections?.jobTitleOverride?.trim() ?? ledgerCore.meta.jobTitle.trim());
+
+  // T10: 所有非执行章节严格留空（仅保留显式 docFieldOverrides），绝不生成预设模板文案或悬挂前缀
+  const goalsOverview = hasExplicitDocFieldOverride(docFieldOverrides, 'goalsOverview')
+    ? docFieldOverrides.goalsOverview!.trim()
+    : '';
+
+  const categoryGoals = {} as Record<ITEICategoryId, string>;
+  for (const def of ITEI_CATEGORIES) {
+    const goalKey = `categoryGoals:${def.id}`;
+    categoryGoals[def.id] =
+      def.includedInAnnualGoals && hasExplicitDocFieldOverride(docFieldOverrides, goalKey)
+        ? docFieldOverrides[goalKey]!.trim()
+        : '';
+  }
+
+  const reportOverviewIntro = hasExplicitDocFieldOverride(
+    docFieldOverrides,
+    'reportOverviewIntro',
+  )
+    ? docFieldOverrides.reportOverviewIntro!.trim()
+    : '';
+
+  const reportOverviewPillars = hasExplicitDocFieldOverride(
+    docFieldOverrides,
+    'reportOverviewPillars',
+  )
+    ? docFieldOverrides.reportOverviewPillars!.trim()
+    : '';
+
+  const flagshipSupportAchievements = hasExplicitDocFieldOverride(
+    docFieldOverrides,
+    'flagshipSupportAchievements',
+  )
+    ? docFieldOverrides.flagshipSupportAchievements!.trim()
+    : '';
+
+  const flagshipTechAchievements = hasExplicitDocFieldOverride(
+    docFieldOverrides,
+    'flagshipTechAchievements',
+  )
+    ? docFieldOverrides.flagshipTechAchievements!.trim()
+    : '';
+
+  // （二）3. 工作执行情况（8大类别导语与原样/人工合并段落）
   const categoryExecutionIntro: Partial<Record<ITEICategoryId, string>> = {};
   const categorySegments = {} as Record<ITEICategoryId, RevisionSegment[]>;
 
   for (const def of ITEI_CATEGORIES) {
     const cid = def.id;
     const catLedger = ledgerCore.categories[cid];
+    const introFieldKey = `categoryIntro:${cid}`;
+    const hasDocIntroOverride = hasExplicitDocFieldOverride(docFieldOverrides, introFieldKey);
 
-    if (!catLedger || catLedger.reconciledDays <= 0) {
-      // 0 天类别严格留空：intro = undefined, segments = []
+    const introOverrideRec = lookupExactSegmentOverride({
+      segmentOverrides: options?.segmentOverrides,
+      accountScope: options?.accountScope,
+      yearKey: options?.yearKey,
+      sessionEpoch: options?.sessionEpoch,
+      role: 'category_intro',
+      spanSignature: `cat_intro:${cid}`,
+      categoryId: cid,
+    });
+
+    if (hasDocIntroOverride) {
+      categoryExecutionIntro[cid] = docFieldOverrides[introFieldKey]!.trim();
+    } else if (introOverrideRec) {
+      categoryExecutionIntro[cid] = introOverrideRec.customText.trim();
+    }
+
+    // T10: 无实际条目时严格留空，不生成「未列明具体项目的核定调整工时」等占位段
+    if (!catLedger || catLedger.projects.length === 0) {
       categorySegments[cid] = [];
       continue;
     }
 
-    const intro = synthesizeCategoryIntro(catLedger, ledgerCore);
-    if (intro !== undefined) {
-      categoryExecutionIntro[cid] = applyLint(intro);
-    }
-
-    if (catLedger.projects.length === 0) {
-      const fallbackSeg = buildFallbackNonProjectSegment(catLedger);
-      fallbackSeg.insertedFinalText = applyLint(fallbackSeg.insertedFinalText);
-      fallbackSeg.conciseFinalText = applyLint(fallbackSeg.conciseFinalText);
-      fallbackSeg.rawConcatFallbackText = applyLint(
-        fallbackSeg.rawConcatFallbackText,
-      );
-      categorySegments[cid] = [fallbackSeg];
-      continue;
-    }
-
     categorySegments[cid] = catLedger.projects.map((project, idx) => {
-      const synthesizedProse = buildSynthesizedProjectProse(project);
-      const llmRewrite = llmPatch?.projectRewrites?.[project.projectId];
-
-      const rawDeletedEarly =
-        llmRewrite?.deletedEarlyText !== undefined
-          ? llmRewrite.deletedEarlyText
-          : buildDeletedEarlyText(project);
-      const deletedEarlyText = rawDeletedEarly
-        ? applyLint(rawDeletedEarly)
-        : undefined;
-
-      const insertedFinalText = applyLint(
-        llmRewrite?.insertedFinalText?.trim()
-          ? llmRewrite.insertedFinalText
-          : synthesizedProse.insertedFinalText,
-      );
-
-      const conciseFinalText = applyLint(
-        llmRewrite?.conciseFinalText?.trim()
-          ? llmRewrite.conciseFinalText
-          : synthesizedProse.conciseFinalText,
-      );
-
-      const rawConcatFallbackText = applyLint(
-        buildRawConcatFallbackText(project),
-      );
-
-      const provenance = buildProjectProvenance(project);
+      const synthesizedProse = buildSynthesizedProjectProse(project, {
+        sourceSpanIndex: ledgerCore.sourceSpanIndex,
+        isScattered: false,
+        proseVerbosity,
+        applyLint,
+      });
+      const insertedFinalText = synthesizedProse.insertedFinalText;
+      const conciseFinalText = synthesizedProse.conciseFinalText;
+      const rawConcatFallbackText = buildRawConcatFallbackText(project);
+      const autoClauses = synthesizedProse.clauses;
+      const provenance = buildProjectProvenance(project, ledgerCore.sourceSpanIndex);
       const aliasesMerged = Array.from(
         new Set(project.aliases.map((a) => a.trim()).filter(Boolean)),
       );
       const phaseBadge = buildPhaseBadge(project);
-      const rationale = applyLint(
-        buildProjectRationale(
-          project,
-          allProjectsById,
-          Boolean(deletedEarlyText),
-          llmRewrite?.rationale,
-        ),
-      );
+      const rationale = buildProjectRationale(project, allProjectsById, false);
+
+      const matchedOverride = lookupExactSegmentOverride({
+        segmentOverrides: options?.segmentOverrides,
+        accountScope: options?.accountScope,
+        yearKey: options?.yearKey,
+        sessionEpoch: options?.sessionEpoch,
+        role: synthesizedProse.role,
+        spanSignature: synthesizedProse.spanSignature,
+        categoryId: cid,
+      });
+
+      const projCenti =
+        resolveCentiDaysFromNumberOrCenti(project.totalCentiDays, project.totalDays) ?? 0;
+
+      if (matchedOverride) {
+        const hoursConflictWarning = detectHoursConflictWarning(
+          matchedOverride.customText,
+          projCenti,
+        );
+        const customClauses = buildCustomOverrideClauses({
+          customText: matchedOverride.customText,
+          autoClauses,
+          segmentSourceSpanIds: synthesizedProse.actualSpanIds,
+          role: synthesizedProse.role,
+          spanSignature: synthesizedProse.spanSignature,
+        });
+        return {
+          segmentId: `seg-cat${cid}-${idx + 1}-${project.projectId}`,
+          projectId: project.projectId,
+          categoryId: cid,
+          role: synthesizedProse.role,
+          spanSignature: synthesizedProse.spanSignature,
+          titlePrefix: synthesizedProse.titlePrefix,
+          insertedFinalText,
+          conciseFinalText,
+          rawConcatFallbackText,
+          mode: 'custom',
+          customText: matchedOverride.customText,
+          hasCustomOverride: true,
+          ...(hoursConflictWarning ? { hoursConflictWarning } : {}),
+          clauses: customClauses,
+          provenance,
+          aliasesMerged,
+          phaseBadge,
+          rationale,
+        };
+      }
 
       return {
         segmentId: `seg-cat${cid}-${idx + 1}-${project.projectId}`,
         projectId: project.projectId,
         categoryId: cid,
+        role: synthesizedProse.role,
+        spanSignature: synthesizedProse.spanSignature,
         titlePrefix: synthesizedProse.titlePrefix,
-        deletedEarlyText,
         insertedFinalText,
         conciseFinalText,
         rawConcatFallbackText,
-        mode: deletedEarlyText ? 'pending' : 'accepted',
+        mode: 'accepted',
+        clauses: autoClauses,
         provenance,
         aliasesMerged,
         phaseBadge,
@@ -1361,38 +2255,18 @@ export function synthesizeAssessmentDocument(
     });
   }
 
-  // （三）自我评价及努力方向 & （四）意见建议
-  const defaultSelfEval =
-    '本人在年度工作执行中注重质量、关键节点与证据可追溯性；在科研课题推进过程中，能够将可靠性分析、数据处理与工程实现相结合，形成可复用的研究方法与技术工具；在行业与政策支撑材料编制方面，能够快速把握业务需求、系统组织数据证据链并高效完成多轮迭代修改；在数字化平台与工具链建设方面，坚持以“业务可用、数据闭环”为导向推进系统研发与持续演进，有效促进团队知识沉淀与整体科研效率提升。';
+  // （三）自我评价及努力方向 & （四）意见建议 — T10 严格留空（仅显式覆写时输出）
+  const selfEvaluation = hasExplicitDocFieldOverride(docFieldOverrides, 'selfEvaluation')
+    ? docFieldOverrides.selfEvaluation!.trim()
+    : '';
+  const effortDirections = hasExplicitDocFieldOverride(docFieldOverrides, 'effortDirections')
+    ? docFieldOverrides.effortDirections!.trim()
+    : '';
+  const suggestions = hasExplicitDocFieldOverride(docFieldOverrides, 'suggestions')
+    ? docFieldOverrides.suggestions!.trim()
+    : '';
 
-  const defaultEffort =
-    '一是进一步提升科研成果的高水平发表与转化应用能力，强化高价值专利、学术论文与技术标准成果的系统布局；二是加强跨部门、跨单位需求对接与前期口径澄清，减少过程返工并提升成果一次交付通过率；三是推动已研发的产业数据系统与科研辅助工具从“可用原型”向“稳定工程化平台”演进，持续补齐自动化测试、权限审计、安全运维与数据治理能力；四是强化多线并行任务下的关键路径统筹，确保重点专项与平台建设资源投入最优。';
-
-  const defaultSuggestions =
-    '建议在部门及全所层面进一步推进产业数据底座、文档知识归档检索与AI科研辅助等共性基础能力平台化建设与规范共享，提升跨课题协同复用效率，降低科研人员重复性事务负担。';
-
-  const selfEvaluation = applyLint(
-    (ledgerCore.meta.selfEvaluationOverride?.trim() ||
-      llmPatch?.selfEvaluation?.trim() ||
-      priorBaseline?.selfEvaluationSample?.trim() ||
-      defaultSelfEval),
-  );
-
-  const effortDirections = applyLint(
-    (ledgerCore.meta.effortDirectionsOverride?.trim() ||
-      llmPatch?.effortDirections?.trim() ||
-      priorBaseline?.effortDirectionsSample?.trim() ||
-      defaultEffort),
-  );
-
-  const suggestions = applyLint(
-    (ledgerCore.meta.suggestionsOverride?.trim() ||
-      llmPatch?.suggestions?.trim() ||
-      priorBaseline?.suggestionsSample?.trim() ||
-      defaultSuggestions),
-  );
-
-  return {
+  const doc: SynthesizedAssessmentDoc = {
     coverYear,
     employeeName,
     department,
@@ -1410,34 +2284,256 @@ export function synthesizeAssessmentDocument(
     suggestions,
     lintFixesApplied: allFixes,
   };
+  appliedSynthesisOptionsByDoc.set(doc, options);
+  return doc;
+}
+
+export function buildFinalizedDocument(
+  ledger: CanonicalAnnualLedger,
+  options?: SynthesisDocumentOptions,
+): FinalizedDocument {
+  const needsFreshSynthesis = Boolean(
+    options &&
+      (options.quickSelections ||
+        options.docFieldOverrides ||
+        options.segmentOverrides ||
+        options.scatteredProjectIds) &&
+      appliedSynthesisOptionsByDoc.get(ledger.document) !== options,
+  );
+  const doc = needsFreshSynthesis
+    ? synthesizeAssessmentDocument(ledger, null, null, options)
+    : ledger.document;
+
+  const allProjectsById = new Map<string, CanonicalProject>();
+  for (const p of ledger.projects) {
+    allProjectsById.set(p.projectId, p);
+  }
+  for (const def of ITEI_CATEGORIES) {
+    for (const p of ledger.categories[def.id]?.projects ?? []) {
+      allProjectsById.set(p.projectId, p);
+    }
+  }
+
+  let resolvedFlagshipProjectIds: string[];
+  if (options?.quickSelections?.flagshipProjectIds !== undefined) {
+    resolvedFlagshipProjectIds = Array.from(
+      new Set(options.quickSelections.flagshipProjectIds),
+    ).filter((id) => allProjectsById.has(id));
+  } else {
+    const supportDefaults = selectFlagshipSupportProjects(ledger).map((p) => p.projectId);
+    const supportSet = new Set(supportDefaults);
+    const techPool = [
+      ...(ledger.categories[6]?.projects ?? []),
+      ...(ledger.categories[1]?.projects ?? []),
+      ...(ledger.categories[3]?.projects ?? []),
+    ]
+      .sort((a, b) => b.totalDays - a.totalDays)
+      .filter((p) => !supportSet.has(p.projectId))
+      .slice(0, 3)
+      .map((p) => p.projectId);
+    resolvedFlagshipProjectIds = Array.from(new Set([...supportDefaults, ...techPool]));
+  }
+
+  const categories = {} as Record<ITEICategoryId, FinalizedCategoryBlock>;
+  const orderedCategoryBlocks: FinalizedCategoryBlock[] = [];
+
+  for (const def of ITEI_CATEGORIES) {
+    const cid = def.id;
+    const catLedger = ledger.categories[cid];
+    const catReconciledCenti = resolveCategoryReconciledCentiDays(catLedger);
+    const nonProjectAdjCenti =
+      resolveCentiDaysFromNumberOrCenti(
+        catLedger?.nonProjectAdjustmentCentiDays,
+        catLedger?.nonProjectDaysAdjustment,
+      ) ?? 0;
+
+    const rawSegments = doc.categorySegments[cid] ?? [];
+    const finalizedSegments: FinalizedSegmentSnapshot[] = rawSegments.map((seg) => {
+      const proj = seg.projectId ? allProjectsById.get(seg.projectId) : undefined;
+      const role: SegmentRoleKind = seg.role ?? 'project';
+      const isCustomOverridden = Boolean(
+        seg.mode === 'custom' && (seg.hasCustomOverride || seg.customText !== undefined),
+      );
+      const resolvedBodyText = resolveActiveSegmentText(seg);
+      let renderedFullText = '';
+      if (resolvedBodyText.length > 0) {
+        const indexPrefix = seg.listIndexLabel ?? '';
+        const bodyWithTitle =
+          seg.titlePrefix && resolvedBodyText.startsWith(seg.titlePrefix)
+            ? resolvedBodyText
+            : `${seg.titlePrefix}${resolvedBodyText}`;
+        renderedFullText = `${indexPrefix}${bodyWithTitle}`;
+      }
+
+      const segReconciledCenti = proj
+        ? (resolveCentiDaysFromNumberOrCenti(proj.totalCentiDays, proj.totalDays) ?? 0)
+        : role === 'category_adjustment'
+          ? nonProjectAdjCenti || catReconciledCenti
+          : 0;
+
+      const activeMonths = proj
+        ? [...proj.activeMonths].sort((a, b) => a - b)
+        : Array.from(new Set(seg.provenance.map((p) => p.month))).sort((a, b) => a - b);
+
+      const decodedSigSpans =
+        seg.spanSignature && normalizeOverrideLookupRole(role) === 'project'
+          ? parseSpanSignature(seg.spanSignature)
+          : [];
+      const sourceSpanIds =
+        decodedSigSpans.length > 0
+          ? decodedSigSpans
+          : proj
+            ? proj.allSourceSpanIds.filter(
+                (sid) => !isPlanSpanId(sid, ledger.sourceSpanIndex),
+              )
+            : Array.from(new Set(seg.provenance.map((p) => p.spanId).filter(Boolean)));
+
+      const spanSignature =
+        seg.spanSignature ??
+        (role === 'category_adjustment'
+          ? `cat_adj:${cid}`
+          : role === 'category_intro'
+            ? `cat_intro:${cid}`
+            : computeSpanSignature(sourceSpanIds));
+
+      const clonedClauses: ClauseProvenance[] = (seg.clauses ?? []).map((cl) => ({
+        clauseId: cl.clauseId,
+        originKind: cl.originKind,
+        clauseText: cl.clauseText,
+        ...(cl.bodyStart !== undefined ? { bodyStart: cl.bodyStart } : {}),
+        ...(cl.bodyEnd !== undefined ? { bodyEnd: cl.bodyEnd } : {}),
+        sourceSpanIds: [...cl.sourceSpanIds],
+        anchors: cl.anchors.map((a) => ({
+          spanId: a.spanId,
+          rawStart: a.rawStart,
+          rawEnd: a.rawEnd,
+        })),
+      }));
+
+      return {
+        segmentId: seg.segmentId,
+        ...(seg.projectId ? { entityId: seg.projectId } : {}),
+        categoryId: cid,
+        role,
+        spanSignature,
+        ...(seg.listIndexLabel ? { listIndexLabel: seg.listIndexLabel } : {}),
+        titlePrefix: seg.titlePrefix,
+        resolvedBodyText,
+        renderedFullText,
+        isCustomOverridden,
+        ...(seg.hoursConflictWarning
+          ? { hoursConflictWarning: seg.hoursConflictWarning }
+          : {}),
+        reconciledCentiDays: segReconciledCenti,
+        activeMonths,
+        ...(proj ? { startPhase: proj.startPhase, currentPhase: proj.currentPhase } : {}),
+        clauses: clonedClauses,
+        sourceSpanIds,
+      };
+    });
+
+    const introText = doc.categoryExecutionIntro[cid];
+    const block: FinalizedCategoryBlock = {
+      categoryId: cid,
+      categoryName: catLedger?.categoryName ?? def.name,
+      fullLabel: catLedger?.fullLabel ?? def.fullLabel,
+      reconciledCentiDays: catReconciledCenti,
+      nonProjectAdjustmentCentiDays: nonProjectAdjCenti,
+      ...(catLedger?.sharePermille !== undefined
+        ? { sharePermille: catLedger.sharePermille }
+        : {}),
+      validItemCount: catLedger?.projects.length ?? 0,
+      ...(introText !== undefined ? { introText } : {}),
+      segments: finalizedSegments,
+    };
+
+    categories[cid] = block;
+    orderedCategoryBlocks.push(block);
+  }
+
+  const totalAnnualCentiDays =
+    resolveCentiDaysFromNumberOrCenti(
+      ledger.totalAnnualCentiDays,
+      ledger.totalAnnualDays,
+    ) ?? 0;
+
+  const yearKey: YearKey =
+    options?.yearKey ?? (`year:${ledger.meta.year}` as YearKey);
+
+  const snapshot: FinalizedDocument = {
+    documentRevision: options?.documentRevision ?? 1,
+    accountScope: options?.accountScope ?? 'default',
+    yearKey,
+    sessionEpoch: options?.sessionEpoch ?? 1,
+    sourceManifestHash: options?.sourceManifestHash ?? null,
+    coverYear: doc.coverYear,
+    employeeName: doc.employeeName,
+    department: doc.department,
+    jobTitle: doc.jobTitle,
+    coveredMonths: [...ledger.coveredMonths],
+    missingMonths: [...ledger.missingMonths],
+    totalAnnualCentiDays,
+    goalsOverview: doc.goalsOverview,
+    categoryGoals: { ...doc.categoryGoals },
+    reportOverviewIntro: doc.reportOverviewIntro,
+    reportOverviewPillars: doc.reportOverviewPillars,
+    flagshipProjectIds: resolvedFlagshipProjectIds,
+    flagshipSupportAchievements: doc.flagshipSupportAchievements,
+    flagshipTechAchievements: doc.flagshipTechAchievements,
+    categoryExecutionIntro: { ...doc.categoryExecutionIntro },
+    categories,
+    orderedCategoryBlocks,
+    selfEvaluation: doc.selfEvaluation,
+    effortDirections: doc.effortDirections,
+    suggestions: doc.suggestions,
+    nextYearMotto: options?.quickSelections?.nextYearMotto ?? '',
+  };
+
+  return deepFreezeSnapshot(snapshot);
 }
 
 export function assembleCanonicalLedger(
   ledgerCore: Omit<CanonicalAnnualLedger, 'document'>,
   priorBaseline?: PriorDocxBaseline | null,
   llmPatch?: LlmSynthesisPatch | null,
+  options?: SynthesisDocumentOptions,
 ): CanonicalAnnualLedger {
-  const categoryDaysSum = roundWorkdays(
-    ITEI_CATEGORIES.reduce(
-      (sum, def) => sum + (ledgerCore.categories[def.id]?.reconciledDays ?? 0),
-      0,
-    ),
-  );
+  const categoryCentiSum = ITEI_CATEGORIES.reduce((sum, def) => {
+    const cat = ledgerCore.categories[def.id];
+    if (!cat) return sum;
+    return (
+      sum +
+      (resolveCentiDaysFromNumberOrCenti(cat.reconciledCentiDays, cat.reconciledDays) ?? 0)
+    );
+  }, 0);
 
-  const normalizedTotalDays =
-    categoryDaysSum > 0
-      ? categoryDaysSum
-      : roundWorkdays(ledgerCore.totalAnnualDays);
+  const coreTotalCenti =
+    resolveCentiDaysFromNumberOrCenti(
+      ledgerCore.totalAnnualCentiDays,
+      Number.isFinite(ledgerCore.totalAnnualDays) && ledgerCore.totalAnnualDays >= 0
+        ? ledgerCore.totalAnnualDays
+        : 0,
+    ) ?? 0;
+
+  // 保持核定整数总工时与八类核定之和一致，绝不按一位小数二次取整重写
+  const preservedTotalCenti =
+    ledgerCore.totalAnnualCentiDays !== undefined
+      ? coreTotalCenti
+      : categoryCentiSum > 0
+        ? categoryCentiSum
+        : toCentiDays(Math.max(0, ledgerCore.totalAnnualDays || 0));
 
   const normalizedCore: Omit<CanonicalAnnualLedger, 'document'> = {
     ...ledgerCore,
-    totalAnnualDays: normalizedTotalDays,
+    totalAnnualCentiDays: preservedTotalCenti,
+    totalAnnualDays: centiDaysToDays(preservedTotalCenti),
   };
 
   const document = synthesizeAssessmentDocument(
     normalizedCore,
     priorBaseline,
     llmPatch,
+    options,
   );
 
   return {

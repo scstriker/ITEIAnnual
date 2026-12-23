@@ -1,12 +1,18 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { Window } from 'happy-dom';
 import JSZip from 'jszip';
 import { describe, expect, it } from 'vitest';
 import {
+  BUSINESS_RESERVED_WHITE_ZONE,
   ITEI_CATEGORIES,
+  NEXT_YEAR_MOTTOS,
+  SLIDE_HEIGHT_EMU,
+  SLIDE_WIDTH_EMU,
   type CanonicalAnnualLedger,
   type CanonicalProject,
   type CategoryLedger,
@@ -14,7 +20,17 @@ import {
   type ProjectPhase,
   type RevisionSegment,
 } from '../src/core/contract';
-import { exportAnnualPptx } from '../src/exporters/pptxExporter';
+import { buildSlideDeckFromDocument } from '../src/core/slideDeckModel';
+import { buildFinalizedDocument } from '../src/core/synthesize';
+import { exportAnnualPptx, exportPptxFromSlideDeck } from '../src/exporters/pptxExporter';
+
+const domWindow = new Window();
+const EMU_PER_IN = 914_400;
+
+function parseXml(xml: string) {
+  const parser = new domWindow.DOMParser();
+  return parser.parseFromString(xml, 'application/xml');
+}
 
 function makeProject(params: {
   projectId: string;
@@ -28,21 +44,24 @@ function makeProject(params: {
   activeMonths: number[];
   startPhase: ProjectPhase;
   currentPhase: ProjectPhase;
-  totalDays: number;
+  totalCentiDays: number;
   finalMilestoneSummary: string;
 }): CanonicalProject {
   const monthlyMatrix: CanonicalProject['monthlyMatrix'] = {};
-  const perMonthDays = Number((params.totalDays / Math.max(params.activeMonths.length, 1)).toFixed(1));
+  const count = Math.max(params.activeMonths.length, 1);
+  const baseCenti = Math.floor(params.totalCentiDays / count);
   params.activeMonths.forEach((m, idx) => {
     const phase = idx === 0 ? params.startPhase : params.currentPhase;
+    const allocatedCentiDays =
+      idx === count - 1
+        ? params.totalCentiDays - baseCenti * (count - 1)
+        : baseCenti;
     monthlyMatrix[m] = {
       month: m,
       active: true,
       phase,
-      allocatedDays:
-        idx === params.activeMonths.length - 1
-          ? Number((params.totalDays - perMonthDays * (params.activeMonths.length - 1)).toFixed(1))
-          : perMonthDays,
+      allocatedDays: allocatedCentiDays / 100,
+      allocatedCentiDays,
       summaryText: `${params.canonicalName} ${m}月阶段进展`,
       sourceSpanIds: [`M${String(m).padStart(2, '0')}#actual.cat${params.categoryId}.i0`],
       originalCategoryId: params.categoryId,
@@ -66,7 +85,8 @@ function makeProject(params: {
       phase: idx === 0 ? params.startPhase : params.currentPhase,
     })),
     hasPhaseRegression: false,
-    totalDays: params.totalDays,
+    totalDays: params.totalCentiDays / 100,
+    totalCentiDays: params.totalCentiDays,
     monthlyMatrix,
     latestStateMetrics: [],
     accumulatedDeliverables: [],
@@ -86,6 +106,7 @@ function makeSegment(
     segmentId: `seg-${proj.projectId}`,
     projectId: proj.projectId,
     categoryId: proj.categoryId,
+    role: 'project',
     titlePrefix: proj.shortCode ? `【${proj.shortCode}】` : `[${proj.canonicalName}]：`,
     deletedEarlyText: `${proj.canonicalName}早期阶段记录`,
     insertedFinalText: proj.finalMilestoneSummary,
@@ -112,25 +133,25 @@ function buildFixtureLedger(options?: {
   const cat1Projects: CanonicalProject[] = [
     makeProject({
       projectId: 'p-cat1-1',
-      canonicalName: '医用高频超声换能器阵列可靠性研究',
+      canonicalName: '高频超声换能器阵列可靠性研究',
       shortCode: '22超声',
       categoryId: 1,
       activeMonths: [1, 2, 3, 6, 9],
       startPhase: '原型研发',
       currentPhase: '验收交付',
-      totalDays: 16.5,
+      totalCentiDays: 1625, // 16.25天精确工时
       finalMilestoneSummary:
         '完成高频换能器声场均匀性对比试验与寿命加速验证报告，支撑课题综合绩效评价材料归档。',
     }),
     makeProject({
       projectId: 'p-cat1-2',
-      canonicalName: '医用X射线球管可靠性评估技术研究',
-      shortCode: '23球管可靠性',
+      canonicalName: '射线球管热载荷评估技术研究',
+      shortCode: '23球管',
       categoryId: 1,
       activeMonths: [3, 4, 7, 8, 10],
       startPhase: '调研设计',
       currentPhase: '测试验证',
-      totalDays: 12,
+      totalCentiDays: 1200,
       finalMilestoneSummary:
         '构建球管热载荷循环退化评估模型，完成3批次工况监测数据清洗与阶段技术报告编制。',
     }),
@@ -139,12 +160,12 @@ function buildFixtureLedger(options?: {
   const cat3Projects: CanonicalProject[] = [
     makeProject({
       projectId: 'p-cat3-1',
-      canonicalName: '工业流体传感器标定数据分析委托研发',
+      canonicalName: '工业流体传感器标定算法委托研发',
       categoryId: 3,
       activeMonths: [4, 5, 8],
       startPhase: '调研设计',
       currentPhase: '验收交付',
-      totalDays: 15,
+      totalCentiDays: 1500,
       finalMilestoneSummary:
         '围绕多温区动态标定补偿算法开展闭环验证，交付上位机批处理分析模块并通过委托方验收。',
     }),
@@ -153,43 +174,41 @@ function buildFixtureLedger(options?: {
   const cat5Projects: CanonicalProject[] = [
     makeProject({
       projectId: 'p-cat5-1',
-      canonicalName: '光子计数CT（PCCT）产业专题调研报告',
-      shortCode: 'PCCT专题',
+      canonicalName: '行业专题调研报告编制支撑',
+      shortCode: '专题支撑',
       categoryId: 5,
       activeMonths: [2, 5, 6],
       startPhase: '调研设计',
       currentPhase: '验收交付',
-      totalDays: 14,
+      totalCentiDays: 1400,
       finalMilestoneSummary:
-        '梳理国内外光子计数探测器核心供应链与注册准入态势，形成专项决策参考报告上报主管部门。',
+        '梳理国内外探测器核心供应链与注册准入态势，形成专项决策参考报告上报主管部门。',
     }),
   ];
 
-  // Category 6: 6 projects (> 4) to test multi-slide pagination (1/2, 2/2) + long text handling
+  // Category 6: 6 projects including a long summary (>200 chars) to verify dynamic continuation without truncation
   const cat6Projects: CanonicalProject[] = [
     makeProject({
       projectId: 'p-cat6-1',
-      canonicalName: '医疗器械产业数据系统（MDES）',
-      shortCode: 'MDES',
-      aliases: ['医疗装备数据调研', '行业数据调研', '注册数据调研'],
+      canonicalName: '产业数据系统建设与运维',
+      shortCode: '数据系统',
       categoryId: 6,
       observedCategories: [5, 6],
       activeMonths: [5, 6, 7, 8, 9, 10],
       startPhase: '调研设计',
       currentPhase: '持续运维',
-      totalDays: 28,
+      totalCentiDays: 2800,
       finalMilestoneSummary:
-        '贯通国内外注册审评、招采与细分产业链多维数据库，上线智能检索分析看板并支撑日常行业监测查询服务，累计纳管指标体系覆盖六大核心装备领域且实现月度自动化增量同步与质量稽核闭环。',
+        '贯通国内外注册审评、招采与细分产业链多维数据库，上线智能检索分析看板并支撑日常行业监测查询服务；累计纳管指标体系覆盖六大核心装备领域且实现月度自动化增量同步与质量稽核闭环；同步完成权限模型升级与检索性能压测，末尾完整核验标记END_FULL_TRACE。',
     }),
     makeProject({
       projectId: 'p-cat6-2',
       canonicalName: '专项管理系统原型底座',
       categoryId: 6,
-      childProjectIds: ['p-cat6-3', 'p-cat6-4'],
       activeMonths: [6, 7],
       startPhase: '立项论证',
       currentPhase: '原型研发',
-      totalDays: 11,
+      totalCentiDays: 1100,
       finalMilestoneSummary: '完成统一权限模型、表单工作流与多租户台账原型底座设计验证。',
     }),
     makeProject({
@@ -200,42 +219,39 @@ function buildFixtureLedger(options?: {
       activeMonths: [8, 9, 10],
       startPhase: '系统迭代',
       currentPhase: '持续运维',
-      totalDays: 14.5,
-      finalMilestoneSummary: '由专项原型裂变独立演进，实现课题里程碑跟踪、经费执行看板与在线材料归档。',
+      totalCentiDays: 1450,
+      finalMilestoneSummary: '实现课题里程碑跟踪、经费执行看板与在线材料归档。',
     }),
     makeProject({
       projectId: 'p-cat6-4',
-      canonicalName: '技术就绪度（TRL/MRL）综合评价软件',
-      shortCode: 'TRL评价系统',
+      canonicalName: '成熟度综合评价软件',
+      shortCode: '评价软件',
       parentProjectId: 'p-cat6-2',
       categoryId: 6,
       activeMonths: [8, 9, 10],
       startPhase: '系统迭代',
       currentPhase: '测试验证',
-      totalDays: 13,
+      totalCentiDays: 1300,
       finalMilestoneSummary: '统一技术与制造成熟度准则矩阵，支持专家在线打分、证据链核验与评估报告一键导出。',
     }),
     makeProject({
       projectId: 'p-cat6-5',
-      canonicalName: '行业研究报告协同平台（ITEIResearch）',
-      shortCode: 'ITEIResearch',
-      aliases: ['研究报告生成平台'],
+      canonicalName: '研究报告协同编纂平台',
       categoryId: 6,
       activeMonths: [3, 4, 7, 10],
       startPhase: '原型研发',
       currentPhase: '持续运维',
-      totalDays: 16,
-      finalMilestoneSummary: '构建结构化文献引证与多章节协同编纂流水线，显著缩短专题研究报告成稿周期。',
+      totalCentiDays: 1600,
+      finalMilestoneSummary: '构建结构化文献引证与多章节协同编纂流水线，缩短专题研究报告成稿周期。',
     }),
     makeProject({
       projectId: 'p-cat6-6',
-      canonicalName: '中心门户导航与语音纪要服务（ITEINav/Whisper）',
-      shortCode: 'ITEINav',
+      canonicalName: '内部工具门户与语音转写服务',
       categoryId: 6,
       activeMonths: [1, 4, 8, 9, 10],
       startPhase: '系统迭代',
       currentPhase: '持续运维',
-      totalDays: 15,
+      totalCentiDays: 1500,
       finalMilestoneSummary: '完成中心内部工具统一认证门户与多说话人会议语音转写归档服务稳定运维。',
     }),
   ];
@@ -243,59 +259,85 @@ function buildFixtureLedger(options?: {
   const cat7Projects: CanonicalProject[] = [
     makeProject({
       projectId: 'p-cat7-1',
-      canonicalName: 'MEMS流体黏度传感器测试方法国家标准预研',
+      canonicalName: '传感器测试方法国家标准预研',
       categoryId: 7,
       activeMonths: [2, 6, 9],
       startPhase: '立项论证',
       currentPhase: '调研设计',
-      totalDays: 10,
-      finalMilestoneSummary: '完成国内外标准体系复杂网络比对分析与试验验证草案初稿编制。',
+      totalCentiDays: 1000,
+      finalMilestoneSummary: '完成国内外标准体系比对分析与试验验证草案初稿编制。',
     }),
   ];
 
   const projectsByCat: Record<ITEICategoryId, CanonicalProject[]> = {
     1: cat1Projects,
-    2: [], // 0-day empty category -> MUST BE SKIPPED in slides 4..K
+    2: [], // 0-day empty category -> skipped
     3: cat3Projects,
-    4: [], // 0-day empty category -> MUST BE SKIPPED in slides 4..K
+    4: [], // 0-day empty category -> skipped
     5: cat5Projects,
     6: cat6Projects,
     7: cat7Projects,
-    8: [], // 0-day unless includePhantomOtherCategory is true
+    8: [],
   };
 
   const categories = {} as Record<ITEICategoryId, CategoryLedger>;
   const categorySegments = {} as Record<ITEICategoryId, RevisionSegment[]>;
   const categoryGoals = {} as Record<ITEICategoryId, string>;
 
-  let totalAnnualDays = 0;
+  let totalAnnualCentiDays = 0;
   for (const def of ITEI_CATEGORIES) {
     const projs = projectsByCat[def.id];
-    const projSum = projs.reduce((acc, p) => acc + p.totalDays, 0);
-    const nonProjAdj = def.id === 8 && options?.includePhantomOtherCategory ? 2 : 0;
-    const reconciledDays = Number((projSum + nonProjAdj).toFixed(1));
-    totalAnnualDays = Number((totalAnnualDays + reconciledDays).toFixed(1));
+    const projCentiSum = projs.reduce((acc, p) => acc + (p.totalCentiDays ?? 0), 0);
+    const nonProjAdjCenti = def.id === 8 && options?.includePhantomOtherCategory ? 200 : 0;
+    const reconciledCenti = projCentiSum + nonProjAdjCenti;
+    totalAnnualCentiDays += reconciledCenti;
 
     categories[def.id] = {
       categoryId: def.id,
       categoryName: def.name,
       fullLabel: def.fullLabel,
-      reportedDaysSum: reconciledDays,
-      itemizedDaysSum: projSum,
-      reconciledDays,
+      reportedDaysSum: reconciledCenti / 100,
+      itemizedDaysSum: projCentiSum / 100,
+      reconciledDays: reconciledCenti / 100,
+      reportedCentiDaysSum: reconciledCenti,
+      itemizedCentiDaysSum: projCentiSum,
+      reconciledCentiDays: reconciledCenti,
       projects: projs,
-      nonProjectDaysAdjustment: nonProjAdj,
+      nonProjectDaysAdjustment: nonProjAdjCenti / 100,
+      nonProjectAdjustmentCentiDays: nonProjAdjCenti,
     };
 
     categorySegments[def.id] = projs.map((p) => {
       if (p.projectId === 'p-cat7-1') {
         return makeSegment(p, {
           mode: 'custom',
-          customText: '定制修订定稿：完成MEMS流体传感器标准体系网络比对及预研草案编制。',
+          customText: '定制修订定稿：完成传感器标准体系比对及预研草案编制。',
+          hasCustomOverride: true,
         });
       }
       return makeSegment(p);
     });
+
+    if (def.id === 8 && options?.includePhantomOtherCategory) {
+      categorySegments[8] = [
+        {
+          segmentId: 'seg-cat8-adj',
+          categoryId: 8,
+          role: 'category_adjustment',
+          spanSignature: 'cat_adj:8',
+          titlePrefix: '',
+          insertedFinalText: '本类别核定未列明项目工时2天，按原表汇总保留。',
+          conciseFinalText: '未列明项目工时2天。',
+          rawConcatFallbackText: '未列明项目工时2天。',
+          mode: 'accepted',
+          provenance: [],
+          aliasesMerged: [],
+          phaseBadge: '',
+          rationale: '空文工时调整',
+        },
+      ];
+    }
+
     categoryGoals[def.id] = projs.length > 0 ? `推进${def.name}重点任务按期高质量交付。` : '';
   }
 
@@ -304,7 +346,7 @@ function buildFixtureLedger(options?: {
   return {
     meta: {
       year: 2026,
-      employeeName: '陈实',
+      employeeName: '林远航',
       department: '传感与仪器中心',
       jobTitle: '工程师',
       horizontalContractCount: 1,
@@ -312,48 +354,36 @@ function buildFixtureLedger(options?: {
     },
     coveredMonths: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     missingMonths: [11, 12],
-    totalAnnualDays,
+    totalAnnualDays: totalAnnualCentiDays / 100,
+    totalAnnualCentiDays,
     categories,
     projects: allProjects,
     arbitrations: [],
     anomalies: [],
-    ipRecords: [
-      {
-        month: 9,
-        title: '一种多温区传感器动态标定方法及系统',
-        venue: '国家发明专利',
-        rank: '第一发明人',
-      },
-    ],
+    ipRecords: [],
     projectSheetRecords: [],
     document: {
       coverYear: 2026,
-      employeeName: '陈实',
+      employeeName: '林远航',
       department: '传感与仪器中心',
       jobTitle: '工程师',
-      goalsOverview: '围绕研究所与传感与仪器中心年度战略重点，扎实推进科研攻关与数字化平台建设。',
+      goalsOverview: '围绕部门年度战略重点，扎实推进科研攻关与数字化平台建设。',
       categoryGoals,
-      reportOverviewIntro: `2026年1至10月累计核定投入工作量${totalAnnualDays}天，覆盖5大业务板块共11项重点归并任务。`,
-      reportOverviewPillars:
-        '全年重点完成：1）推进22超声与23球管可靠性两项纵向课题关键试验；2）高质量交付横向标定算法研发合同；3）报送PCCT产业专题支撑报告；4）构建MDES、TRL评价与ITEIResearch等平台软件矩阵。',
-      flagshipSupportAchievements:
-        '1）编制光子计数CT（PCCT）产业专题调研报告，深度支撑部委装备司行业态势研判；2）建设医疗器械产业数据系统（MDES），实现跨源注册与招采数据常态化汇聚监测。',
-      flagshipTechAchievements:
-        '1）突破高频超声换能器声场退化测试与X射线球管热循环可靠性建模方法；2）完成专项管理系统底座向传感器项目管理、TRL/MRL综合评价软件的模块化裂变落地，申请发明专利1项。',
+      reportOverviewIntro: `2026年1至10月累计核定投入工作量${(totalAnnualCentiDays / 100).toFixed(2)}天。`,
+      reportOverviewPillars: '全年重点完成：1）纵向课题试验验证；2）横向标定算法交付；3）专题支撑报告报送；4）平台软件矩阵运维。',
+      flagshipSupportAchievements: '1）完成行业专题调研报告；2）建设产业数据系统常态化监测能力。',
+      flagshipTechAchievements: '1）突破高频超声声场退化测试方法；2）完成评价软件工程化落地。',
       categoryExecutionIntro: {
-        1: '本年度承担纵向课题2项，按计划推进可靠性试验与模型验证。',
-        3: '本年度执行横向委托技术开发项目1项，合同经费38.5万元。',
-        5: '围绕高端医疗装备产业政策研判开展专项政府支撑1项。',
-        6: '持续建设并运维中心科研与行业数据软件平台矩阵共6项。',
-        7: '开展传感器领域国家标准预研1项。',
+        1: '本年度承担纵向课题2项。',
+        3: '本年度执行横向委托项目1项。',
+        5: '开展专项政府支撑1项。',
+        6: '持续建设并运维平台软件矩阵共6项。',
+        7: '开展国家标准预研1项。',
       },
       categorySegments,
-      selfEvaluation:
-        '全年工作态度严谨务实，能够将传感器可靠性科研攻关与行业数据软件平台工程化落地紧密结合，具备较强的跨领域系统架构与快速交付能力。',
-      effortDirections:
-        '1）深化医疗装备与传感器垂直领域高质量数据集治理；2）推动TRL/MRL评价工具与标准体系研究成果在重点专项中规模化应用。',
-      suggestions:
-        '建议进一步打通跨部门专题调研数据底座与共性软件组件库，减少重复建设并提升数据复用效能。',
+      selfEvaluation: '全年工作态度严谨务实，注重事实与证据闭环。',
+      effortDirections: '1）深化高质量数据集治理；2）推动标准成果规模化应用。',
+      suggestions: '建议进一步完善共性软件组件库。',
       lintFixesApplied: [],
     },
   };
@@ -383,168 +413,213 @@ function listSlideXmlPaths(zip: JSZip): string[] {
     });
 }
 
-describe('AC-009: exportAnnualPptx (ITEI 16:9 Brand Presentation Exporter)', () => {
-  it('generates a valid 16:9 OOXML .pptx ZIP archive with embedded ITEI master backgrounds', async () => {
-    const ledger = buildFixtureLedger();
-    const bytes = await exportAnnualPptx(ledger);
+function rectsOverlapEmu(
+  a: { x: number; y: number; cx: number; cy: number },
+  b: { x: number; y: number; cx: number; cy: number },
+): boolean {
+  const tol = 2; // 2 EMU rounding tolerance
+  return (
+    a.x < b.x + b.cx - tol &&
+    a.x + a.cx > b.x + tol &&
+    a.y < b.y + b.cy - tol &&
+    a.y + a.cy > b.y + tol
+  );
+}
 
-    expect(bytes).toBeInstanceOf(Uint8Array);
-    expect(bytes.byteLength).toBeGreaterThan(150_000);
-    // PK\x03\x04 ZIP magic bytes
-    expect(Array.from(bytes.slice(0, 4))).toEqual([0x50, 0x4b, 0x03, 0x04]);
-
-    const zip = await JSZip.loadAsync(bytes);
-    expect(zip.file('[Content_Types].xml')).not.toBeNull();
-    expect(zip.file('ppt/presentation.xml')).not.toBeNull();
-
-    const presXml = await zip.file('ppt/presentation.xml')!.async('string');
-    // LAYOUT_WIDE 16:9 = 13.333 x 7.5 in = 12192000 x 6858000 EMU
-    expect(presXml).toContain('cx="12192000"');
-    expect(presXml).toContain('cy="6858000"');
-
-    // Active categories: Cat 1 (1 slide), Cat 3 (1 slide), Cat 5 (1 slide), Cat 6 (6 projs -> 2 slides), Cat 7 (1 slide) = 6 category slides
-    // Total expected slides = 3 (Cover, Overview, Flagship) + 6 + 3 (Matrix, SelfEval, Ending) = 12 slides
-    const slidePaths = listSlideXmlPaths(zip);
-    expect(slidePaths).toHaveLength(12);
-
-    // Embedded background media files exist and are non-empty binary images
-    const mediaPaths = Object.keys(zip.files).filter(
-      (k) => k.startsWith('ppt/media/') && !zip.files[k].dir,
-    );
-    expect(mediaPaths.length).toBeGreaterThanOrEqual(2);
-    for (const mp of mediaPaths) {
-      const mediaBytes = await zip.file(mp)!.async('uint8array');
-      expect(mediaBytes.byteLength).toBeGreaterThan(50_000);
-    }
-
-    // Cover, content, and ending slides reference background media via relationships or slideMaster
-    const slide1Rels = await zip.file('ppt/slides/_rels/slide1.xml.rels')!.async('string');
-    const slide2Rels = await zip.file('ppt/slides/_rels/slide2.xml.rels')!.async('string');
-    const slide12Rels = await zip.file('ppt/slides/_rels/slide12.xml.rels')!.async('string');
-    expect(slide1Rels).toContain('relationships/');
-    expect(slide2Rels).toContain('relationships/');
-    expect(slide12Rels).toContain('relationships/');
+describe('P01-P04: pptxExporter (SlideDeckCompiled isomorphic OOXML exporter)', () => {
+  it('contains zero Node-only imports or Buffer globals in src/exporters/pptxExporter.ts', () => {
+    const source = readFileSync(path.join(process.cwd(), 'src/exporters/pptxExporter.ts'), 'utf8');
+    expect(source).not.toMatch(/from\s+['"]node:/);
+    expect(source).not.toMatch(/from\s+['"](?:fs|path|child_process|crypto|stream|buffer|os)['"]/);
+    expect(source).not.toMatch(/\bBuffer\b/);
   });
 
-  it('synchronizes employee metadata, totalAnnualDays, category days, project names, and active RevisionSegment modes accurately', async () => {
+  it('compiles exact same slide count and content order as SlideDeckCompiled with zero charts and zero decorative images', async () => {
     const ledger = buildFixtureLedger();
-    const bytes = await exportAnnualPptx(ledger);
-    const zip = await JSZip.loadAsync(bytes);
-    const slidePaths = listSlideXmlPaths(zip);
-    const slideTexts = await Promise.all(
-      slidePaths.map(async (p) => extractXmlText(await zip.file(p)!.async('string'))),
-    );
-
-    // Slide 1: Cover Slide
-    expect(slideTexts[0]).toContain('2026年度工作总结述职报告');
-    expect(slideTexts[0]).toContain('机械工业仪器仪表综合技术经济研究所 · 传感与仪器中心');
-    expect(slideTexts[0]).toContain('陈实（工程师）');
-    expect(slideTexts[0]).toContain('2026年12月');
-
-    // Slide 2: Executive Overview & Workload Distribution
-    expect(slideTexts[1]).toContain(String(ledger.totalAnnualDays)); // 165
-    expect(slideTexts[1]).toContain('5大类');
-    expect(slideTexts[1]).toContain('11项');
-    expect(slideTexts[1]).toContain('年度总体概述与四大主线');
-    expect(slideTexts[1]).toContain('八大业务分类工时分布表');
-    for (const def of ITEI_CATEGORIES) {
-      expect(slideTexts[1]).toContain(def.fullLabel);
-      const catDays = ledger.categories[def.id].reconciledDays;
-      expect(slideTexts[1]).toContain(`${catDays}天`);
-    }
-
-    // Slide 3: Flagship Achievements
-    expect(slideTexts[2]).toContain('01');
-    expect(slideTexts[2]).toContain('支撑类标志性成果');
-    expect(slideTexts[2]).toContain('02');
-    expect(slideTexts[2]).toContain('技术类标志性成果');
-    expect(slideTexts[2]).toContain('PCCT');
-
-    // Slides 4..9: Active Category Execution Slides
-    const categorySlidesText = slideTexts.slice(3, 9).join('\n');
-    for (const proj of ledger.projects) {
-      expect(categorySlidesText).toContain(proj.canonicalName);
-      expect(categorySlidesText).toContain(`${proj.totalDays}天`);
-    }
-    // Custom RevisionSegment mode respected on p-cat7-1
-    expect(categorySlidesText).toContain('定制修订定稿：完成MEMS流体传感器标准体系网络比对及预研草案编制');
-
-    // Slide 10 (K+1): Cross-Month Project Lifecycle Matrix
-    expect(slideTexts[9]).toContain('M01');
-    expect(slideTexts[9]).toContain('M06');
-    expect(slideTexts[9]).toContain('M12');
-    expect(slideTexts[9]).toContain('医疗器械产业数据系统（MDES）');
-
-    // Slide 11 (K+2): Self-Evaluation & Next-Year Directions
-    expect(slideTexts[10]).toContain('自我评价');
-    expect(slideTexts[10]).toContain('努力方向与工作建议');
-    expect(slideTexts[10]).toContain('严谨务实');
-    expect(slideTexts[10]).toContain('数据复用效能');
-
-    // Slide 12 (K+3): Ending Slide
-    expect(slideTexts[11]).toContain('敬请各位领导专家批评指正');
-    expect(slideTexts[11]).toContain('传感与仪器中心 · 陈实');
-  });
-
-  it('skips 0-day categories, paginates >4 project categories as (1/2) & (2/2), forbids emojis, and keeps all shapes strictly inside 16:9 bounds', async () => {
-    const ledger = buildFixtureLedger();
-    const bytes = await exportAnnualPptx(ledger);
-    const zip = await JSZip.loadAsync(bytes);
-    const slidePaths = listSlideXmlPaths(zip);
-    const rawXmls = await Promise.all(slidePaths.map((p) => zip.file(p)!.async('string')));
-    const slideTexts = rawXmls.map(extractXmlText);
-
-    // Execution slides are index 3..8 (Slides 4..9)
-    const executionSlides = slideTexts.slice(3, 9);
-
-    // 0-day categories (2, 4, 8) must NEVER appear as execution slides
-    for (const text of executionSlides) {
-      expect(text).not.toContain('（2）纵向项目申报');
-      expect(text).not.toContain('（4）横向项目策划');
-      expect(text).not.toContain('（8）其他');
-    }
-
-    // Category 6 (6 projects) must paginate cleanly across 2 consecutive slides
-    expect(executionSlides[3]).toContain('（6）实验室和平台运维（1/2）');
-    expect(executionSlides[4]).toContain('（6）实验室和平台运维（2/2）');
-    // First 4 projects on (1/2), remaining 2 projects on (2/2)
-    expect(executionSlides[3]).toContain('医疗器械产业数据系统（MDES）');
-    expect(executionSlides[3]).toContain('技术就绪度（TRL/MRL）综合评价软件');
-    expect(executionSlides[3]).not.toContain('行业研究报告协同平台（ITEIResearch）');
-    expect(executionSlides[4]).toContain('行业研究报告协同平台（ITEIResearch）');
-    expect(executionSlides[4]).toContain('中心门户导航与语音纪要服务（ITEINav/Whisper）');
-
-    // Zero emojis across entire deck and strict 16:9 EMU bounding-box compliance
-    const MAX_X_EMU = 12_192_000;
-    const MAX_Y_EMU = 6_858_000;
-    const emojiRegex = /\p{Extended_Pictographic}/u;
-
-    rawXmls.forEach((xml, idx) => {
-      const text = slideTexts[idx];
-      expect(emojiRegex.test(text)).toBe(false);
-
-      // Every positioned shape/table transform <a:xfrm><a:off x=".." y=".."/><a:ext cx=".." cy=".."/></a:xfrm>
-      const xfrmMatches = Array.from(
-        xml.matchAll(/<a:xfrm[^>]*>\s*<a:off x="(-?\d+)" y="(-?\d+)"\/>\s*<a:ext cx="(\d+)" cy="(\d+)"\/>/g),
-      );
-      expect(xfrmMatches.length).toBeGreaterThan(0);
-      for (const m of xfrmMatches) {
-        const x = Number(m[1]);
-        const y = Number(m[2]);
-        const cx = Number(m[3]);
-        const cy = Number(m[4]);
-        expect(x).toBeGreaterThanOrEqual(0);
-        expect(y).toBeGreaterThanOrEqual(0);
-        expect(x + cx).toBeLessThanOrEqual(MAX_X_EMU);
-        expect(y + cy).toBeLessThanOrEqual(MAX_Y_EMU);
-      }
+    const finalized = buildFinalizedDocument(ledger);
+    const deck = buildSlideDeckFromDocument(finalized, {
+      pptDensity: 'comprehensive',
+      nextYearMotto: NEXT_YEAR_MOTTOS[1],
+      optionsRevision: 2,
     });
 
-    // Also verify phantom-hours non-zero category (e.g. Cat 8 with 2 days, 0 projects) adds 1 slide safely
+    const bytesFromDeck = await exportPptxFromSlideDeck(deck);
+    const bytesFromLedger = await exportAnnualPptx(ledger, {
+      pptDensity: 'comprehensive',
+      nextYearMotto: NEXT_YEAR_MOTTOS[1],
+      optionsRevision: 2,
+    });
+
+    expect(bytesFromDeck).toBeInstanceOf(Uint8Array);
+    expect(Array.from(bytesFromDeck.slice(0, 4))).toEqual([0x50, 0x4b, 0x03, 0x04]);
+
+    const zipDeck = await JSZip.loadAsync(bytesFromDeck);
+    const zipLedger = await JSZip.loadAsync(bytesFromLedger);
+
+    const presXml = await zipDeck.file('ppt/presentation.xml')!.async('string');
+    expect(presXml).toContain(`cx="${SLIDE_WIDTH_EMU}"`);
+    expect(presXml).toContain(`cy="${SLIDE_HEIGHT_EMU}"`);
+
+    const slidePaths = listSlideXmlPaths(zipDeck);
+    const ledgerSlidePaths = listSlideXmlPaths(zipLedger);
+    expect(slidePaths).toHaveLength(deck.totalSlides);
+    expect(ledgerSlidePaths).toHaveLength(deck.totalSlides);
+
+    // Zero chart parts, chart content-types, or chart relationships anywhere in the PPTX package
+    // (Note: PptxGenJS initializes empty directory entries ppt/charts/ and ppt/charts/_rels/)
+    const allPaths = Object.keys(zipDeck.files);
+    const chartFiles = allPaths.filter((p) => !zipDeck.files[p].dir && p.startsWith('ppt/charts/'));
+    expect(chartFiles).toEqual([]);
+    const contentTypesXml = await zipDeck.file('[Content_Types].xml')!.async('string');
+    expect(contentTypesXml).not.toContain('chart+xml');
+    for (const relPath of allPaths.filter((p) => !zipDeck.files[p].dir && p.endsWith('.rels'))) {
+      const relXml = await zipDeck.file(relPath)!.async('string');
+      expect(relXml, `${relPath} must not contain chart relationship`).not.toContain(
+        'relationships/chart',
+      );
+    }
+
+    const slideTexts = await Promise.all(
+      slidePaths.map(async (p) => extractXmlText(await zipDeck.file(p)!.async('string'))),
+    );
+    const fullText = slideTexts.join('\n');
+
+    // B5 T11 Old-vs-New: project-level hours (16.25天) removed; exact 2-decimal category total (28.25) preserved
+    expect(fullText).toContain('28.25');
+    expect(fullText).not.toContain('28.3天');
+    expect(fullText).not.toContain('16.25天');
+
+    // Comprehensive density preserves end of long summary and custom edited text
+    expect(fullText).toContain('END_FULL_TRACE');
+    expect(fullText).toContain('定制修订定稿：完成传感器标准体系比对及预研草案编制');
+
+    // Motto placed verbatim on final summary slide (preserving ideographic spaces)
+    expect(slideTexts[slideTexts.length - 1]).toContain(NEXT_YEAR_MOTTOS[1]);
+
+    // Zero-day categories (2, 4, 8) must NOT produce business_detail slides
+    const businessIndices = deck.slides
+      .map((s, idx) => (s.pageType === 'business_detail' ? idx : -1))
+      .filter((i) => i >= 0);
+    expect(businessIndices.length).toBeGreaterThanOrEqual(5);
+    for (const bi of businessIndices) {
+      expect(slideTexts[bi]).not.toContain('（2）纵向项目申报');
+      expect(slideTexts[bi]).not.toContain('（4）横向项目策划');
+      expect(slideTexts[bi]).not.toContain('（8）其他');
+    }
+  });
+
+  it('P04 deep OOXML geometry: checks a:xfrm, p:graphicFrame/p:xfrm, sum(a:tr/@h), <=4.36in upper table, and pure white bottom-right zone on business_detail slides', async () => {
+    const ledger = buildFixtureLedger();
+    const finalized = buildFinalizedDocument(ledger);
+    const deck = buildSlideDeckFromDocument(finalized, { pptDensity: 'comprehensive' });
+    const bytes = await exportPptxFromSlideDeck(deck);
+    const zip = await JSZip.loadAsync(bytes);
+    const slidePaths = listSlideXmlPaths(zip);
+    expect(slidePaths).toHaveLength(deck.slides.length);
+
+    const reservedEmu = {
+      x: Math.round(BUSINESS_RESERVED_WHITE_ZONE.xIn * EMU_PER_IN),
+      y: Math.round(BUSINESS_RESERVED_WHITE_ZONE.yIn * EMU_PER_IN),
+      cx: Math.round(BUSINESS_RESERVED_WHITE_ZONE.wIn * EMU_PER_IN),
+      cy: Math.round(BUSINESS_RESERVED_WHITE_ZONE.hIn * EMU_PER_IN),
+    };
+    const upperTableMaxYEmu = Math.round(4.36 * EMU_PER_IN) + 2_000; // tiny EMU rounding allowance
+    const emojiRegex = /\p{Extended_Pictographic}/u;
+
+    for (let i = 0; i < slidePaths.length; i++) {
+      const xml = await zip.file(slidePaths[i])!.async('string');
+      const spec = deck.slides[i];
+      const text = extractXmlText(xml);
+      expect(emojiRegex.test(text), `slide ${i + 1} must not contain emojis`).toBe(false);
+
+      const doc = parseXml(xml);
+      expect(doc.getElementsByTagName('parsererror').length, `slide ${i + 1} XML parse`).toBe(0);
+
+      // 1. Check all shapes (<p:sp>) inside spTree
+      const shapes = Array.from(doc.getElementsByTagName('p:sp'));
+      for (const sp of shapes) {
+        const xfrm = sp.getElementsByTagName('a:xfrm')[0];
+        if (!xfrm) continue;
+        const off = xfrm.getElementsByTagName('a:off')[0];
+        const ext = xfrm.getElementsByTagName('a:ext')[0];
+        if (!off || !ext) continue;
+        const box = {
+          x: Number(off.getAttribute('x')),
+          y: Number(off.getAttribute('y')),
+          cx: Number(ext.getAttribute('cx')),
+          cy: Number(ext.getAttribute('cy')),
+        };
+        expect(box.x, `slide ${i + 1} sp x`).toBeGreaterThanOrEqual(0);
+        expect(box.y, `slide ${i + 1} sp y`).toBeGreaterThanOrEqual(0);
+        expect(box.x + box.cx, `slide ${i + 1} sp right`).toBeLessThanOrEqual(SLIDE_WIDTH_EMU + 2_000);
+        expect(box.y + box.cy, `slide ${i + 1} sp bottom`).toBeLessThanOrEqual(SLIDE_HEIGHT_EMU + 2_000);
+
+        if (spec.pageType === 'business_detail') {
+          expect(
+            rectsOverlapEmu(box, reservedEmu),
+            `slide ${i + 1} (business_detail) shape overlaps reserved white zone`,
+          ).toBe(false);
+        }
+      }
+
+      // 2. Check all graphicFrames / native tables (<p:graphicFrame>)
+      const frames = Array.from(doc.getElementsByTagName('p:graphicFrame'));
+      for (const frame of frames) {
+        const xfrm = frame.getElementsByTagName('p:xfrm')[0];
+        expect(xfrm, `slide ${i + 1} graphicFrame missing p:xfrm`).toBeDefined();
+        const off = xfrm.getElementsByTagName('a:off')[0];
+        const ext = xfrm.getElementsByTagName('a:ext')[0];
+        const box = {
+          x: Number(off.getAttribute('x')),
+          y: Number(off.getAttribute('y')),
+          cx: Number(ext.getAttribute('cx')),
+          cy: Number(ext.getAttribute('cy')),
+        };
+        expect(box.x, `slide ${i + 1} table x`).toBeGreaterThanOrEqual(0);
+        expect(box.y, `slide ${i + 1} table y`).toBeGreaterThanOrEqual(0);
+        expect(box.x + box.cx, `slide ${i + 1} table right`).toBeLessThanOrEqual(SLIDE_WIDTH_EMU + 2_000);
+        expect(box.y + box.cy, `slide ${i + 1} table bottom`).toBeLessThanOrEqual(SLIDE_HEIGHT_EMU + 2_000);
+
+        const rows = Array.from(frame.getElementsByTagName('a:tr'));
+        const rowHeightSum = rows.reduce((sum, tr) => sum + Number(tr.getAttribute('h') ?? 0), 0);
+        expect(
+          box.y + rowHeightSum,
+          `slide ${i + 1} sum(a:tr/@h) exceeds slide height`,
+        ).toBeLessThanOrEqual(SLIDE_HEIGHT_EMU + 2_000);
+
+        if (spec.pageType === 'business_detail') {
+          expect(
+            box.y + rowHeightSum,
+            `slide ${i + 1} (business_detail) upper table exceeds 4.36 in`,
+          ).toBeLessThanOrEqual(upperTableMaxYEmu);
+          expect(
+            rectsOverlapEmu({ ...box, cy: Math.max(box.cy, rowHeightSum) }, reservedEmu),
+            `slide ${i + 1} (business_detail) table overlaps reserved white zone`,
+          ).toBe(false);
+        }
+      }
+    }
+
+    // Verify phantom non-zero Cat 8 adds a slide cleanly
     const ledgerWithPhantom = buildFixtureLedger({ includePhantomOtherCategory: true });
-    const phantomBytes = await exportAnnualPptx(ledgerWithPhantom);
-    const phantomZip = await JSZip.loadAsync(phantomBytes);
-    expect(listSlideXmlPaths(phantomZip)).toHaveLength(13);
+    const deckWithPhantom = buildSlideDeckFromDocument(buildFinalizedDocument(ledgerWithPhantom));
+    expect(deckWithPhantom.totalSlides).toBeGreaterThan(deck.totalSlides);
+  });
+
+  it('M7: exportDeliverableBundleZip 拒绝同时传入不一致的 slideDeck 与 pptOptions', async () => {
+    const { exportDeliverableBundleZip } = await import('../src/exporters/zipExporter');
+    const ledger = buildFixtureLedger();
+    const finalized = buildFinalizedDocument(ledger);
+    const deck = buildSlideDeckFromDocument(finalized, { pptDensity: 'comprehensive' });
+
+    // B5 Old-vs-New: briefing removed; test mismatch rejection via optionsRevision
+    await expect(
+      exportDeliverableBundleZip({
+        finalized,
+        slideDeck: deck,
+        pptOptions: { optionsRevision: 99 },
+      }),
+    ).rejects.toThrow(/错误：/);
   });
 
   const hasLibreOfficeAndPdfInfo =
@@ -552,51 +627,55 @@ describe('AC-009: exportAnnualPptx (ITEI 16:9 Brand Presentation Exporter)', () 
     spawnSync('pdfinfo', ['-v'], { stdio: 'ignore' }).status === 0;
 
   it.skipIf(!hasLibreOfficeAndPdfInfo)(
-    'passes Headless LibreOffice Smoke Gate converting .pptx to a valid multi-page 16:9 PDF with exit code 0',
+    'passes Headless LibreOffice Smoke Gate converting .pptx to a valid multi-page 16:9 PDF matching SlideDeckCompiled.totalSlides',
     async () => {
-    const ledger = buildFixtureLedger();
-    const bytes = await exportAnnualPptx(ledger);
+      const ledger = buildFixtureLedger();
+      const finalized = buildFinalizedDocument(ledger);
+      const deck = buildSlideDeckFromDocument(finalized);
+      const bytes = await exportPptxFromSlideDeck(deck);
 
-    const uniqueId = `${process.pid}_${Date.now()}`;
-    const baseTmp = tmpdir();
-    const outDir = path.join(baseTmp, `itei_pptx_test_out_${uniqueId}`);
-    const loProfileDir = path.join(baseTmp, `lo_pptx_test_${uniqueId}`);
-    const pptxPath = path.join(outDir, 'annual_report.pptx');
-    const pdfPath = path.join(outDir, 'annual_report.pdf');
+      const uniqueId = `${process.pid}_${Date.now()}`;
+      const baseTmp = tmpdir();
+      const outDir = path.join(baseTmp, `itei_pptx_test_out_${uniqueId}`);
+      const loProfileDir = path.join(baseTmp, `lo_pptx_test_${uniqueId}`);
+      const pptxPath = path.join(outDir, 'annual_report.pptx');
+      const pdfPath = path.join(outDir, 'annual_report.pdf');
 
-    await fs.mkdir(outDir, { recursive: true });
-    try {
-      await fs.writeFile(pptxPath, bytes);
-      execFileSync(
-        'libreoffice',
-        [
-          `-env:UserInstallation=${pathToFileURL(loProfileDir).href}`,
-          '--headless',
-          '--convert-to',
-          'pdf',
-          '--outdir',
-          outDir,
-          pptxPath,
-        ],
-        {
-          stdio: 'pipe',
-          timeout: 45_000,
-          env: { ...process.env, HOME: baseTmp, TMPDIR: baseTmp },
-        },
-      );
+      await fs.mkdir(outDir, { recursive: true });
+      try {
+        await fs.writeFile(pptxPath, bytes);
+        execFileSync(
+          'libreoffice',
+          [
+            `-env:UserInstallation=${pathToFileURL(loProfileDir).href}`,
+            '--headless',
+            '--convert-to',
+            'pdf',
+            '--outdir',
+            outDir,
+            pptxPath,
+          ],
+          {
+            stdio: 'pipe',
+            timeout: 45_000,
+            env: { ...process.env, HOME: baseTmp, TMPDIR: baseTmp },
+          },
+        );
 
-      const pdfBytes = await fs.readFile(pdfPath);
-      expect(pdfBytes.byteLength).toBeGreaterThan(50_000);
-      const header = new TextDecoder().decode(pdfBytes.slice(0, 5));
-      expect(header).toBe('%PDF-');
+        const pdfBytes = await fs.readFile(pdfPath);
+        expect(pdfBytes.byteLength).toBeGreaterThan(30_000);
+        const header = new TextDecoder().decode(pdfBytes.slice(0, 5));
+        expect(header).toBe('%PDF-');
 
-      const infoOut = execFileSync('pdfinfo', [pdfPath]).toString();
-      const pagesMatch = infoOut.match(/Pages:\s+(\d+)/);
-      expect(pagesMatch).not.toBeNull();
-      expect(Number(pagesMatch![1])).toBe(12);
-    } finally {
-      await fs.rm(outDir, { recursive: true, force: true });
-      await fs.rm(loProfileDir, { recursive: true, force: true });
-    }
-  }, 60_000);
+        const infoOut = execFileSync('pdfinfo', [pdfPath]).toString();
+        const pagesMatch = infoOut.match(/Pages:\s+(\d+)/);
+        expect(pagesMatch).not.toBeNull();
+        expect(Number(pagesMatch![1])).toBe(deck.totalSlides);
+      } finally {
+        await fs.rm(outDir, { recursive: true, force: true });
+        await fs.rm(loProfileDir, { recursive: true, force: true });
+      }
+    },
+    60_000,
+  );
 });

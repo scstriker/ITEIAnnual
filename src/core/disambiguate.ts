@@ -5,12 +5,22 @@ import {
   type DisambiguatedCluster,
   type DisambiguationResult,
   type ITEICategoryId,
+  type IdentityScopeSuffix,
+  type IdentitySlots,
   type IngestionAnomaly,
   type IngestionBundle,
   type LlmDisambiguationPatch,
   type PriorDocxBaseline,
+  type ProperNameCandidateMatchKind,
+  type ProperNameMergeCandidate,
   type RawWorkItem,
+  type SourceSpanId,
 } from './contract';
+import {
+  centiDaysToDays,
+  formatCentiDays,
+  resolveCentiDaysFromNumberOrCenti,
+} from './workdays';
 
 // ============================================================================
 // 1. 领域词干族（Domain Stem Families）与显式代码规范定义
@@ -100,18 +110,158 @@ const STOPWORDS = new Set([
 
 const KNOWN_ENGLISH_CODES: Array<{ pattern: RegExp; canonical: string }> = [
   { pattern: /\bMDES\b/i, canonical: 'MDES' },
-  { pattern: /\bITEI\s*Research\b/i, canonical: 'ITEIResearch' },
-  { pattern: /\bITEI\s*Whisper\b/i, canonical: 'ITEIWhisper' },
-  { pattern: /\bITEI\s*Draw\b/i, canonical: 'ITEIDraw' },
-  { pattern: /\bITEI\s*Canvas\b/i, canonical: 'ITEICanvas' },
-  { pattern: /\bITEI\s*Nav\b/i, canonical: 'ITEINav' },
-  { pattern: /\bITEI\s*PPT\b/i, canonical: 'ITEIPPT' },
-  { pattern: /\bAIPPT\b/i, canonical: 'AIPPT' },
-  { pattern: /\b(?:TRL|MRL)\b/i, canonical: 'TRL/MRL' },
+  { pattern: /\bITEI[\s_-]*Research\b/i, canonical: 'ITEIResearch' },
+  { pattern: /\bITEI[\s_-]*Whisper\b/i, canonical: 'ITEIWhisper' },
+  { pattern: /\bITEI[\s_-]*Draw\b/i, canonical: 'ITEIDraw' },
+  { pattern: /\bITEI[\s_-]*Canvas\b/i, canonical: 'ITEICanvas' },
+  { pattern: /\bITEI[\s_-]*Nav\b/i, canonical: 'ITEINav' },
+  { pattern: /\bITEI[\s_-]*PPT\b/i, canonical: 'ITEIPPT' },
+  { pattern: /\bAI[\s_-]*PPT\b/i, canonical: 'AIPPT' },
+  { pattern: /\b(?:TRL|MRL)(?:\s*[/／&]\s*(?:TRL|MRL))?\b/i, canonical: 'TRL/MRL' },
   { pattern: /\bPCCT\b/i, canonical: 'PCCT' },
-  { pattern: /\bSWG\s*26\b/i, canonical: 'SWG26' },
+  { pattern: /\bSWG[\s_-]*26\b/i, canonical: 'SWG26' },
   { pattern: /\bNQI\b/i, canonical: 'NQI' },
 ];
+
+const QUANTITY_OR_DATE_TAIL_RE =
+  /^(?:[个项类条份篇张幅本家名位次轮天周月年日号点时分秒余多半双百千万亿种套台度章版页节步层批组款件座栋辆艘架颗支根块片只]|[A-Za-z%])/u;
+
+const GENERIC_ENGLISH_STOPWORDS = new Set([
+  'ppt',
+  'pptx',
+  'pdf',
+  'word',
+  'doc',
+  'docx',
+  'excel',
+  'xls',
+  'xlsx',
+  'csv',
+  'oa',
+  'ai',
+  'llm',
+  'ocr',
+  'json',
+  'xml',
+  'html',
+  'css',
+  'http',
+  'https',
+  'ssl',
+  'tls',
+  'ssh',
+  'url',
+  'api',
+  'sdk',
+  'web',
+  'app',
+  'ui',
+  'ux',
+  'latex',
+  'demo',
+  'mvp',
+  'poc',
+  'agent',
+  'mems',
+  'icu',
+  'ieee',
+  'wos',
+  'sci',
+  'ei',
+  'cnki',
+  'wind',
+  'un',
+  'comtrade',
+  'top100',
+  'modbus',
+  'prototype',
+  'fpga',
+  'asic',
+  'cmos',
+  'ccd',
+  'mri',
+  'pet',
+  'pcb',
+  'cad',
+  'cae',
+  'eda',
+  'slam',
+  'ros',
+  'lidar',
+  'radar',
+  'gnss',
+  'gps',
+  'imu',
+  'adc',
+  'dac',
+  'dsp',
+  'arm',
+  'mcu',
+  'plc',
+  'scada',
+  'stm32',
+  'python',
+  'matlab',
+  'labview',
+  'comsol',
+  'ansys',
+  'abaqus',
+  'solidworks',
+  'autocad',
+  'docker',
+  'linux',
+  'ubuntu',
+  'windows',
+  'mysql',
+  'postgres',
+  'postgresql',
+  'redis',
+  'mongodb',
+  'sqlite',
+  'git',
+  'github',
+  'gitlab',
+  'cicd',
+  'gpu',
+  'cpu',
+  'npu',
+  'ram',
+  'rom',
+  'usb',
+  'uart',
+  'spi',
+  'i2c',
+  'tcp',
+  'udp',
+  'mqtt',
+  'grpc',
+  'rest',
+  'jwt',
+  'sso',
+  'rbac',
+  'ldap',
+  'oauth',
+  'bug',
+  'test',
+  'kpi',
+  'okr',
+  'sop',
+  'erp',
+  'crm',
+  'hr',
+  'it',
+  'ict',
+  'std',
+  'iso',
+  'iec',
+  'astm',
+]);
+
+const ROUTINE_SCATTERED_ACTIVITY_RE =
+  /(?:巡检(?:工作|记录|任务)?|日常维护|定期维护|设备维护|服务器维护|机房维护|系统运维|日常运维|隐患排查|安全排查|安全检查|保密检查|消防检查|消防演练|保密学习|保密教育|保密培训|安全培训|教育培训|业务学习|政治学习|耗材采购|零星采购|物资采购|盘点(?:配合|核对)?|搜集|收集|查阅|检索|报销|值班|例会|纪要|考勤|接待|用印|归档|清查|自查|保洁|卫生|年终总结|月度总结|工作总结|总结汇总|流程审批|文档整理|资料整理|会议材料|会议服务|会议保障|党建学习|培训学习|团建)$/u;
+
+const GENERIC_OFFICE_STRIP_RE =
+  /(?:pptx?|pdf|word|docx?|excel|xlsx?|oa|ai|文档|表格|材料|模板|汇报|初稿|终稿|修改|整理|制作|撰写|准备|合并|审批|流程|部门|日常|例行|定期|行政|财务|办公|会议|文献|资料|设备|实验室|机房|安全|工作|事项|事务|其他)/giu;
 
 const DOMAIN_SYNONYM_REPLACEMENTS: Array<[RegExp, string]> = [
   [/医疗器械/g, '医疗装备'],
@@ -138,6 +288,15 @@ const DOMAIN_FAMILY_RULES: readonly DomainFamilyRule[] = [
     shortCode: '行动计划-课题7-数字空间',
     confidence: 0.93,
     matches: ({ item, leadTitle }) => {
+      const nfkcLead = leadTitle.normalize('NFKC');
+      for (const m of nfkcLead.matchAll(
+        /(?:子课题|课题)\s*([0-9]{1,2}|[一二三四五六七八九十]{1,3})(?![0-9])/gu,
+      )) {
+        const num = parseChineseOrArabicPositiveInt(m[1]);
+        if (num !== null && num !== 7) {
+          return false;
+        }
+      }
       const txt = `${leadTitle} ${item.cleanedText}`;
       if (txt.includes('数字空间')) return true;
       if (
@@ -357,12 +516,13 @@ const DOMAIN_FAMILY_RULES: readonly DomainFamilyRule[] = [
     canonicalName: 'SWG26标准进度甘特图管理',
     shortCode: 'SWG26',
     confidence: 0.86,
-    matches: ({ item }) => {
+    matches: ({ leadTitle, item }) => {
       const txt = item.cleanedText;
       if (txt.includes('白皮书')) return false;
       return (
         txt.includes('SWG26标准进度') ||
-        (txt.includes('标准管理进度') && txt.includes('石竹玉'))
+        leadTitle.includes('标准管理进度') ||
+        (txt.includes('标准管理进度') && txt.includes('管理进度功能'))
       );
     },
   },
@@ -389,16 +549,27 @@ function cleanSurfaceText(text: string): string {
 
 function isCompoundMultiProjectPlan(text: string): boolean {
   const cleaned = cleanSurfaceText(text);
-  if (/[，,；;]\s*(?:推进|持续推进|继续推进|完善|开发|开展|跟进)/u.test(cleaned)) {
+  if (
+    /[，,；;]\s*(?:推进|持续推进|继续推进|完善|开发|开展|跟进|启动|组织|完成|深化|加快)/u.test(
+      cleaned,
+    )
+  ) {
     const clauses = cleaned.split(/[，,；;]/u).filter((c) => c.trim().length >= 4);
-    if (clauses.length >= 2 && clauses.every((c) => /系统|数据库|平台|软件|项目|标准/u.test(c))) {
+    if (
+      clauses.length >= 2 &&
+      clauses.every((c) =>
+        /系统|数据库|平台|软件|项目|标准|课题|专项|装置|样机|工具|模块|算法|报告|白皮书|草案|试验|测试|研制|论证|设计|仿真/u.test(
+          c,
+        ),
+      )
+    ) {
       return true;
     }
   }
   const sysMentions = cleaned.match(
-    /[\u4e00-\u9fa5A-Za-z0-9]{2,10}(?:管理系统|专家库|数据库|指南库)/gu,
+    /[\u4e00-\u9fa5A-Za-z0-9]{2,10}(?:管理系统|专家库|数据库|指南库|课题|专项)/gu,
   );
-  if (sysMentions && new Set(sysMentions).size >= 2 && /[、及与和]/u.test(cleaned)) {
+  if (sysMentions && new Set(sysMentions).size >= 2 && /[、及与和，,；;]/u.test(cleaned)) {
     return true;
   }
   return false;
@@ -801,27 +972,624 @@ function detectPrototypeStem(title: string): string | null {
   return stem.length >= 2 ? stem : null;
 }
 
-function hasHardCodeConflict(a: ExtractedItemFeatures, b: ExtractedItemFeatures): boolean {
-  const protoA = detectPrototypeStem(a.leadTitle);
-  const protoB = detectPrototypeStem(b.leadTitle);
-  if (Boolean(protoA) !== Boolean(protoB)) {
-    const nonProto = protoA ? b.leadTitle : a.leadTitle;
-    const stem = protoA ?? protoB!;
-    if (nonProto.includes(stem) && nonProto.replace(stem, '').trim().length >= 2) {
-      return true;
+function parseChineseOrArabicPositiveInt(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const n = Number.parseInt(trimmed, 10);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+  const lower = trimmed.toLowerCase();
+  const romanMap: Record<string, number> = { i: 1, ii: 2, iii: 3, iv: 4, v: 5 };
+  if (romanMap[lower] !== undefined) {
+    return romanMap[lower];
+  }
+  const digitMap: Record<string, number> = {
+    一: 1,
+    二: 2,
+    三: 3,
+    四: 4,
+    五: 5,
+    六: 6,
+    七: 7,
+    八: 8,
+    九: 9,
+  };
+  if (trimmed === '十') return 10;
+  if (trimmed.length === 1 && digitMap[trimmed] !== undefined) {
+    return digitMap[trimmed];
+  }
+  if (trimmed.startsWith('十') && trimmed.length === 2 && digitMap[trimmed[1]] !== undefined) {
+    return 10 + digitMap[trimmed[1]];
+  }
+  if (trimmed.endsWith('十') && trimmed.length === 2 && digitMap[trimmed[0]] !== undefined) {
+    return digitMap[trimmed[0]] * 10;
+  }
+  if (
+    trimmed.length === 3 &&
+    trimmed[1] === '十' &&
+    digitMap[trimmed[0]] !== undefined &&
+    digitMap[trimmed[2]] !== undefined
+  ) {
+    return digitMap[trimmed[0]] * 10 + digitMap[trimmed[2]];
+  }
+  return null;
+}
+
+function toChineseStageNumeral(n: number): string {
+  const table: Record<number, string> = {
+    1: '一',
+    2: '二',
+    3: '三',
+    4: '四',
+    5: '五',
+    6: '六',
+    7: '七',
+    8: '八',
+    9: '九',
+    10: '十',
+  };
+  return table[n] ?? String(n);
+}
+
+interface PrimaryTitleZone {
+  rawPrimaryTitle: string;
+  guillemetTitlesInZone: string[];
+  hasExplicitBracket: boolean;
+  hasColonTitle: boolean;
+  hadLeadingActionVerb: boolean;
+}
+
+function extractPrimaryTitleZone(rawTitleOrItem: string | RawWorkItem): PrimaryTitleZone {
+  const sourceText =
+    typeof rawTitleOrItem === 'string'
+      ? String(rawTitleOrItem)
+      : String(rawTitleOrItem.cleanedText || rawTitleOrItem.rawText || '');
+  const hintText =
+    typeof rawTitleOrItem !== 'string' && rawTitleOrItem.extractedTitleHint
+      ? String(rawTitleOrItem.extractedTitleHint).trim()
+      : '';
+
+  const surface = cleanSurfaceText(sourceText);
+  const firstLine = surface.split('\n')[0]?.trim() ?? surface;
+
+  const leadingBracket = firstLine.match(/^(?:【([^】]{1,40})】|\[([^\]]{1,40})\]|［([^］]{1,40})］)/u);
+  if (leadingBracket) {
+    const inner = (leadingBracket[1] ?? leadingBracket[2] ?? leadingBracket[3] ?? '').trim();
+    const guillemets = Array.from(inner.matchAll(/《([^》]{2,45})》/gu), (m) => m[1].trim());
+    return {
+      rawPrimaryTitle: inner,
+      guillemetTitlesInZone: guillemets,
+      hasExplicitBracket: true,
+      hasColonTitle: false,
+      hadLeadingActionVerb: false,
+    };
+  }
+
+  const colonMatch = firstLine.match(/^([^：:\n，,。；;]{2,32}?)\s*[：:](.*)$/u);
+  if (colonMatch) {
+    const rawPrefix = colonMatch[1].trim();
+    const afterColon = colonMatch[2].trim();
+    const isEnumerationIntro = /^(?:分别是|包括|如下|具体如下|主要有)/u.test(afterColon);
+
+    if (rawPrefix.replace(/^[《【\[［]|[》】\]］]$/gu, '').trim() === '标准草案') {
+      const stdInAfter = firstLine.match(/《([^》]{2,45})》/u);
+      if (stdInAfter) {
+        const stdTitle = stdInAfter[1].trim();
+        return {
+          rawPrimaryTitle: stdTitle,
+          guillemetTitlesInZone: [stdTitle],
+          hasExplicitBracket: true,
+          hasColonTitle: true,
+          hadLeadingActionVerb: false,
+        };
+      }
+    }
+
+    const prefixBracket = rawPrefix.match(/^(?:【([^】]{1,40})】|\[([^\]]{1,40})\]|［([^］]{1,40})］)$/u);
+    const unwrappedPrefix = prefixBracket
+      ? (prefixBracket[1] ?? prefixBracket[2] ?? prefixBracket[3] ?? '').trim()
+      : rawPrefix;
+    const strippedPrefix = stripActionAndNoise(unwrappedPrefix) || unwrappedPrefix;
+    const hadLeadingActionVerb = strippedPrefix !== unwrappedPrefix.replace(/^[【\[《]|[】\]》]$/gu, '').trim();
+    const guillemets = Array.from(rawPrefix.matchAll(/《([^》]{2,45})》/gu), (m) => m[1].trim());
+
+    return {
+      rawPrimaryTitle: strippedPrefix,
+      guillemetTitlesInZone: guillemets,
+      hasExplicitBracket: Boolean(prefixBracket) || guillemets.length > 0,
+      hasColonTitle: !isEnumerationIntro,
+      hadLeadingActionVerb,
+    };
+  }
+
+  const guillemetsInFirstLine = Array.from(firstLine.matchAll(/《([^》]{2,45})》/gu), (m) =>
+    m[1].trim(),
+  );
+  if (guillemetsInFirstLine.length > 0) {
+    return {
+      rawPrimaryTitle: guillemetsInFirstLine[0],
+      guillemetTitlesInZone: guillemetsInFirstLine,
+      hasExplicitBracket: true,
+      hasColonTitle: false,
+      hadLeadingActionVerb: false,
+    };
+  }
+
+  if (hintText.length >= 2) {
+    const strippedHint = stripActionAndNoise(hintText) || hintText;
+    return {
+      rawPrimaryTitle: strippedHint,
+      guillemetTitlesInZone: [],
+      hasExplicitBracket: /^[【\[《［]/u.test(hintText),
+      hasColonTitle: true,
+      hadLeadingActionVerb: strippedHint !== hintText.replace(/^[【\[《]|[】\]》]$/gu, '').trim(),
+    };
+  }
+
+  const firstClause = truncateCleanly(firstLine.split(/[，,；;。]/u)[0]?.trim() ?? firstLine, 42);
+  const strippedClause = stripActionAndNoise(firstClause) || firstClause;
+  return {
+    rawPrimaryTitle: strippedClause,
+    guillemetTitlesInZone: [],
+    hasExplicitBracket: false,
+    hasColonTitle: false,
+    hadLeadingActionVerb:
+      strippedClause !== firstClause.replace(/^[【\[《]|[】\]》]$/gu, '').trim(),
+  };
+}
+
+function normalizeTitleCopy(rawTitle: string): string {
+  return rawTitle
+    .normalize('NFKC')
+    .replace(/[-—–－‒―_]+/gu, '-')
+    .replace(/\s*-\s*/gu, '-')
+    .replace(/[【［\[]/gu, '[')
+    .replace(/[】］\]]/gu, ']')
+    .replace(/[（(]/gu, '(')
+    .replace(/[）)]/gu, ')')
+    .replace(/^\[([^\]]+)\]$|^《([^》]+)》$/u, (_, a, b) => (a ?? b ?? '').trim())
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+export function extractIdentitySlots(
+  rawTitleOrItem: string | RawWorkItem,
+  context?: {
+    sheetProjectNames?: ReadonlySet<string>;
+    priorAliases?: ReadonlySet<string>;
+  },
+): IdentitySlots {
+  const zone = extractPrimaryTitleZone(rawTitleOrItem);
+  const nfkcPrimary = zone.rawPrimaryTitle
+    .normalize('NFKC')
+    .replace(/[-—–－‒―_]+/gu, '-')
+    .replace(/\s*-\s*/gu, '-')
+    .replace(/^[【\[《［]|[】\]》］]$/gu, '')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  const normalizedTitle = normalizeTitleCopy(zone.rawPrimaryTitle);
+
+  // 1. projectYears: 2-digit project year at title start or backed by sheet/prior context
+  const projectYears: string[] = [];
+  let strippedYearPrefixLen = 0;
+  const yearMatch = nfkcPrimary.match(/^(2[0-9])(?!\d)(?:-|\s+)?([\u4e00-\u9fa5A-Za-z][\u4e00-\u9fa5A-Za-z0-9]*)/u);
+  if (yearMatch) {
+    const yearDigits = yearMatch[1];
+    const tail = yearMatch[2];
+    const isCjkProjectStem = /^[\u4e00-\u9fa5]{2,}/u.test(tail);
+    const isQuantityOrDate = QUANTITY_OR_DATE_TAIL_RE.test(tail);
+    if (isCjkProjectStem && !isQuantityOrDate) {
+      const candidateCode = `${yearDigits}${tail.slice(0, 2)}`;
+      const backedByContext =
+        Boolean(
+          context?.sheetProjectNames &&
+            Array.from(context.sheetProjectNames).some((n) =>
+              n.normalize('NFKC').replace(/[-—–－_ ]+/gu, '').includes(candidateCode),
+            ),
+        ) ||
+        Boolean(
+          context?.priorAliases &&
+            Array.from(context.priorAliases).some((n) =>
+              n.normalize('NFKC').replace(/[-—–－_ ]+/gu, '').includes(candidateCode),
+            ),
+        );
+      if (!zone.hadLeadingActionVerb || backedByContext || /(?:课题|项目|专项|可靠性)/u.test(tail)) {
+        projectYears.push(yearDigits);
+        const prefixMatch = nfkcPrimary.match(/^2[0-9](?:-|\s+)*/u);
+        strippedYearPrefixLen = prefixMatch ? prefixMatch[0].length : 2;
+      }
     }
   }
 
-  const yearCodesA = a.explicitCodes.filter((c) => /^2[0-9][\u4e00-\u9fa5]/u.test(c));
-  const yearCodesB = b.explicitCodes.filter((c) => /^2[0-9][\u4e00-\u9fa5]/u.test(c));
-  if (yearCodesA.length > 0 && yearCodesB.length > 0) {
-    const overlap = yearCodesA.some((c) => yearCodesB.includes(c));
-    if (!overlap) return true;
+  // 2. topicNumbers: 课题7 vs 课题8, 任务1 vs 任务2, 子课题1 vs 子课题2
+  const topicSet = new Set<string>();
+  for (const m of nfkcPrimary.matchAll(
+    /(子课题|课题|任务|专题|标段)\s*([0-9]{1,2}|[一二三四五六七八九十]{1,3})(?![0-9])/gu,
+  )) {
+    const parsed = parseChineseOrArabicPositiveInt(m[2]);
+    if (parsed !== null) {
+      topicSet.add(`${m[1]}${parsed}`);
+    }
+  }
+  for (const m of nfkcPrimary.matchAll(
+    /第\s*([0-9]{1,2}|[一二三四五六七八九十]{1,3})\s*(子课题|课题|任务|专题|标段)/gu,
+  )) {
+    const parsed = parseChineseOrArabicPositiveInt(m[1]);
+    if (parsed !== null) {
+      topicSet.add(`${m[2]}${parsed}`);
+    }
+  }
+  const topicNumbers = Array.from(topicSet);
+
+  // 3. standardCodes: explicit national/industry/international numbers & STD:<guillemet>
+  const stdSet = new Set<string>();
+  let maskedForEnglish = nfkcPrimary;
+  const stdNumRe =
+    /\b(GB\/T|GB|YY\/T|YY|SJ\/T|SJ|JB\/T|JB|JJF|JJG|T\/[A-Za-z0-9]+|ISO\/IEC|ISO|IEC|ASTM)\s*(\d{2,6}(?:[.-]\d{1,4})?(?:\s*-\s*(?:19|20)\d{2})?)\b/giu;
+  for (const m of nfkcPrimary.matchAll(stdNumRe)) {
+    const prefix = m[1].toUpperCase();
+    const num = m[2].replace(/\s+/g, '');
+    stdSet.add(`${prefix}${num}`);
+    maskedForEnglish = maskedForEnglish.replace(m[0], ' ');
+  }
+  for (const g of zone.guillemetTitlesInZone) {
+    const normG = g.normalize('NFKC').replace(/\s+/g, '').trim();
+    if (normG.length >= 2) {
+      stdSet.add(`STD:${normG}`);
+    }
+  }
+  const standardCodes = Array.from(stdSet);
+
+  // 4. modelSpecs: voltage/power/frequency/spec parameters in primary title
+  const specSet = new Set<string>();
+  const unitSpecRe =
+    /(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*(kv|mv|kw|mw|ghz|mhz|khz|hz|nm|um|μm|mm|cm|db|gbps|mbps|ma|v|w|g|t)(?![A-Za-z0-9])/giu;
+  for (const m of maskedForEnglish.matchAll(unitSpecRe)) {
+    const num = m[1];
+    const unit = m[2].toLowerCase().replace('μm', 'um');
+    specSet.add(`${num}${unit}`);
+    maskedForEnglish = maskedForEnglish.replace(m[0], ' ');
+  }
+  for (const m of nfkcPrimary.matchAll(/(?<![0-9])(\d{2,4})\s*排/gu)) {
+    specSet.add(`${m[1]}排`);
+  }
+  const modelSpecs = Array.from(specSet);
+
+  // 5. phaseStages: 一期 vs 二期, 一阶段 vs 二阶段
+  const phaseSet = new Set<string>();
+  for (const m of nfkcPrimary.matchAll(
+    /(?:第\s*)?([1-9]|[一二三四五六七八九十]|i{1,3}|iv|v)\s*(期|阶段)(?![刊末初间限望待])/giu,
+  )) {
+    const parsed = parseChineseOrArabicPositiveInt(m[1]);
+    if (parsed !== null && parsed <= 10) {
+      phaseSet.add(`${toChineseStageNumeral(parsed)}${m[2]}`);
+    }
+  }
+  const phaseStages = Array.from(phaseSet);
+
+  // 6. distinctiveEnglishCodes: known project codes & >=3-char non-generic English codes in title
+  const engSet = new Set<string>();
+  for (const { pattern, canonical } of KNOWN_ENGLISH_CODES) {
+    const globalPattern = new RegExp(
+      pattern.source,
+      pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`,
+    );
+    if (globalPattern.test(maskedForEnglish)) {
+      engSet.add(canonical);
+      maskedForEnglish = maskedForEnglish.replace(globalPattern, ' ');
+    }
+  }
+  for (const m of maskedForEnglish.matchAll(/[A-Za-z][A-Za-z0-9]{2,24}/g)) {
+    const rawTok = m[0];
+    const lowerTok = rawTok.toLowerCase();
+    if (!GENERIC_ENGLISH_STOPWORDS.has(lowerTok)) {
+      engSet.add(rawTok);
+    }
+  }
+  const distinctiveEnglishCodes = Array.from(engSet);
+
+  // 7. prototypeKind & prototypeStem
+  let prototypeKind: 'prototype' | 'subsystem' | undefined;
+  let prototypeStem: string | undefined;
+  const detectedProto = detectPrototypeStem(nfkcPrimary);
+  if (detectedProto) {
+    prototypeKind = 'prototype';
+    prototypeStem = detectedProto;
+  } else if (
+    /(?:传感器专项管理系统|传感器专家库|专家库系统|医疗装备专项管理系统|重点专项指南库|传感器专项指南管理软件|传感器指南合并工具|传感器指南信息展示系统)/u.test(
+      nfkcPrimary,
+    )
+  ) {
+    prototypeKind = 'subsystem';
+    prototypeStem = '专项管理';
+  } else {
+    const subMatch = nfkcPrimary.match(
+      /^([\u4e00-\u9fa5A-Za-z0-9]{2,10}?)(专项管理|光学检测|数据采集|智能检测|质量管理|设备管理|资产管理|声学成像|缺陷检测)(?:系统|平台|软件|子系统|工具)$/u,
+    );
+    if (subMatch && !/^(?:高质量|通用|基础|早期|初版|新一代)$/u.test(subMatch[1])) {
+      prototypeKind = 'subsystem';
+      prototypeStem = subMatch[2];
+    }
   }
 
-  if (a.guillemetTitles.length > 0 && b.guillemetTitles.length > 0) {
-    const overlap = a.guillemetTitles.some((g) => b.guillemetTitles.includes(g));
-    if (!overlap) return true;
+  // 8. strippedStem & scopeSuffix (§4.3.4: strip only recognized year & 项目/课题/专项; record 系统/平台/研究/标准)
+  let workingStem =
+    strippedYearPrefixLen > 0 ? nfkcPrimary.slice(strippedYearPrefixLen).trim() : nfkcPrimary;
+  workingStem = workingStem.replace(/^[-/\s]+/u, '').trim();
+
+  while (/(?:项目|课题|专项)$/u.test(workingStem)) {
+    const next = workingStem.replace(/(?:项目|课题|专项)$/u, '').trim();
+    if (next.length < 2) break;
+    workingStem = next;
+  }
+
+  let scopeSuffix: IdentityScopeSuffix | undefined;
+  const scopeMatch = workingStem.match(/(系统|平台|研究|标准)$/u);
+  if (scopeMatch) {
+    scopeSuffix = scopeMatch[1] as IdentityScopeSuffix;
+  }
+  const strippedStem = workingStem.replace(/\s+/g, '').toLowerCase();
+
+  // 9. isProperName (§4.3.1, §4.3.3, §4.3.5)
+  const startsWithQuantifier = /^\d+\s*[个项类条份篇张幅本家名位次轮天周月年日号种套台度章版]/u.test(
+    nfkcPrimary,
+  );
+  const hasHardProperSlot =
+    projectYears.length > 0 ||
+    standardCodes.length > 0 ||
+    distinctiveEnglishCodes.length > 0 ||
+    topicNumbers.length > 0 ||
+    prototypeKind !== undefined;
+
+  let matchedDomainFamily = false;
+  const syntheticItem: RawWorkItem =
+    typeof rawTitleOrItem === 'string'
+      ? {
+          spanId: 'tmp',
+          month: 1,
+          sheetName: 'Sheet1',
+          cellRef: 'B3',
+          section: 'actual',
+          categoryId: 6,
+          itemIndex: 0,
+          rawText: rawTitleOrItem,
+          cleanedText: rawTitleOrItem,
+          extractedTitleHint: zone.rawPrimaryTitle,
+          itemizedDays: null,
+          categoryCellDays: 0,
+          isTruncatedFragment: false,
+        }
+      : rawTitleOrItem;
+  const probeFeat: ExtractedItemFeatures = {
+    item: syntheticItem,
+    leadTitle: nfkcPrimary,
+    normalizedLead: nfkcPrimary,
+    normalizedBody: cleanSurfaceText(syntheticItem.cleanedText || syntheticItem.rawText),
+    explicitCodes: [...distinctiveEnglishCodes, ...standardCodes],
+    guillemetTitles: zone.guillemetTitlesInZone,
+    englishTokens: distinctiveEnglishCodes.map((c) => c.toLowerCase()),
+    titleGrams: [],
+    allTokens: [],
+  };
+  if (DOMAIN_FAMILY_RULES.some((rule) => rule.matches(probeFeat))) {
+    matchedDomainFamily = true;
+  }
+
+  const matchedExternalContext =
+    (nfkcPrimary.length >= 2 &&
+      Boolean(
+        context?.sheetProjectNames &&
+          Array.from(context.sheetProjectNames).some((n) => {
+            const norm = n.normalize('NFKC').trim();
+            return norm.length >= 2 && (norm === nfkcPrimary || nfkcPrimary.includes(norm));
+          }),
+      )) ||
+    (nfkcPrimary.length >= 2 &&
+      Boolean(
+        context?.priorAliases &&
+          Array.from(context.priorAliases).some((n) => {
+            const norm = n.normalize('NFKC').trim();
+            return norm.length >= 2 && (norm === nfkcPrimary || nfkcPrimary.includes(norm));
+          }),
+      ));
+
+  const isRoutineScattered = ROUTINE_SCATTERED_ACTIVITY_RE.test(nfkcPrimary);
+  const domainCoreAfterOfficeStrip = nfkcPrimary
+    .replace(GENERIC_OFFICE_STRIP_RE, '')
+    .replace(/[^A-Za-z0-9\u4e00-\u9fa5]+/gu, '');
+
+  let isProperName = false;
+  if (!startsWithQuantifier && nfkcPrimary.length >= 2) {
+    if (hasHardProperSlot || matchedDomainFamily || matchedExternalContext) {
+      isProperName = true;
+    } else if (!isRoutineScattered && domainCoreAfterOfficeStrip.length >= 2) {
+      if (zone.hasExplicitBracket) {
+        isProperName = true;
+      } else if (
+        /(?:系统|平台|软件|原型|样机|装置|专项|课题|项目|工程|研究|标准|规程|规范|白皮书|数据库|知识库|专家库|指南库|子库|图谱|插件|脚本|程序|合同|预研|验收|整改|助手|网关|工具|模块|算法|模型|仿真|研制|研发|攻关|开发|建设|升级|改造|可靠性|安全性|稳定性|一致性|兼容性)$/u.test(
+          nfkcPrimary,
+        )
+      ) {
+        isProperName = true;
+      } else if (zone.hasColonTitle && domainCoreAfterOfficeStrip.length >= 3) {
+        isProperName = true;
+      }
+    }
+  }
+
+  return {
+    normalizedTitle,
+    strippedStem,
+    ...(scopeSuffix ? { scopeSuffix } : {}),
+    projectYears,
+    topicNumbers,
+    standardCodes,
+    modelSpecs,
+    phaseStages,
+    ...(prototypeKind ? { prototypeKind } : {}),
+    ...(prototypeStem ? { prototypeStem } : {}),
+    distinctiveEnglishCodes,
+    isProperName,
+  };
+}
+
+function extractSubsystemFacet(slots: IdentitySlots): string {
+  const t = slots.strippedStem;
+  if (t.includes('指南')) return '指南';
+  if (t.includes('专家库')) return '专家库';
+  const pStem = (slots.prototypeStem ?? '').toLowerCase();
+  const withoutStem = pStem ? t.replace(pStem, '') : t;
+  return withoutStem
+    .replace(/^(?:高质量|通用|基础|早期|初版|新一代)/u, '')
+    .replace(/(?:系统|平台|软件|子系统|工具|管理|库)+$/u, '')
+    .replace(/[-/()[\]\s]+/gu, '')
+    .trim();
+}
+
+export function checkPairwiseIdentityConflict(
+  a: IdentitySlots,
+  b: IdentitySlots,
+): { conflict: boolean; reasons: string[] } {
+  const reasons: string[] = [];
+
+  // 1. Conflicting project years (e.g. 23 vs 24)
+  if (a.projectYears.length > 0 && b.projectYears.length > 0) {
+    const overlap = a.projectYears.some((y) => b.projectYears.includes(y));
+    if (!overlap) {
+      reasons.push(`立项年份冲突（${a.projectYears.join('/')} vs ${b.projectYears.join('/')}）`);
+    }
+  }
+
+  // 2. Conflicting topic / task numbers (e.g. 课题7 vs 课题8, 任务1 vs 任务2)
+  if (a.topicNumbers.length > 0 && b.topicNumbers.length > 0) {
+    const groupByPrefix = (items: ReadonlyArray<string>): Map<string, string[]> => {
+      const map = new Map<string, string[]>();
+      for (const tok of items) {
+        const m = tok.match(/^([^\d]+)(\d+)$/u);
+        const prefix = m ? m[1] : 'topic';
+        const list = map.get(prefix) ?? [];
+        list.push(tok);
+        map.set(prefix, list);
+      }
+      return map;
+    };
+    const mapA = groupByPrefix(a.topicNumbers);
+    const mapB = groupByPrefix(b.topicNumbers);
+    for (const [prefix, listA] of mapA.entries()) {
+      const listB = mapB.get(prefix);
+      if (listB && listB.length > 0 && !listA.some((v) => listB.includes(v))) {
+        reasons.push(`课题/任务编号冲突（${listA.join('/')} vs ${listB.join('/')}）`);
+      }
+    }
+  }
+
+  // 3. Conflicting standard numbers or guillemet standard titles
+  const stdNumsA = a.standardCodes.filter((c) => !c.startsWith('STD:'));
+  const stdNumsB = b.standardCodes.filter((c) => !c.startsWith('STD:'));
+  if (stdNumsA.length > 0 && stdNumsB.length > 0) {
+    if (!stdNumsA.some((c) => stdNumsB.includes(c))) {
+      reasons.push(`标准编号冲突（${stdNumsA.join('/')} vs ${stdNumsB.join('/')}）`);
+    }
+  }
+  const stdTitlesA = a.standardCodes
+    .filter((c) => c.startsWith('STD:'))
+    .map((c) => c.slice(4));
+  const stdTitlesB = b.standardCodes
+    .filter((c) => c.startsWith('STD:'))
+    .map((c) => c.slice(4));
+  if (stdTitlesA.length > 0 && stdTitlesB.length > 0) {
+    const overlap = stdTitlesA.some((tA) =>
+      stdTitlesB.some((tB) => tA === tB || (tA.length >= 4 && tB.includes(tA)) || (tB.length >= 4 && tA.includes(tB))),
+    );
+    if (!overlap) {
+      reasons.push(`标准名称冲突（${stdTitlesA.join('/')} vs ${stdTitlesB.join('/')}）`);
+    }
+  }
+
+  // 4. Conflicting model / voltage / spec parameters (e.g. 120kv vs 125kv)
+  if (a.modelSpecs.length > 0 && b.modelSpecs.length > 0) {
+    if (!a.modelSpecs.some((m) => b.modelSpecs.includes(m))) {
+      reasons.push(`型号/规格参数冲突（${a.modelSpecs.join('/')} vs ${b.modelSpecs.join('/')}）`);
+    }
+  }
+
+  // 5. Conflicting project phase / stage (e.g. 一期 vs 二期, 一阶段 vs 二阶段)
+  if (a.phaseStages.length > 0 && b.phaseStages.length > 0) {
+    if (!a.phaseStages.some((p) => b.phaseStages.includes(p))) {
+      reasons.push(`项目期次/阶段冲突（${a.phaseStages.join('/')} vs ${b.phaseStages.join('/')}）`);
+    }
+  }
+
+  // 6. Prototype parent vs specialized child subsystem & sibling subsystems
+  if (
+    (a.prototypeKind === 'prototype' && b.prototypeKind === 'subsystem') ||
+    (b.prototypeKind === 'prototype' && a.prototypeKind === 'subsystem')
+  ) {
+    reasons.push(`原型与专门化子系统边界冲突（${a.normalizedTitle} vs ${b.normalizedTitle}）`);
+  } else if ((a.prototypeKind === 'prototype') !== (b.prototypeKind === 'prototype')) {
+    const proto = a.prototypeKind === 'prototype' ? a : b;
+    const other = a.prototypeKind === 'prototype' ? b : a;
+    const stem = (proto.prototypeStem ?? '').toLowerCase();
+    if (stem.length >= 2 && other.strippedStem.includes(stem)) {
+      const residual = other.strippedStem
+        .replace(stem, '')
+        .replace(/^(?:高质量|通用|基础|早期|初版|新一代)/u, '')
+        .replace(/(?:系统|平台|软件|工具|子系统|管理|流程|及项目)+$/u, '')
+        .replace(/[-/()[\]\s]+/gu, '')
+        .trim();
+      if (residual.length >= 2) {
+        reasons.push(`原型与专门化子系统边界冲突（${proto.normalizedTitle} vs ${other.normalizedTitle}）`);
+      }
+    }
+  } else if (
+    a.prototypeKind === 'subsystem' &&
+    b.prototypeKind === 'subsystem' &&
+    a.prototypeStem &&
+    a.prototypeStem === b.prototypeStem
+  ) {
+    const facetA = extractSubsystemFacet(a);
+    const facetB = extractSubsystemFacet(b);
+    if (
+      facetA.length >= 2 &&
+      facetB.length >= 2 &&
+      facetA !== facetB &&
+      !facetA.includes(facetB) &&
+      !facetB.includes(facetA)
+    ) {
+      reasons.push(`专门化子系统边界冲突（${facetA} vs ${facetB}）`);
+    }
+  }
+
+  return {
+    conflict: reasons.length > 0,
+    reasons,
+  };
+}
+
+export function checkGroupIdentityConflict(
+  list: ReadonlyArray<IdentitySlots>,
+): { conflict: boolean; reasons: string[] } {
+  const reasonSet = new Set<string>();
+  for (let i = 0; i < list.length; i++) {
+    for (let j = i + 1; j < list.length; j++) {
+      const res = checkPairwiseIdentityConflict(list[i], list[j]);
+      if (res.conflict) {
+        for (const r of res.reasons) {
+          reasonSet.add(r);
+        }
+      }
+    }
+  }
+  return {
+    conflict: reasonSet.size > 0,
+    reasons: Array.from(reasonSet),
+  };
+}
+
+function hasHardCodeConflict(a: ExtractedItemFeatures, b: ExtractedItemFeatures): boolean {
+  if (checkPairwiseIdentityConflict(extractIdentitySlots(a.item), extractIdentitySlots(b.item)).conflict) {
+    return true;
   }
   if (a.guillemetTitles.length > 0 && b.guillemetTitles.length === 0) {
     const mentionsGuillemetTitle = a.guillemetTitles.some((g) => b.item.cleanedText.includes(g));
@@ -831,61 +1599,7 @@ function hasHardCodeConflict(a: ExtractedItemFeatures, b: ExtractedItemFeatures)
     const mentionsGuillemetTitle = b.guillemetTitles.some((g) => a.item.cleanedText.includes(g));
     if (!mentionsGuillemetTitle) return true;
   }
-
   return false;
-}
-
-function computePairSimilarity(
-  a: ExtractedItemFeatures,
-  b: ExtractedItemFeatures,
-  idf: Map<string, number>,
-): { score: number; reason: string; sharedCode?: string } {
-  if (hasHardCodeConflict(a, b)) {
-    return { score: 0, reason: '存在互斥课题号/标准书名号或原型边界' };
-  }
-
-  // Signal A: 显式括号代号 / 标准书名号 / 英文系统代号精确匹配
-  const rawSharedCodes = a.explicitCodes.filter((c) => b.explicitCodes.includes(c));
-  // 过滤宽泛组织代号（如 SWG26、ENG:swg26、NQI、ENG:nqi）必须配合词干重合方可合并
-  const strictCodes = rawSharedCodes.filter(
-    (c) => !/^(?:ENG:)?(?:swg26|nqi)$/i.test(c),
-  );
-  if (strictCodes.length > 0) {
-    const code = strictCodes[0].replace(/^(?:STD|ENG):/, '');
-    return { score: 0.96, reason: `共享显式项目/系统标识“${code}”`, sharedCode: code };
-  }
-  if (rawSharedCodes.length > 0) {
-    const code = rawSharedCodes[0].replace(/^(?:STD|ENG):/, '').toUpperCase();
-    const titleDice = diceSimilarity(a.titleGrams, b.titleGrams);
-    if (titleDice >= 0.35) {
-      return { score: 0.92, reason: `共享显式标识“${code}”且主题词干一致`, sharedCode: code };
-    }
-  }
-
-  for (const g of a.guillemetTitles) {
-    if (g.length >= 4 && b.item.cleanedText.includes(g)) {
-      return { score: 0.93, reason: `共享标准/专题名称“${g}”`, sharedCode: g };
-    }
-  }
-  for (const g of b.guillemetTitles) {
-    if (g.length >= 4 && a.item.cleanedText.includes(g)) {
-      return { score: 0.93, reason: `共享标准/专题名称“${g}”`, sharedCode: g };
-    }
-  }
-
-  if (a.normalizedLead.length >= 3 && a.normalizedLead === b.normalizedLead) {
-    return { score: 0.95, reason: `核心标题“${a.leadTitle}”完全一致` };
-  }
-
-  // Signal B: CJK 二元 Dice + 字符/词元 TF-IDF 余弦相似度
-  const titleDice = diceSimilarity(a.titleGrams, b.titleGrams);
-  const cosine = tfidfCosineSimilarity(a.allTokens, b.allTokens, idf);
-  const combined = 0.55 * titleDice + 0.45 * cosine;
-
-  return {
-    score: Number(combined.toFixed(4)),
-    reason: `跨月语义相似度匹配（Title Dice=${titleDice.toFixed(2)}, IDF Cosine=${cosine.toFixed(2)}）`,
-  };
 }
 
 // ============================================================================
@@ -983,82 +1697,6 @@ function computeCategoriesForCluster(
   return {
     primaryCategoryId: bestCat,
     observedCategories,
-  };
-}
-
-function chooseRepresentativeName(
-  features: ExtractedItemFeatures[],
-  familyRule?: DomainFamilyRule,
-  priorBaseline?: PriorDocxBaseline | null,
-): { canonicalName: string; shortCode?: string; aliases: string[] } {
-  const aliasSet = new Set<string>();
-  for (const f of features) {
-    if (f.leadTitle.length >= 2) {
-      aliasSet.add(f.leadTitle);
-    }
-    if (f.item.extractedTitleHint && f.item.extractedTitleHint.trim().length >= 2) {
-      aliasSet.add(
-        stripActionAndNoise(f.item.extractedTitleHint.trim()) ||
-          f.item.extractedTitleHint.trim(),
-      );
-    }
-  }
-
-  if (familyRule) {
-    return {
-      canonicalName: familyRule.canonicalName,
-      shortCode: familyRule.shortCode,
-      aliases: Array.from(aliasSet),
-    };
-  }
-
-  if (priorBaseline?.knownProjectAliases) {
-    for (const known of priorBaseline.knownProjectAliases) {
-      const code = known.canonicalCode.trim();
-      if (
-        code.length >= 2 &&
-        features.some((f) => f.leadTitle.includes(code) || f.item.cleanedText.includes(code))
-      ) {
-        return {
-          canonicalName: code,
-          shortCode: code,
-          aliases: Array.from(aliasSet),
-        };
-      }
-    }
-  }
-
-  const sortedByMonthDesc = [...features].sort((a, b) => b.item.month - a.item.month);
-  let chosen = sortedByMonthDesc[0]?.leadTitle ?? '未命名工作项';
-  for (const f of sortedByMonthDesc) {
-    if (f.leadTitle.length >= 3 && f.leadTitle.length <= 28) {
-      chosen = f.leadTitle;
-      break;
-    }
-  }
-
-  let shortCode: string | undefined;
-  for (const f of sortedByMonthDesc) {
-    for (const c of f.explicitCodes) {
-      if (!c.startsWith('STD:') && !c.startsWith('ENG:')) {
-        shortCode = c;
-        break;
-      }
-      if (c.startsWith('ENG:')) {
-        const rawTok = f.leadTitle.match(/[A-Za-z][A-Za-z0-9_-]{2,24}/)?.[0];
-        if (rawTok) {
-          shortCode = rawTok;
-          break;
-        }
-      }
-    }
-    if (shortCode) break;
-  }
-
-  return {
-    canonicalName: chosen,
-    shortCode,
-    aliases: Array.from(aliasSet),
   };
 }
 
@@ -1243,22 +1881,52 @@ function buildAnomalyArbitrations(
         (i) => i.categoryId === categoryId && !discardedSet.has(i.spanId),
       ) ?? [];
 
-    const itemizedDays =
-      anom.itemizedSumDays ??
-      rep?.categoryItemizedSumDays[categoryId] ??
-      catItems.reduce((acc, i) => acc + (i.itemizedDays ?? 0), 0);
-    const cellDays =
-      anom.cellDays ?? rep?.categoryActualDays[categoryId] ?? catItems[0]?.categoryCellDays ?? 0;
+    const markedCatItems = catItems.filter(
+      (i) => resolveCentiDaysFromNumberOrCenti(i.itemizedCentiDays, i.itemizedDays) !== null,
+    );
+    if (rep && markedCatItems.length === 0) {
+      continue;
+    }
 
-    const recommendedOptionId = itemizedDays >= cellDays ? 'itemized' : 'cell';
+    const itemizedCenti =
+      rep !== undefined
+        ? markedCatItems.reduce(
+            (acc, i) =>
+              acc + (resolveCentiDaysFromNumberOrCenti(i.itemizedCentiDays, i.itemizedDays) ?? 0),
+            0,
+          )
+        : (resolveCentiDaysFromNumberOrCenti(anom.itemizedSumCentiDays, anom.itemizedSumDays) ?? 0);
+    const cellCenti =
+      resolveCentiDaysFromNumberOrCenti(
+        rep?.categoryActualCentiDays?.[categoryId],
+        rep?.categoryActualDays[categoryId],
+      ) ??
+      resolveCentiDaysFromNumberOrCenti(anom.cellCentiDays, anom.cellDays) ??
+      resolveCentiDaysFromNumberOrCenti(
+        catItems[0]?.categoryCellCentiDays,
+        catItems[0]?.categoryCellDays,
+      ) ??
+      0;
+
+    if (itemizedCenti === cellCenti) {
+      continue;
+    }
+
+    const itemizedDays = centiDaysToDays(itemizedCenti);
+    const cellDays = centiDaysToDays(cellCenti);
+    const itemizedFmt = formatCentiDays(itemizedCenti);
+    const cellFmt = formatCentiDays(cellCenti);
+    const maxFmt = formatCentiDays(Math.max(itemizedCenti, cellCenti));
+
+    const recommendedOptionId = itemizedCenti >= cellCenti ? 'itemized' : 'cell';
     const catName = ITEI_CATEGORY_MAP[categoryId].name;
     const cellRef = anom.cellRef ?? `B${2 + categoryId}`;
 
     arbitrations.push({
       id: `arb-hours-m${String(month).padStart(2, '0')}-cat${categoryId}`,
       kind: 'HOURS_CONFLICT',
-      title: `${month}月「${catName}」账实工时不一致（分项 ${itemizedDays} 天 vs C列 ${cellDays} 天）`,
-      summary: `${month}月 ${cellRef} 各子项工时合计 ${itemizedDays} 天，与 C 列填报小计 ${cellDays} 天不符，推荐取较大有效口径（${Math.max(itemizedDays, cellDays)} 天）避免漏记。`,
+      title: `${month}月「${catName}」账实工时不一致（分项 ${itemizedFmt} 天 vs C列 ${cellFmt} 天）`,
+      summary: `${month}月 ${cellRef} 各子项工时合计 ${itemizedFmt} 天，与 C 列填报小计 ${cellFmt} 天不符，推荐取较大有效口径（${maxFmt} 天）避免漏记。`,
       confidence: 0.92,
       month,
       categoryId,
@@ -1270,10 +1938,11 @@ function buildAnomalyArbitrations(
       options: [
         {
           optionId: 'itemized',
-          label: `按 B 列分项工时之和核定（${itemizedDays} 天）`,
-          description: `采用单元格内各子条目“- X”分项标记加总值 ${itemizedDays} 天`,
+          label: `按 B 列分项工时之和核定（${itemizedFmt} 天）`,
+          description: `采用单元格内各子条目“- X”分项标记加总值 ${itemizedFmt} 天`,
           payload: {
             mode: 'itemized',
+            centiDays: itemizedCenti,
             days: itemizedDays,
             resolvedDays: itemizedDays,
             month,
@@ -1282,10 +1951,11 @@ function buildAnomalyArbitrations(
         },
         {
           optionId: 'cell',
-          label: `按 C 列分类账面小计核定（${cellDays} 天）`,
-          description: `采用月报 C 列工作量单元格填报值 ${cellDays} 天`,
+          label: `按 C 列分类账面小计核定（${cellFmt} 天）`,
+          description: `采用月报 C 列工作量单元格填报值 ${cellFmt} 天`,
           payload: {
             mode: 'cell',
+            centiDays: cellCenti,
             days: cellDays,
             resolvedDays: cellDays,
             month,
@@ -1303,28 +1973,37 @@ function buildAnomalyArbitrations(
     const month = anom.month ?? 1;
     const categoryId = (anom.categoryId ?? 8) as ITEICategoryId;
     const rep = reportByMonth.get(month);
-    const cellDays = anom.cellDays ?? rep?.categoryActualDays[categoryId] ?? 0;
+    const cellCenti =
+      resolveCentiDaysFromNumberOrCenti(anom.cellCentiDays, anom.cellDays) ??
+      resolveCentiDaysFromNumberOrCenti(
+        rep?.categoryActualCentiDays?.[categoryId],
+        rep?.categoryActualDays[categoryId],
+      ) ??
+      0;
+    const cellDays = centiDaysToDays(cellCenti);
+    const cellFmt = formatCentiDays(cellCenti);
     const catName = ITEI_CATEGORY_MAP[categoryId].name;
     const cellRef = anom.cellRef ?? `B${2 + categoryId}`;
 
     arbitrations.push({
       id: `arb-phantom-m${String(month).padStart(2, '0')}-cat${categoryId}`,
       kind: 'PHANTOM_HOURS_CONFIRM',
-      title: `${month}月「${catName}」无文本账面工时确认（${cellDays} 天）`,
-      summary: `${month}月 ${cellRef} 未填写具体工作条目文本，但 C 列记录了 ${cellDays} 天工时。默认保留计入该类别调整工时以与原月报账面总和对齐，且不伪造正文项目。`,
+      title: `${month}月「${catName}」无文本账面工时确认（${cellFmt} 天）`,
+      summary: `${month}月 ${cellRef} 未填写具体工作条目文本，但 C 列记录了 ${cellFmt} 天工时。默认保留计入该类别调整工时以与原月报账面总和对齐，且不伪造正文项目。`,
       confidence: 0.9,
       month,
       categoryId,
       evidenceSpans: anom.spanId ? [anom.spanId] : [],
-      evidenceQuotes: [`[${month}月 ${cellRef}] B列空白无条目文本，C列填报 ${cellDays} 天`],
+      evidenceQuotes: [`[${month}月 ${cellRef}] B列空白无条目文本，C列填报 ${cellFmt} 天`],
       options: [
         {
           optionId: 'keep_in_category',
-          label: `保留计入「${catName}」类别总工时（${cellDays} 天，推荐）`,
+          label: `保留计入「${catName}」类别总工时（${cellFmt} 天，推荐）`,
           description: '作为类别内非项目工时计入总账，确保与原 Excel 合计一致且不在正文编造条目',
           payload: {
             action: 'keep_in_category',
             keep: true,
+            centiDays: cellCenti,
             days: cellDays,
             resolvedDays: cellDays,
             month,
@@ -1397,7 +2076,7 @@ function buildClusterArbitrations(clusters: DisambiguatedCluster[]): Arbitration
       const recommendedOptionId = `cat_${cluster.primaryCategoryId}`;
       const catNames = cluster.observedCategories
         .map((id) => ITEI_CATEGORY_MAP[id].name)
-        .join(' ↔ ');
+        .join(' / ');
 
       arbitrations.push({
         id: `arb-drift-${cluster.projectId}`,
@@ -1543,13 +2222,462 @@ export function resolveClusterProjectId(
 }
 
 // ============================================================================
-// 5. 主流程：确定性跨月实体消歧、下月计划桥接与原型裂变 DAG 构建
+// 5. 主流程：专名异写候选探测、散活保量、推荐候选采纳与原型裂变 DAG 构建
 // ============================================================================
 
-export function disambiguateProjects(
+const COMPLETE_BUSINESS_VERB_RE =
+  /(完成|开展|推进|编写|撰写|整理|参与|参加|协助|修改|开发|完善|梳理|跟进|准备|合并|讨论|调研|设计|测试|部署|修订|核实|补充|汇总|维护|优化|更新|实现|验收|交付|申报|评审|归档|巡检|培训|答辩|汇报|启动|组织|形成|协调|分析|处理|处置|申请|构建|搭建|支撑|搜集|收集|查阅|检索|盘点|检查|核查|排查|自查|清查|采购|报销|接待|值班|保障|运维|管理|统计|填报|录入|校对|审核|审批|备案|登记|联络|对接|沟通|升级|定级|分级|评级|立项|结题|鉴定|标定|校准|调试|联调)/u;
+
+const COMPLETE_BUSINESS_HEAD_NOUN_RE =
+  /(资料|材料|文献|台账|报告|方案|草案|大纲|手册|指南|规范|标准|纪要|总结|计划|清单|目录|档案|合同|协议|专利|软著|论文|专著|白皮书|蓝皮书|会议|例会|年会|研讨会|论证会|评审会|工作|事务|事项|任务|业务|经费|预算|决算|资产|设备|仪器|平台|系统)$/u;
+
+const COMPLETE_JI_WORD_SUFFIX_RE =
+  /(?:升级|定级|分级|评级|晋级|越级|降级|调级|能级|量级|密级|职级|品级|等级|层级|[一二三四五六七八九十百千万零两0-9]+级|[微纳毫厘分千]米级)$/u;
+
+function countRegexMatches(str: string, re: RegExp): number {
+  const m = str.match(re);
+  return m ? m.length : 0;
+}
+
+function hasExplicitFragmentTruncation(compact: string): boolean {
+  if (compact.length === 1) return true;
+  if (countRegexMatches(compact, /[（(]/g) > countRegexMatches(compact, /[）)]/g)) return true;
+  if (countRegexMatches(compact, /【/g) > countRegexMatches(compact, /】/g)) return true;
+  if (countRegexMatches(compact, /\[/g) > countRegexMatches(compact, /\]/g)) return true;
+  if (countRegexMatches(compact, /《/g) > countRegexMatches(compact, /》/g)) return true;
+  if (countRegexMatches(compact, /“/g) > countRegexMatches(compact, /”/g)) return true;
+  if (/(?:[：:、，,/—–\-~…]|\.{2,})$/u.test(compact)) return true;
+  if (
+    compact.length <= 10 &&
+    /(?:的|地|得|及|与|和|或|对|于|向|按|由|为|在|从|关于|针对|面向|围绕|以及|及其|基于|依托)$/u.test(
+      compact,
+    )
+  ) {
+    return true;
+  }
+  if (compact.length <= 6 && /级$/u.test(compact) && !COMPLETE_JI_WORD_SUFFIX_RE.test(compact)) {
+    return true;
+  }
+  return false;
+}
+
+function isCompleteStandaloneBusinessPhrase(compact: string): boolean {
+  if (compact.length > 6) return true;
+  if (/[。；;!?？]/u.test(compact)) return true;
+  if (COMPLETE_BUSINESS_VERB_RE.test(compact)) return true;
+  if (compact.length >= 4 && COMPLETE_BUSINESS_HEAD_NOUN_RE.test(compact)) return true;
+  return false;
+}
+
+function shouldDiscardAsFragment(
+  item: RawWorkItem,
+  truncatedAnomalySpanIds: ReadonlySet<string>,
+): boolean {
+  const itemizedCenti = resolveCentiDaysFromNumberOrCenti(
+    item.itemizedCentiDays,
+    item.itemizedDays,
+  );
+  const cellCenti =
+    resolveCentiDaysFromNumberOrCenti(item.categoryCellCentiDays, item.categoryCellDays) ?? 0;
+  const compact = cleanSurfaceText(item.cleanedText || item.rawText).replace(/\s+/g, '');
+  if (compact.length === 0) {
+    return Boolean(item.isTruncatedFragment || truncatedAnomalySpanIds.has(item.spanId));
+  }
+  if (itemizedCenti !== null && itemizedCenti > 0) {
+    return false;
+  }
+  const explicitTrunc = hasExplicitFragmentTruncation(compact);
+  if (!explicitTrunc && isCompleteStandaloneBusinessPhrase(compact)) {
+    return false;
+  }
+  if (item.isTruncatedFragment || truncatedAnomalySpanIds.has(item.spanId)) {
+    return true;
+  }
+  if (explicitTrunc) {
+    return cellCenti === 0 || itemizedCenti === null;
+  }
+  return false;
+}
+
+/**
+ * 提取不经 NFKC、大小写、连字符或空白折叠的原始表面专名标题：
+ * 仅明确相同（零全半角/连接符/空格/别名差异）且无硬冲突的专名才在 baseClusters 中归集。
+ */
+function extractSurfaceProperTitle(item: RawWorkItem): string {
+  let raw = '';
+  if (item.extractedTitleHint && item.extractedTitleHint.trim().length >= 2) {
+    raw = item.extractedTitleHint.trim();
+  } else {
+    const firstLine =
+      cleanSurfaceText(item.cleanedText || item.rawText)
+        .split('\n')[0]
+        ?.trim() ?? '';
+    const leadingBracket = firstLine.match(/^(?:【([^】]{1,40})】|\[([^\]]{1,40})\])/u);
+    if (leadingBracket) {
+      raw = (leadingBracket[1] ?? leadingBracket[2] ?? '').trim();
+    } else {
+      const colonMatch = firstLine.match(/^([^：:\n，,。；;]{2,32}?)\s*[：:](.*)$/u);
+      if (colonMatch) {
+        const prefix = colonMatch[1].trim();
+        const afterColon = colonMatch[2].trim();
+        const isEnum = /^(?:分别是|包括|如下|具体如下|主要有)/u.test(afterColon);
+        if (prefix.replace(/^[《【\[]|[》】\]]$/gu, '').trim() === '标准草案') {
+          const stdMatch = firstLine.match(/《([^》]{2,45})》/u);
+          raw = stdMatch ? stdMatch[1].trim() : prefix;
+        } else if (!isEnum) {
+          raw = prefix;
+        }
+      }
+      if (!raw) {
+        const guillemet = firstLine.match(/《([^》]{2,45})》/u);
+        if (guillemet) {
+          raw = guillemet[1].trim();
+        } else {
+          const firstClause = firstLine.split(/[，,；;。]/u)[0]?.trim() ?? firstLine;
+          raw = truncateCleanly(firstClause, 36);
+        }
+      }
+    }
+  }
+
+  const stripped = raw
+    .replace(LIST_PREFIX_RE, '')
+    .replace(ACTION_PREFIX_RE, '')
+    .replace(/[（(](?:配合|协助)[^)）]*[)）]/gu, '')
+    .replace(/^[【\[《]|[】\]》]$/gu, '')
+    .trim();
+  return stripped || raw || '未命名工作项';
+}
+
+function levenshteinDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const curr = [i];
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    prev = curr;
+  }
+  return prev[n];
+}
+
+const CORE_ANTONYM_PAIRS: ReadonlyArray<[string, string]> = [
+  ['可靠', '安全'],
+  ['硬件', '软件'],
+  ['前端', '后端'],
+  ['前道', '后道'],
+  ['线上', '线下'],
+  ['国内', '国际'],
+  ['纵向', '横向'],
+];
+
+function detectCoreAntonymDifference(textA: string, textB: string): string | null {
+  for (const [left, right] of CORE_ANTONYM_PAIRS) {
+    const aHasL = textA.includes(left);
+    const aHasR = textA.includes(right);
+    const bHasL = textB.includes(left);
+    const bHasR = textB.includes(right);
+    if ((aHasL && !aHasR && bHasR && !bHasL) || (aHasR && !aHasL && bHasL && !bHasR)) {
+      return `${left} vs ${right}`;
+    }
+  }
+  const normA = textA.replace(/进出口/g, '');
+  const normB = textB.replace(/进出口/g, '');
+  if (
+    (normA.includes('进口') && !normA.includes('出口') && normB.includes('出口') && !normB.includes('进口')) ||
+    (normA.includes('出口') && !normA.includes('进口') && normB.includes('进口') && !normB.includes('出口'))
+  ) {
+    return '进口 vs 出口';
+  }
+  return null;
+}
+
+function makeCanonicalSpanPairKey(spanA: SourceSpanId, spanB: SourceSpanId): string {
+  return spanA <= spanB ? `${spanA}::${spanB}` : `${spanB}::${spanA}`;
+}
+
+function hasFullwidthAscii(str: string): boolean {
+  return /[０-９Ａ-Ｚａ-ｚ［］－]/u.test(str);
+}
+
+function inferClusterDomainFamily(
+  cluster: Pick<DisambiguatedCluster, 'canonicalName' | 'actualSpans'>,
+  familyRules: readonly DomainFamilyRule[] = DOMAIN_FAMILY_RULES,
+): DomainFamilyRule | undefined {
+  for (const span of cluster.actualSpans) {
+    const feat = extractFeatures(span);
+    const matched = matchDomainFamily(feat, familyRules);
+    if (matched) {
+      return matched;
+    }
+  }
+  return undefined;
+}
+
+function computeContentStableProjectId(
+  params: {
+    canonicalName: string;
+    shortCode?: string;
+    familyKey?: string;
+    isProperName: boolean;
+    actualSpans: ReadonlyArray<RawWorkItem>;
+  },
+  usedIds: Set<string>,
+): string {
+  const sortedSpans = sortSpansDeterministically([...params.actualSpans]);
+  const firstActual = sortedSpans[0];
+  const slugBase = (params.shortCode ?? params.canonicalName)
+    .replace(/[^\u4e00-\u9fa5A-Za-z0-9]+/gu, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 20);
+
+  let identityKey: string;
+  if (!params.isProperName) {
+    identityKey = `scattered:${firstActual?.spanId ?? ''}:${params.canonicalName
+      .trim()
+      .toLowerCase()}:${firstActual?.categoryId ?? 8}`;
+  } else {
+    const nonBroadShort =
+      params.shortCode && !/^(?:swg26|nqi)$/i.test(params.shortCode) ? params.shortCode : '';
+    const useShortAsPrimary =
+      nonBroadShort &&
+      (params.canonicalName === nonBroadShort ||
+        params.canonicalName.includes(nonBroadShort));
+    identityKey = (
+      params.familyKey ||
+      (useShortAsPrimary ? nonBroadShort : '') ||
+      (params.canonicalName && params.canonicalName !== '未命名工作项'
+        ? params.canonicalName
+        : `${firstActual?.cleanedText ?? ''}:${firstActual?.categoryId ?? 8}`)
+    )
+      .trim()
+      .replace(/\s+/g, ' ')
+      .toLowerCase();
+  }
+
+  const hash6 = fnv1aHash6(identityKey);
+  const baseId = `proj_${slugBase || 'item'}_${hash6}`;
+  let candidateId = baseId;
+  let suffix = 2;
+  while (usedIds.has(candidateId)) {
+    candidateId = `${baseId}_${suffix++}`;
+  }
+  usedIds.add(candidateId);
+  return candidateId;
+}
+
+function applyPrototypeFissionDagOnClusters(
+  clusters: DisambiguatedCluster[],
+  familyRules: readonly DomainFamilyRule[] = DOMAIN_FAMILY_RULES,
+): void {
+  const stripFissionRationales = (rationale: string): string =>
+    rationale
+      .split('；')
+      .filter(
+        (part) =>
+          part.length > 0 &&
+          !part.startsWith('由早期原型「') &&
+          !part.startsWith('中期裂变演化为 '),
+      )
+      .join('；');
+
+  for (const c of clusters) {
+    c.parentProjectId = undefined;
+    c.childProjectIds = [];
+    c.mergeRationale = stripFissionRationales(c.mergeRationale);
+  }
+
+  const familyByClusterId = new Map<string, DomainFamilyRule | undefined>();
+  for (const c of clusters) {
+    familyByClusterId.set(c.projectId, inferClusterDomainFamily(c, familyRules));
+  }
+
+  for (const parent of clusters) {
+    if (parent.actualSpans.length === 0) continue;
+    const parentMonths = parent.actualSpans.map((s) => s.month);
+    const parentMinMonth = Math.min(...parentMonths);
+    const parentMaxMonth = Math.max(...parentMonths);
+
+    const parentFamily = familyByClusterId.get(parent.projectId);
+    const isDomainPrototype = Boolean(parentFamily?.isPrototypeParent);
+    const genericProtoStem =
+      detectPrototypeStem(parent.canonicalName) ??
+      parent.actualSpans.map((s) => detectPrototypeStem(extractLeadTitle(s))).find(Boolean) ??
+      null;
+
+    if (!isDomainPrototype && !genericProtoStem) {
+      continue;
+    }
+
+    const matchedChildren: DisambiguatedCluster[] = [];
+    for (const child of clusters) {
+      if (child.projectId === parent.projectId || child.parentProjectId) continue;
+      if (child.actualSpans.length === 0) continue;
+      const childFamily = familyByClusterId.get(child.projectId);
+      if (childFamily?.isPrototypeParent) continue;
+      if (detectPrototypeStem(child.canonicalName)) continue;
+
+      const childMinMonth = Math.min(...child.actualSpans.map((s) => s.month));
+      if (!(parentMinMonth < childMinMonth && parentMaxMonth <= childMinMonth)) {
+        continue;
+      }
+
+      const domainGroupMatch =
+        isDomainPrototype &&
+        parentFamily?.fissionDomainGroup !== undefined &&
+        parentFamily.fissionDomainGroup === childFamily?.fissionDomainGroup;
+
+      const stemLineageMatch =
+        genericProtoStem !== null &&
+        (child.canonicalName.includes(genericProtoStem) ||
+          child.actualSpans.some((s) => extractLeadTitle(s).includes(genericProtoStem)));
+
+      if (domainGroupMatch || stemLineageMatch) {
+        matchedChildren.push(child);
+      }
+    }
+
+    if (matchedChildren.length >= 2) {
+      for (const child of matchedChildren) {
+        child.parentProjectId = parent.projectId;
+        if (!parent.childProjectIds.includes(child.projectId)) {
+          parent.childProjectIds.push(child.projectId);
+        }
+        const childNote = `由早期原型「${parent.canonicalName}」（${parentMinMonth}–${parentMaxMonth}月）中期裂变演进`;
+        child.mergeRationale = child.mergeRationale
+          ? `${child.mergeRationale}；${childNote}`
+          : childNote;
+      }
+      const parentNote = `中期裂变演化为 ${matchedChildren.length} 个专门化子系统：${matchedChildren
+        .map((c) => c.canonicalName)
+        .join('、')}`;
+      parent.mergeRationale = parent.mergeRationale
+        ? `${parent.mergeRationale}；${parentNote}`
+        : parentNote;
+    }
+  }
+}
+
+function chooseShortCodeForBaseCluster(
+  surfaceTitle: string,
+  slots: IdentitySlots,
+  priorBaseline?: PriorDocxBaseline | null,
+): string | undefined {
+  if (slots.projectYears.length > 0 && !hasFullwidthAscii(surfaceTitle)) {
+    const cleanYearCode = surfaceTitle.match(/^2[0-9][\u4e00-\u9fa5]{2,12}/u);
+    if (cleanYearCode) {
+      return cleanYearCode[0];
+    }
+  }
+  if (priorBaseline?.knownProjectAliases) {
+    for (const known of priorBaseline.knownProjectAliases) {
+      const code = known.canonicalCode.trim();
+      if (code.length >= 2 && (surfaceTitle === code || surfaceTitle.includes(code))) {
+        return code;
+      }
+    }
+  }
+  if (slots.distinctiveEnglishCodes.length > 0) {
+    return slots.distinctiveEnglishCodes[0];
+  }
+  for (const rule of DOMAIN_FAMILY_RULES) {
+    if (rule.shortCode && surfaceTitle === rule.canonicalName) {
+      return rule.shortCode;
+    }
+  }
+  return undefined;
+}
+
+function pickBestCanonicalNameFromClusters(
+  clusters: ReadonlyArray<DisambiguatedCluster>,
+  slotsBySpanId: Readonly<Record<SourceSpanId, IdentitySlots>>,
+  options?: {
+    preferYeared?: boolean;
+    preferEnglishCanonical?: string;
+    preferLatest?: boolean;
+  },
+): { canonicalName: string; shortCode?: string } {
+  const candidates = clusters.map((c) => {
+    const repSlots =
+      (c.actualSpans[0] ? slotsBySpanId[c.actualSpans[0].spanId] : undefined) ??
+      extractIdentitySlots(c.canonicalName);
+    const maxMonth = Math.max(...c.actualSpans.map((s) => s.month), 0);
+    return { cluster: c, slots: repSlots, maxMonth };
+  });
+
+  if (options?.preferLatest) {
+    const sortedLatest = [...candidates].sort(
+      (a, b) => b.maxMonth - a.maxMonth || b.cluster.canonicalName.length - a.cluster.canonicalName.length,
+    );
+    const top = sortedLatest[0];
+    const shortCode =
+      top?.cluster.shortCode ??
+      candidates.map((x) => x.cluster.shortCode).find((s) => s !== undefined);
+    return {
+      canonicalName: top?.cluster.canonicalName ?? '未命名工作项',
+      shortCode,
+    };
+  }
+
+  const scored = [...candidates].sort((a, b) => {
+    const scoreOf = (entry: (typeof candidates)[number]): number => {
+      let score = 0;
+      const name = entry.cluster.canonicalName;
+      if (!hasFullwidthAscii(name)) score += 40;
+      if (entry.slots.projectYears.length > 0) {
+        score += options?.preferYeared ? 60 : 30;
+        if (!/^2[0-9]\s*[-—–－_]/u.test(name)) score += 15;
+      }
+      if (
+        options?.preferEnglishCanonical &&
+        name.includes(options.preferEnglishCanonical)
+      ) {
+        score += 35;
+      }
+      if (entry.slots.distinctiveEnglishCodes.length > 0 && !/\s/.test(name)) {
+        score += 15;
+      }
+      score += Math.min(name.length, 24) * 0.5;
+      score += entry.maxMonth * 0.2;
+      return score;
+    };
+    return scoreOf(b) - scoreOf(a);
+  });
+
+  const best = scored[0];
+  let chosenName = best?.cluster.canonicalName ?? '未命名工作项';
+  if (hasFullwidthAscii(chosenName)) {
+    chosenName = chosenName
+      .normalize('NFKC')
+      .replace(/^(2[0-9])\s*[-—–－_]\s*(?=[\u4e00-\u9fa5])/u, '$1')
+      .trim();
+  }
+  const shortCode =
+    options?.preferEnglishCanonical ??
+    best?.cluster.shortCode ??
+    candidates.map((x) => x.cluster.shortCode).find((s) => s !== undefined);
+  return {
+    canonicalName: chosenName,
+    shortCode,
+  };
+}
+
+export function detectNearDuplicateProperNames(
   bundle: IngestionBundle,
   priorBaseline?: PriorDocxBaseline | null,
-): DisambiguationResult {
+): {
+  baseClusters: DisambiguatedCluster[];
+  candidates: ProperNameMergeCandidate[];
+  identitySlotsBySpanId: Record<SourceSpanId, IdentitySlots>;
+  discardedSpanIds: SourceSpanId[];
+  arbitrations: ArbitrationItem[];
+} {
   const anomalies = collectDeduplicatedAnomalies(bundle);
   const truncatedAnomalySpanIds = new Set(
     anomalies
@@ -1557,15 +2685,33 @@ export function disambiguateProjects(
       .map((a) => a.spanId!),
   );
 
+  const sheetProjectNames = new Set<string>();
+  for (const rep of bundle.reports) {
+    for (const row of rep.projectRows ?? []) {
+      if (row.name && row.name.trim().length >= 2) {
+        sheetProjectNames.add(row.name.trim());
+      }
+    }
+  }
+  const priorAliases = new Set<string>();
+  for (const known of priorBaseline?.knownProjectAliases ?? []) {
+    if (known.canonicalCode && known.canonicalCode.trim().length >= 2) {
+      priorAliases.add(known.canonicalCode.trim());
+    }
+  }
+  const slotContext = { sheetProjectNames, priorAliases };
+
   const validActualItems: RawWorkItem[] = [];
   const validPlanItems: RawWorkItem[] = [];
   const discardedItems: RawWorkItem[] = [];
   const monthCategoryCounts = new Map<string, number>();
+  const identitySlotsBySpanId: Record<SourceSpanId, IdentitySlots> = {};
 
   const sortedReports = [...bundle.reports].sort((a, b) => a.month - b.month);
   for (const report of sortedReports) {
     for (const item of report.actualItems) {
-      if (item.isTruncatedFragment || truncatedAnomalySpanIds.has(item.spanId)) {
+      identitySlotsBySpanId[item.spanId] = extractIdentitySlots(item, slotContext);
+      if (shouldDiscardAsFragment(item, truncatedAnomalySpanIds)) {
         discardedItems.push(item);
       } else {
         validActualItems.push(item);
@@ -1574,6 +2720,7 @@ export function disambiguateProjects(
       }
     }
     for (const pItem of report.planItems) {
+      identitySlotsBySpanId[pItem.spanId] = extractIdentitySlots(pItem, slotContext);
       if (pItem.isTruncatedFragment || truncatedAnomalySpanIds.has(pItem.spanId)) {
         discardedItems.push(pItem);
       } else {
@@ -1587,192 +2734,134 @@ export function disambiguateProjects(
   const planFeatures = validPlanItems.map((item) => extractFeatures(item, yearCtx));
   const idf = buildIdfMap([...actualFeatures, ...planFeatures]);
 
-  // Phase 1: 基于领域词干族（Domain Stem Family）与 Signal A / Signal B 的跨类别全局聚类
-  const workingClusters: WorkingCluster[] = [];
-  const familyClusterMap = new Map<string, WorkingCluster>();
-  const SIMILARITY_MERGE_THRESHOLD = 0.42;
+  // Phase 1: 构建 baseClusters（散活逐条独立；仅原始表面标题严格相同且零冲突的明确专名归集）
+  interface BaseWorkingGroup {
+    id: string;
+    surfaceTitle: string;
+    isProperName: boolean;
+    shortCode?: string;
+    familyRule?: DomainFamilyRule;
+    actualFeatures: ExtractedItemFeatures[];
+    planBridgeSpans: RawWorkItem[];
+    unambiguousPlanSpans: Set<string>;
+    rationales: string[];
+  }
+
+  const baseGroups: BaseWorkingGroup[] = [];
+  const exactProperBySurfaceTitle = new Map<string, BaseWorkingGroup[]>();
 
   for (const feat of actualFeatures) {
-    const matchedRule = matchDomainFamily(feat, yearCtx.familyRules);
-    if (matchedRule) {
-      let existing = familyClusterMap.get(matchedRule.familyKey);
-      if (!existing) {
-        existing = {
-          id: '',
-          familyRule: matchedRule,
-          canonicalName: matchedRule.canonicalName,
-          shortCode: matchedRule.shortCode,
-          actualFeatures: [feat],
-          planBridgeSpans: [],
-          unambiguousPlanSpans: new Set(),
-          confidence: matchedRule.confidence,
-          rationales: [`命中仪综所领域演进词干族「${matchedRule.canonicalName}」`],
-          childProjectIds: [],
-        };
-        familyClusterMap.set(matchedRule.familyKey, existing);
-        workingClusters.push(existing);
-      } else {
-        existing.actualFeatures.push(feat);
-      }
-      continue;
-    }
+    const slots = identitySlotsBySpanId[feat.item.spanId];
+    const surfaceTitle = extractSurfaceProperTitle(feat.item);
+    const matchedFamily = slots.isProperName
+      ? matchDomainFamily(feat, DOMAIN_FAMILY_RULES)
+      : undefined;
 
-    let bestCluster: WorkingCluster | undefined;
-    let bestSim = 0;
-    let bestReason = '';
-
-    for (const candidate of workingClusters) {
-      if (candidate.familyRule) continue;
-
-      const coOccursSameMonthCat = candidate.actualFeatures.some(
-        (af) =>
-          af.item.month === feat.item.month && af.item.categoryId === feat.item.categoryId,
-      );
-
-      let clusterMaxSim = 0;
-      let clusterReason = '';
-      let conflict = false;
-
-      for (const member of candidate.actualFeatures) {
-        if (hasHardCodeConflict(member, feat)) {
-          conflict = true;
+    if (slots.isProperName) {
+      const existingList = exactProperBySurfaceTitle.get(surfaceTitle) ?? [];
+      let targetGroup: BaseWorkingGroup | undefined;
+      for (const candidateGroup of existingList) {
+        const groupSlots = [
+          ...candidateGroup.actualFeatures.map((af) => identitySlotsBySpanId[af.item.spanId]),
+          slots,
+        ];
+        if (!checkGroupIdentityConflict(groupSlots).conflict) {
+          targetGroup = candidateGroup;
           break;
         }
-        const { score, reason, sharedCode } = computePairSimilarity(member, feat, idf);
-        if (coOccursSameMonthCat && !sharedCode && score < 0.72) {
-          continue;
-        }
-        if (score > clusterMaxSim) {
-          clusterMaxSim = score;
-          clusterReason = reason;
-        }
       }
 
-      if (!conflict && clusterMaxSim >= SIMILARITY_MERGE_THRESHOLD && clusterMaxSim > bestSim) {
-        bestSim = clusterMaxSim;
-        bestCluster = candidate;
-        bestReason = clusterReason;
+      if (targetGroup) {
+        targetGroup.actualFeatures.push(feat);
+        if (!targetGroup.familyRule && matchedFamily) {
+          targetGroup.familyRule = matchedFamily;
+        }
+        if (!targetGroup.rationales.includes('跨月明确相同专名归集')) {
+          targetGroup.rationales.push('跨月明确相同专名归集');
+        }
+        continue;
       }
-    }
 
-    if (bestCluster) {
-      bestCluster.actualFeatures.push(feat);
-      bestCluster.confidence = Math.min(
-        bestCluster.confidence,
-        Math.max(0.74, Math.min(bestSim, 0.96)),
-      );
-      if (!bestCluster.rationales.includes(bestReason)) {
-        bestCluster.rationales.push(bestReason);
-      }
-    } else {
-      workingClusters.push({
+      const newGroup: BaseWorkingGroup = {
         id: '',
-        canonicalName: feat.leadTitle,
+        surfaceTitle,
+        isProperName: true,
+        shortCode: chooseShortCodeForBaseCluster(surfaceTitle, slots, priorBaseline),
+        familyRule: matchedFamily,
         actualFeatures: [feat],
         planBridgeSpans: [],
         unambiguousPlanSpans: new Set(),
-        confidence: 0.96,
-        rationales: ['独立工作项目条目'],
-        childProjectIds: [],
+        rationales: ['独立专名项目条目'],
+      };
+      existingList.push(newGroup);
+      exactProperBySurfaceTitle.set(surfaceTitle, existingList);
+      baseGroups.push(newGroup);
+    } else {
+      baseGroups.push({
+        id: '',
+        surfaceTitle,
+        isProperName: false,
+        actualFeatures: [feat],
+        planBridgeSpans: [],
+        unambiguousPlanSpans: new Set(),
+        rationales: ['独立日常工作事项'],
       });
     }
   }
 
-  // Phase 2: Signal C — 下月工作计划跨月别名桥接（M月 R13:R20 -> M+1月 R3:R10）
+  // 将无歧义下月计划挂载到最佳匹配的专名 baseGroup（仅供对照与跨类线索，不计入工时）
+  const toProbeWorkingCluster = (g: BaseWorkingGroup): WorkingCluster => ({
+    id: g.id,
+    familyRule: g.familyRule,
+    canonicalName: g.surfaceTitle,
+    shortCode: g.shortCode,
+    actualFeatures: g.actualFeatures,
+    planBridgeSpans: g.planBridgeSpans,
+    unambiguousPlanSpans: g.unambiguousPlanSpans,
+    confidence: 0.96,
+    rationales: g.rationales,
+    childProjectIds: [],
+  });
+
   for (const pFeat of planFeatures) {
-    const planMonth = pFeat.item.month;
+    const pSlots = identitySlotsBySpanId[pFeat.item.spanId];
     const compound = isCompoundMultiProjectPlan(pFeat.item.cleanedText);
-
-    if (!compound) {
-      const earlyMatches: Array<{ cluster: WorkingCluster; score: number }> = [];
-      const nextMatches: Array<{ cluster: WorkingCluster; score: number }> = [];
-
-      for (const wc of workingClusters) {
-        const months = wc.actualFeatures.map((f) => f.item.month);
-        const minM = Math.min(...months);
-        const maxM = Math.max(...months);
-        const affinity = clusterMaxAffinityToPlan(wc, pFeat, idf, yearCtx.familyRules);
-        if (affinity < 0.36) continue;
-
-        if (minM <= planMonth) {
-          earlyMatches.push({ cluster: wc, score: affinity });
-        }
-        if (maxM >= planMonth + 1 && minM >= planMonth + 1 && minM <= planMonth + 2) {
-          nextMatches.push({ cluster: wc, score: affinity });
-        }
-      }
-
-      earlyMatches.sort((a, b) => b.score - a.score);
-      nextMatches.sort((a, b) => b.score - a.score);
-
-      if (earlyMatches.length === 1 && nextMatches.length === 1) {
-        const earlyC = earlyMatches[0].cluster;
-        const nextC = nextMatches[0].cluster;
-        if (earlyC !== nextC) {
-          const earlyMonths = new Set(earlyC.actualFeatures.map((f) => f.item.month));
-          const hasMonthOverlap = nextC.actualFeatures.some((f) => earlyMonths.has(f.item.month));
-          const hasConflict = earlyC.actualFeatures.some((ef) =>
-            nextC.actualFeatures.some((nf) => hasHardCodeConflict(ef, nf)),
-          );
-          const bothLockedDifferentFamilies =
-            earlyC.familyRule &&
-            nextC.familyRule &&
-            earlyC.familyRule.familyKey !== nextC.familyRule.familyKey;
-
-          if (!hasMonthOverlap && !hasConflict && !bothLockedDifferentFamilies) {
-            earlyC.actualFeatures.push(...nextC.actualFeatures);
-            earlyC.planBridgeSpans.push(...nextC.planBridgeSpans, pFeat.item);
-            earlyC.unambiguousPlanSpans.add(pFeat.item.spanId);
-            if (!earlyC.familyRule && nextC.familyRule) {
-              earlyC.familyRule = nextC.familyRule;
-            }
-            const bridgeConf = Number(
-              Math.min(0.86, (earlyMatches[0].score + nextMatches[0].score) / 2).toFixed(2),
-            );
-            earlyC.confidence = earlyC.familyRule
-              ? earlyC.familyRule.confidence
-              : Math.max(0.76, bridgeConf);
-            earlyC.rationales.push(
-              `经 ${planMonth} 月下月工作计划“${pFeat.leadTitle}”跨月别名桥接归并`,
-            );
-
-            const idx = workingClusters.indexOf(nextC);
-            if (idx >= 0) {
-              workingClusters.splice(idx, 1);
-            }
-            continue;
-          }
-        }
-      }
-    }
-
-    let topCluster: WorkingCluster | undefined;
+    let topGroup: BaseWorkingGroup | undefined;
     let topAffinity = 0;
     let secondAffinity = 0;
 
-    for (const wc of workingClusters) {
-      const affinity = clusterMaxAffinityToPlan(wc, pFeat, idf, yearCtx.familyRules);
+    for (const bg of baseGroups) {
+      if (!bg.isProperName) continue;
+      const groupSlots = bg.actualFeatures.map((af) => identitySlotsBySpanId[af.item.spanId]);
+      if (checkGroupIdentityConflict([...groupSlots, pSlots]).conflict) continue;
+
+      const affinity = clusterMaxAffinityToPlan(
+        toProbeWorkingCluster(bg),
+        pFeat,
+        idf,
+        DOMAIN_FAMILY_RULES,
+      );
       if (affinity > topAffinity) {
         secondAffinity = topAffinity;
         topAffinity = affinity;
-        topCluster = wc;
+        topGroup = bg;
       } else if (affinity > secondAffinity) {
         secondAffinity = affinity;
       }
     }
 
-    if (topCluster && topAffinity >= 0.38) {
-      if (!topCluster.planBridgeSpans.some((s) => s.spanId === pFeat.item.spanId)) {
-        topCluster.planBridgeSpans.push(pFeat.item);
+    if (topGroup && topAffinity >= 0.38) {
+      if (!topGroup.planBridgeSpans.some((s) => s.spanId === pFeat.item.spanId)) {
+        topGroup.planBridgeSpans.push(pFeat.item);
       }
       if (!compound && topAffinity - secondAffinity >= 0.15) {
-        topCluster.unambiguousPlanSpans.add(pFeat.item.spanId);
+        topGroup.unambiguousPlanSpans.add(pFeat.item.spanId);
       }
     }
   }
 
-  // Phase 3: 确定性命名与 ID 分配
-  workingClusters.sort((a, b) => {
+  // 确定性排序与内容稳定 projectId 分配
+  baseGroups.sort((a, b) => {
     const minA = Math.min(...a.actualFeatures.map((f) => f.item.month));
     const minB = Math.min(...b.actualFeatures.map((f) => f.item.month));
     if (minA !== minB) return minA - minB;
@@ -1784,170 +2873,1011 @@ export function disambiguateProjects(
     );
   });
 
-  const usedIds = new Set<string>();
-  for (let i = 0; i < workingClusters.length; i++) {
-    const wc = workingClusters[i];
-    const rep = chooseRepresentativeName(wc.actualFeatures, wc.familyRule, priorBaseline);
-    wc.canonicalName = rep.canonicalName;
-    wc.shortCode = rep.shortCode ?? wc.shortCode;
-
-    const slugBase = (wc.shortCode ?? wc.canonicalName)
-      .replace(/[^\u4e00-\u9fa5A-Za-z0-9]+/gu, '_')
-      .replace(/^_+|_+$/g, '')
-      .slice(0, 20);
-    const nonBroadShortCode =
-      wc.shortCode && !/^(?:swg26|nqi)$/i.test(wc.shortCode) ? wc.shortCode : '';
-    const primaryIdentity = (
-      wc.familyRule?.familyKey ||
-      nonBroadShortCode ||
-      (wc.canonicalName && wc.canonicalName !== '未命名工作项' ? wc.canonicalName : '')
-    )
-      .trim()
-      .replace(/\s+/g, ' ')
-      .toLowerCase();
-    const sortedActualForKey = sortSpansDeterministically(wc.actualFeatures.map((f) => f.item));
-    const firstActual = sortedActualForKey[0];
-    const fallbackIdentity = `${(firstActual?.cleanedText ?? '')
-      .trim()
-      .replace(/\s+/g, ' ')
-      .toLowerCase()}:${firstActual?.categoryId ?? 8}`;
-    const hash6 = fnv1aHash6(primaryIdentity || fallbackIdentity);
-
-    const baseId = `proj_${slugBase || 'item'}_${hash6}`;
-    let candidateId = baseId;
-    let suffix = 2;
-    while (usedIds.has(candidateId)) {
-      candidateId = `${baseId}_${suffix++}`;
-    }
-    usedIds.add(candidateId);
-    wc.id = candidateId;
+  const usedBaseIds = new Set<string>();
+  const baseClusters: DisambiguatedCluster[] = baseGroups.map((bg) => {
+    const actualSpans = sortSpansDeterministically(bg.actualFeatures.map((f) => f.item));
+    const planBridgeSpans = sortSpansDeterministically(bg.planBridgeSpans);
+    const exactFamilyKey =
+      bg.familyRule && bg.surfaceTitle === bg.familyRule.canonicalName
+        ? bg.familyRule.familyKey
+        : undefined;
+    const projectId = computeContentStableProjectId(
+      {
+        canonicalName: bg.surfaceTitle,
+        shortCode: bg.shortCode,
+        familyKey: exactFamilyKey,
+        isProperName: bg.isProperName,
+        actualSpans,
+      },
+      usedBaseIds,
+    );
+    bg.id = projectId;
 
     if (
+      bg.isProperName &&
       priorBaseline?.knownProjectAliases?.some(
         (k) =>
-          wc.canonicalName.includes(k.canonicalCode) ||
-          (wc.shortCode && k.canonicalCode.includes(wc.shortCode)),
+          bg.surfaceTitle.includes(k.canonicalCode) ||
+          (bg.shortCode !== undefined && k.canonicalCode.includes(bg.shortCode)),
       )
     ) {
-      wc.rationales.push(`对齐 ${priorBaseline.year ?? '上年'} 年度考核表延续项目基线`);
-    }
-  }
-
-  // Phase 4: 原型裂变（Prototype Fission 1-to-N DAG）推导
-  for (const parent of workingClusters) {
-    const parentMonths = parent.actualFeatures.map((f) => f.item.month);
-    const parentMinMonth = Math.min(...parentMonths);
-    const parentMaxMonth = Math.max(...parentMonths);
-
-    const isDomainPrototype = Boolean(parent.familyRule?.isPrototypeParent);
-    const genericProtoStem =
-      detectPrototypeStem(parent.canonicalName) ??
-      parent.actualFeatures.map((f) => detectPrototypeStem(f.leadTitle)).find(Boolean) ??
-      null;
-
-    if (!isDomainPrototype && !genericProtoStem) {
-      continue;
+      bg.rationales.push(`对齐 ${priorBaseline.year ?? '上年'} 年度考核表延续项目基线`);
     }
 
-    const matchedChildren: WorkingCluster[] = [];
-    for (const child of workingClusters) {
-      if (child.id === parent.id || child.parentProjectId) continue;
-      if (child.familyRule?.isPrototypeParent) continue;
-      if (detectPrototypeStem(child.canonicalName)) continue;
-
-      const childMinMonth = Math.min(...child.actualFeatures.map((f) => f.item.month));
-      if (!(parentMinMonth < childMinMonth && parentMaxMonth <= childMinMonth)) {
-        continue;
-      }
-
-      const domainGroupMatch =
-        isDomainPrototype &&
-        parent.familyRule?.fissionDomainGroup !== undefined &&
-        parent.familyRule.fissionDomainGroup === child.familyRule?.fissionDomainGroup;
-
-      const stemLineageMatch =
-        genericProtoStem !== null &&
-        (child.canonicalName.includes(genericProtoStem) ||
-          child.actualFeatures.some((f) => f.leadTitle.includes(genericProtoStem)));
-
-      if (domainGroupMatch || stemLineageMatch) {
-        matchedChildren.push(child);
-      }
-    }
-
-    if (matchedChildren.length >= 2) {
-      for (const child of matchedChildren) {
-        child.parentProjectId = parent.id;
-        if (!parent.childProjectIds.includes(child.id)) {
-          parent.childProjectIds.push(child.id);
-        }
-        child.rationales.push(
-          `由早期原型「${parent.canonicalName}」（${parentMinMonth}–${parentMaxMonth}月）中期裂变演进`,
-        );
-      }
-      parent.rationales.push(
-        `中期裂变演化为 ${matchedChildren.length} 个专门化子系统：${matchedChildren
-          .map((c) => c.canonicalName)
-          .join('、')}`,
-      );
-    }
-  }
-
-  // Phase 5: 组装标准契约输出 DisambiguatedCluster[] 与全量 ArbitrationItem[]
-  const clusters: DisambiguatedCluster[] = workingClusters.map((wc) => {
-    const actualSpans = sortSpansDeterministically(wc.actualFeatures.map((f) => f.item));
-    const planBridgeSpans = sortSpansDeterministically(wc.planBridgeSpans);
-    const rep = chooseRepresentativeName(wc.actualFeatures, wc.familyRule, priorBaseline);
+    const { primaryCategoryId, observedCategories } = computeCategoriesForCluster(
+      actualSpans,
+      planBridgeSpans,
+      bg.unambiguousPlanSpans,
+      monthCategoryCounts,
+    );
     const aliases = Array.from(
       new Set([
-        ...rep.aliases,
-        ...wc.planBridgeSpans
+        bg.surfaceTitle,
+        ...planBridgeSpans
           .map((p) => stripActionAndNoise(extractLeadTitle(p)))
           .filter((t) => t.length >= 2),
       ]),
     );
 
-    const { primaryCategoryId, observedCategories } = computeCategoriesForCluster(
-      actualSpans,
-      planBridgeSpans,
-      wc.unambiguousPlanSpans,
-      monthCategoryCounts,
-    );
-
-    const uniqueActualTitles = new Set(wc.actualFeatures.map((f) => f.normalizedLead));
-    const finalConfidence =
-      uniqueActualTitles.size <= 1
-        ? Math.max(wc.confidence, 0.95)
-        : Number(wc.confidence.toFixed(2));
-
     return {
-      projectId: wc.id,
-      canonicalName: wc.canonicalName,
-      shortCode: wc.shortCode,
-      aliases: aliases.length > 0 ? aliases : [wc.canonicalName],
+      projectId,
+      canonicalName: bg.surfaceTitle,
+      ...(bg.shortCode ? { shortCode: bg.shortCode } : {}),
+      aliases,
       primaryCategoryId,
       observedCategories,
-      parentProjectId: wc.parentProjectId,
-      childProjectIds: [...wc.childProjectIds],
-      confidence: finalConfidence,
+      childProjectIds: [],
+      confidence: 0.96,
       actualSpans,
       planBridgeSpans,
-      mergeRationale: Array.from(new Set(wc.rationales)).join('；'),
+      mergeRationale: Array.from(new Set(bg.rationales)).join('；'),
     };
   });
 
+  applyPrototypeFissionDagOnClusters(baseClusters, DOMAIN_FAMILY_RULES);
+
+  // Phase 2: 生成专名异写合并候选 ProperNameMergeCandidate[]（疑似异写在采纳前保持独立）
+  const baseClusterOrder = new Map(baseClusters.map((c, idx) => [c.projectId, idx]));
+  const baseClusterById = new Map(baseClusters.map((c) => [c.projectId, c]));
+  const baseGroupById = new Map(baseGroups.map((g) => [g.id, g]));
+
+  const getClusterSlots = (cluster: DisambiguatedCluster): IdentitySlots[] =>
+    cluster.actualSpans.map(
+      (s) => identitySlotsBySpanId[s.spanId] ?? extractIdentitySlots(s, slotContext),
+    );
+  const getPrimarySlots = (cluster: DisambiguatedCluster): IdentitySlots =>
+    getClusterSlots(cluster)[0] ?? extractIdentitySlots(cluster.canonicalName, slotContext);
+
+  interface DraftCandidate {
+    entityIds: string[];
+    planBridgeSpans: RawWorkItem[];
+    recommendedCanonicalName: string;
+    recommendedShortCode?: string;
+    confidence: number;
+    highConfidencePrecheck: boolean;
+    isAmbiguousCompetingAnchor: boolean;
+    competingGroupKey?: string;
+    matchKinds: Set<ProperNameCandidateMatchKind>;
+    rationales: string[];
+    conflictReasons: string[];
+  }
+
+  const draftCandidates: DraftCandidate[] = [];
+  const coveredEntityKeySet = new Set<string>();
+  const coveredPairSet = new Set<string>();
+
+  const sortEntityIds = (ids: Iterable<string>): string[] =>
+    Array.from(new Set(ids)).sort(
+      (a, b) => (baseClusterOrder.get(a) ?? 0) - (baseClusterOrder.get(b) ?? 0),
+    );
+  const markCoveredPairs = (ids: ReadonlyArray<string>): void => {
+    for (let i = 0; i < ids.length; i++) {
+      for (let j = i + 1; j < ids.length; j++) {
+        coveredPairSet.add(makeCanonicalSpanPairKey(ids[i], ids[j]));
+      }
+    }
+  };
+  const isPairAlreadyCovered = (idA: string, idB: string): boolean =>
+    coveredPairSet.has(makeCanonicalSpanPairKey(idA, idB));
+
+  const properClusters = baseClusters.filter((c) => baseGroupById.get(c.projectId)?.isProperName);
+
+  // Generator A: 领域词干族候选（domain_family_alias），受 O(k^2) checkGroupIdentityConflict 与多锚点竞争严格把关
+  for (const rule of DOMAIN_FAMILY_RULES) {
+    const matched = properClusters.filter(
+      (c) => baseGroupById.get(c.projectId)?.familyRule?.familyKey === rule.familyKey,
+    );
+    if (matched.length < 2) continue;
+
+    const wholeFamilyConflict = checkGroupIdentityConflict(
+      matched.flatMap(getClusterSlots),
+    ).conflict;
+
+    const candidateSubgroups: DisambiguatedCluster[][] = [];
+    if (!wholeFamilyConflict) {
+      candidateSubgroups.push(matched);
+    } else {
+      // 家族内存在硬冲突锚点（如 23医养康 vs 24医养康 + 无年份医养康）：按兼容边逐对生成候选，交由全局竞争锚点消解，严禁按月序贪心吞并
+      for (let i = 0; i < matched.length; i += 1) {
+        for (let j = i + 1; j < matched.length; j += 1) {
+          const pairSlots = [...getClusterSlots(matched[i]), ...getClusterSlots(matched[j])];
+          if (!checkGroupIdentityConflict(pairSlots).conflict) {
+            candidateSubgroups.push([matched[i], matched[j]]);
+          }
+        }
+      }
+    }
+
+    for (const sg of candidateSubgroups) {
+      if (sg.length < 2) continue;
+      const entityIds = sortEntityIds(sg.map((c) => c.projectId));
+      const key = entityIds.join('|');
+      if (coveredEntityKeySet.has(key)) continue;
+
+      const familyPlans = planFeatures
+        .filter((pf) => {
+          if (matchDomainFamily(pf, DOMAIN_FAMILY_RULES)?.familyKey !== rule.familyKey) {
+            return false;
+          }
+          const pSlots = identitySlotsBySpanId[pf.item.spanId];
+          return !checkGroupIdentityConflict([...sg.flatMap(getClusterSlots), pSlots]).conflict;
+        })
+        .map((pf) => pf.item);
+
+      for (const pItem of familyPlans) {
+        const alreadyAttached = sg.some((c) =>
+          c.planBridgeSpans.some((ps) => ps.spanId === pItem.spanId),
+        );
+        if (!alreadyAttached) {
+          sg[sg.length - 1].planBridgeSpans = sortSpansDeterministically([
+            ...sg[sg.length - 1].planBridgeSpans,
+            pItem,
+          ]);
+        }
+      }
+
+      const matchKinds = new Set<ProperNameCandidateMatchKind>(['domain_family_alias']);
+      if (familyPlans.length > 0) {
+        matchKinds.add('plan_bridge');
+      }
+      if (
+        rule.shortCode &&
+        sg.filter((c) =>
+          getClusterSlots(c).some((sl) => sl.distinctiveEnglishCodes.includes(rule.shortCode!)),
+        ).length >= 2
+      ) {
+        matchKinds.add('english_code_alias');
+      }
+
+      const repForSubgroup = wholeFamilyConflict
+        ? pickBestCanonicalNameFromClusters(sg, identitySlotsBySpanId, { preferYeared: true })
+        : { canonicalName: rule.canonicalName, shortCode: rule.shortCode };
+
+      coveredEntityKeySet.add(key);
+      markCoveredPairs(entityIds);
+      draftCandidates.push({
+        entityIds,
+        planBridgeSpans: familyPlans,
+        recommendedCanonicalName: repForSubgroup.canonicalName,
+        recommendedShortCode: repForSubgroup.shortCode ?? rule.shortCode,
+        confidence: rule.confidence,
+        highConfidencePrecheck: true,
+        isAmbiguousCompetingAnchor: false,
+        matchKinds,
+        rationales: [`命中领域专名演进词干族「${repForSubgroup.canonicalName}」且成员间零硬冲突`],
+        conflictReasons: [],
+      });
+    }
+  }
+
+  // Generator B: 规范化全等专名与有区分度英文代号别名（exact_normalized_proper_name / english_code_alias）
+  for (let i = 0; i < properClusters.length; i++) {
+    for (let j = i + 1; j < properClusters.length; j++) {
+      const cA = properClusters[i];
+      const cB = properClusters[j];
+      if (isPairAlreadyCovered(cA.projectId, cB.projectId)) continue;
+
+      const slotsA = getPrimarySlots(cA);
+      const slotsB = getPrimarySlots(cB);
+      const combinedSlots = [...getClusterSlots(cA), ...getClusterSlots(cB)];
+      if (checkGroupIdentityConflict(combinedSlots).conflict) continue;
+      if (detectCoreAntonymDifference(slotsA.strippedStem, slotsB.strippedStem)) continue;
+
+      const scopeConflict =
+        slotsA.scopeSuffix !== undefined &&
+        slotsB.scopeSuffix !== undefined &&
+        slotsA.scopeSuffix !== slotsB.scopeSuffix;
+      if (scopeConflict) continue;
+
+      const compactStemA = slotsA.strippedStem.replace(/[-_\s]+/g, '');
+      const compactStemB = slotsB.strippedStem.replace(/[-_\s]+/g, '');
+      const sameYearState =
+        (slotsA.projectYears.length === 0 && slotsB.projectYears.length === 0) ||
+        (slotsA.projectYears.length > 0 &&
+          slotsB.projectYears.length > 0 &&
+          slotsA.projectYears.some((y) => slotsB.projectYears.includes(y)));
+
+      const isExactNormalized =
+        compactStemA.length >= 2 &&
+        compactStemA === compactStemB &&
+        sameYearState &&
+        slotsA.scopeSuffix === slotsB.scopeSuffix;
+
+      const sharedStrictEng = slotsA.distinctiveEnglishCodes.find(
+        (code) =>
+          !/^(?:swg26|nqi)$/i.test(code) &&
+          slotsB.distinctiveEnglishCodes.some((cb) => cb.toLowerCase() === code.toLowerCase()),
+      );
+
+      if (!isExactNormalized && !sharedStrictEng) continue;
+
+      let englishCodeCoreAligned = false;
+      if (!isExactNormalized && sharedStrictEng) {
+        const stripEngAndDecor = (stem: string): string =>
+          stem
+            .replace(
+              new RegExp(sharedStrictEng.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'),
+              '',
+            )
+            .replace(/[^A-Za-z0-9\u4e00-\u9fa5]+/gu, '')
+            .replace(/(?:系统|平台|软件|项目|课题|专项)$/u, '');
+        const coreA = stripEngAndDecor(compactStemA);
+        const coreB = stripEngAndDecor(compactStemB);
+        englishCodeCoreAligned =
+          coreA.length === 0 ||
+          coreB.length === 0 ||
+          coreA === coreB ||
+          (coreA.length >= 2 &&
+            coreB.length >= 2 &&
+            (coreA.includes(coreB) || coreB.includes(coreA)));
+
+        // 若双方去除共同缩写后的中文核心词完全无交集（如 PCCT专题调研报告 vs PCCT球管热设计仿真），不生成合并候选
+        if (!englishCodeCoreAligned) {
+          let hasChineseBigramOverlap = false;
+          for (let k = 0; k + 2 <= coreA.length; k += 1) {
+            const bg = coreA.slice(k, k + 2);
+            if (/^[\u4e00-\u9fa5]{2}$/u.test(bg) && coreB.includes(bg)) {
+              hasChineseBigramOverlap = true;
+              break;
+            }
+          }
+          if (!hasChineseBigramOverlap) {
+            continue;
+          }
+        }
+      }
+
+      const entityIds = sortEntityIds([cA.projectId, cB.projectId]);
+      const key = entityIds.join('|');
+      if (coveredEntityKeySet.has(key)) continue;
+
+      const matchKinds = new Set<ProperNameCandidateMatchKind>();
+      if (isExactNormalized) matchKinds.add('exact_normalized_proper_name');
+      if (sharedStrictEng) matchKinds.add('english_code_alias');
+
+      const bestRep = pickBestCanonicalNameFromClusters([cA, cB], identitySlotsBySpanId, {
+        preferYeared: slotsA.projectYears.length > 0 || slotsB.projectYears.length > 0,
+        preferEnglishCanonical: sharedStrictEng,
+      });
+
+      const allowHighConfidence = isExactNormalized || englishCodeCoreAligned;
+
+      coveredEntityKeySet.add(key);
+      markCoveredPairs(entityIds);
+      draftCandidates.push({
+        entityIds,
+        planBridgeSpans: [],
+        recommendedCanonicalName: bestRep.canonicalName,
+        recommendedShortCode: bestRep.shortCode,
+        confidence: isExactNormalized ? 0.98 : allowHighConfidence ? 0.94 : 0.68,
+        highConfidencePrecheck: allowHighConfidence,
+        isAmbiguousCompetingAnchor: false,
+        matchKinds,
+        rationales: [
+          isExactNormalized
+            ? `规范化专名词干一致（${cA.canonicalName} / ${cB.canonicalName}）`
+            : allowHighConfidence
+              ? `共享明确系统英文代号「${sharedStrictEng}」且核心词干一致`
+              : `共享英文缩写「${sharedStrictEng}」但业务表述不同，仅供人工核对`,
+        ],
+        conflictReasons: [],
+      });
+    }
+  }
+
+  // Generator C: 立项年份锚点补全与多锚点竞争保护（year_anchor_completion，§4.3.7 & E01）
+  const yearedClusters = properClusters.filter((c) => getPrimarySlots(c).projectYears.length > 0);
+  const yearlessClusters = properClusters.filter(
+    (c) => getPrimarySlots(c).projectYears.length === 0,
+  );
+
+  for (const uCluster of yearlessClusters) {
+    const uSlots = getPrimarySlots(uCluster);
+    const uCompactStem = uSlots.strippedStem.replace(/[-_\s]+/g, '');
+    if (uCompactStem.length < 2) continue;
+
+    const anchorsByYear = new Map<string, DisambiguatedCluster[]>();
+    for (const yCluster of yearedClusters) {
+      const ySlots = getPrimarySlots(yCluster);
+      const yCompactStem = ySlots.strippedStem.replace(/[-_\s]+/g, '');
+      if (yCompactStem !== uCompactStem) continue;
+      if (detectCoreAntonymDifference(uCompactStem, yCompactStem)) continue;
+      if (
+        checkGroupIdentityConflict([...getClusterSlots(uCluster), ...getClusterSlots(yCluster)])
+          .conflict
+      ) {
+        continue;
+      }
+      for (const yr of ySlots.projectYears) {
+        const list = anchorsByYear.get(yr) ?? [];
+        list.push(yCluster);
+        anchorsByYear.set(yr, list);
+      }
+    }
+
+    const matchingYears = Array.from(anchorsByYear.keys()).sort();
+    if (matchingYears.length === 0) continue;
+
+    if (matchingYears.length === 1) {
+      const yr = matchingYears[0];
+      const anchorGroup = anchorsByYear.get(yr)!;
+      const anchorRepPick = pickBestCanonicalNameFromClusters(anchorGroup, identitySlotsBySpanId, {
+        preferYeared: true,
+      });
+      const anchorRepCluster =
+        anchorGroup.find((c) => c.canonicalName === anchorRepPick.canonicalName) ?? anchorGroup[0];
+      if (isPairAlreadyCovered(anchorRepCluster.projectId, uCluster.projectId)) continue;
+
+      const anchorSlots = getPrimarySlots(anchorRepCluster);
+      const scopeMismatch =
+        uSlots.scopeSuffix !== undefined &&
+        anchorSlots.scopeSuffix !== undefined &&
+        uSlots.scopeSuffix !== anchorSlots.scopeSuffix;
+
+      const entityIds = sortEntityIds([anchorRepCluster.projectId, uCluster.projectId]);
+      const key = entityIds.join('|');
+      if (coveredEntityKeySet.has(key)) continue;
+
+      coveredEntityKeySet.add(key);
+      markCoveredPairs(entityIds);
+      draftCandidates.push({
+        entityIds,
+        planBridgeSpans: [],
+        recommendedCanonicalName: anchorRepPick.canonicalName,
+        recommendedShortCode: anchorRepPick.shortCode ?? anchorRepPick.canonicalName,
+        confidence: scopeMismatch ? 0.72 : 0.96,
+        highConfidencePrecheck: !scopeMismatch,
+        isAmbiguousCompetingAnchor: false,
+        matchKinds: new Set(['year_anchor_completion']),
+        rationales: [
+          `无年份专名「${uCluster.canonicalName}」唯一命中 ${yr} 年立项锚点「${anchorRepPick.canonicalName}」`,
+        ],
+        conflictReasons: scopeMismatch
+          ? [`业务范围后缀差异（${uSlots.scopeSuffix} vs ${anchorSlots.scopeSuffix}）`]
+          : [],
+      });
+    } else {
+      const competingGroupKey = `competing_year:${uCluster.projectId}`;
+      for (const yr of matchingYears) {
+        const anchorGroup = anchorsByYear.get(yr)!;
+        const anchorRepPick = pickBestCanonicalNameFromClusters(
+          anchorGroup,
+          identitySlotsBySpanId,
+          { preferYeared: true },
+        );
+        const anchorRepCluster =
+          anchorGroup.find((c) => c.canonicalName === anchorRepPick.canonicalName) ??
+          anchorGroup[0];
+        const entityIds = sortEntityIds([anchorRepCluster.projectId, uCluster.projectId]);
+        const key = `${entityIds.join('|')}:${yr}`;
+        if (coveredEntityKeySet.has(key)) continue;
+        coveredEntityKeySet.add(key);
+        markCoveredPairs(entityIds);
+
+        draftCandidates.push({
+          entityIds,
+          planBridgeSpans: [],
+          recommendedCanonicalName: anchorRepPick.canonicalName,
+          recommendedShortCode: anchorRepPick.shortCode ?? anchorRepPick.canonicalName,
+          confidence: 0.55,
+          highConfidencePrecheck: false,
+          isAmbiguousCompetingAnchor: true,
+          competingGroupKey,
+          matchKinds: new Set(['year_anchor_completion']),
+          rationales: [
+            `无年份专名「${uCluster.canonicalName}」同时命中 ${matchingYears.join('、')} 两个互斥立项年份锚点，保留歧义供人工核定`,
+          ],
+          conflictReasons: [
+            `无年份名称「${uCluster.canonicalName}」同时命中 ${matchingYears.join(' 与 ')} 互斥年份锚点`,
+          ],
+        });
+      }
+    }
+  }
+
+  // Generator D: 下月计划跨月别名桥接（plan_bridge / Signal C）
+  for (const pFeat of planFeatures) {
+    const planMonth = pFeat.item.month;
+    if (isCompoundMultiProjectPlan(pFeat.item.cleanedText)) continue;
+    const pSlots = identitySlotsBySpanId[pFeat.item.spanId];
+
+    const earlyMatches: Array<{ cluster: DisambiguatedCluster; score: number }> = [];
+    const nextMatches: Array<{ cluster: DisambiguatedCluster; score: number }> = [];
+
+    for (const cl of properClusters) {
+      const bg = baseGroupById.get(cl.projectId);
+      if (!bg) continue;
+      if (checkGroupIdentityConflict([...getClusterSlots(cl), pSlots]).conflict) continue;
+
+      const months = cl.actualSpans.map((s) => s.month);
+      const minM = Math.min(...months);
+      const maxM = Math.max(...months);
+      const affinity = clusterMaxAffinityToPlan(
+        toProbeWorkingCluster(bg),
+        pFeat,
+        idf,
+        DOMAIN_FAMILY_RULES,
+      );
+      if (affinity < 0.36) continue;
+
+      if (minM <= planMonth) {
+        earlyMatches.push({ cluster: cl, score: affinity });
+      }
+      if (maxM >= planMonth + 1 && minM >= planMonth + 1 && minM <= planMonth + 2) {
+        nextMatches.push({ cluster: cl, score: affinity });
+      }
+    }
+
+    earlyMatches.sort((a, b) => b.score - a.score);
+    nextMatches.sort((a, b) => b.score - a.score);
+
+    if (earlyMatches.length === 1 && nextMatches.length === 1) {
+      const earlyC = earlyMatches[0].cluster;
+      const nextC = nextMatches[0].cluster;
+      if (earlyC.projectId === nextC.projectId) continue;
+
+      const earlyMonths = new Set(earlyC.actualSpans.map((s) => s.month));
+      if (nextC.actualSpans.some((s) => earlyMonths.has(s.month))) continue;
+
+      const earlyFam = baseGroupById.get(earlyC.projectId)?.familyRule;
+      const nextFam = baseGroupById.get(nextC.projectId)?.familyRule;
+      if (earlyFam && nextFam && earlyFam.familyKey !== nextFam.familyKey) continue;
+
+      const combinedSlots = [...getClusterSlots(earlyC), ...getClusterSlots(nextC), pSlots];
+      if (checkGroupIdentityConflict(combinedSlots).conflict) continue;
+
+      const slotsEarly = getPrimarySlots(earlyC);
+      const slotsNext = getPrimarySlots(nextC);
+      if (detectCoreAntonymDifference(slotsEarly.strippedStem, slotsNext.strippedStem)) continue;
+
+      // 防止下月计划在两个并列子句中分别提及两个独立项目而被误判为更名桥接
+      const planClauses = cleanSurfaceText(pFeat.item.cleanedText)
+        .split(/[，,；;、]/u)
+        .map((s) => s.trim().toLowerCase())
+        .filter((s) => s.length >= 2);
+      if (
+        planClauses.length >= 2 &&
+        (!earlyFam || !nextFam || earlyFam.familyKey !== nextFam.familyKey) &&
+        slotsEarly.strippedStem.length >= 2 &&
+        slotsNext.strippedStem.length >= 2 &&
+        slotsEarly.strippedStem !== slotsNext.strippedStem &&
+        !slotsEarly.strippedStem.includes(slotsNext.strippedStem) &&
+        !slotsNext.strippedStem.includes(slotsEarly.strippedStem) &&
+        !/更名|升级为|演进为|转为/u.test(pFeat.item.cleanedText)
+      ) {
+        const earlyClauseHits = planClauses.filter((cl) => cl.includes(slotsEarly.strippedStem));
+        const nextClauseHits = planClauses.filter((cl) => cl.includes(slotsNext.strippedStem));
+        const mentionedInDisjointClauses =
+          earlyClauseHits.length > 0 &&
+          nextClauseHits.length > 0 &&
+          !earlyClauseHits.some((cl) => nextClauseHits.includes(cl));
+        if (mentionedInDisjointClauses) {
+          continue;
+        }
+      }
+
+      if (!nextC.planBridgeSpans.some((ps) => ps.spanId === pFeat.item.spanId)) {
+        nextC.planBridgeSpans = sortSpansDeterministically([...nextC.planBridgeSpans, pFeat.item]);
+      }
+
+      const existingDraft = draftCandidates.find(
+        (d) => d.entityIds.includes(earlyC.projectId) && d.entityIds.includes(nextC.projectId),
+      );
+      if (existingDraft) {
+        existingDraft.matchKinds.add('plan_bridge');
+        if (!existingDraft.planBridgeSpans.some((ps) => ps.spanId === pFeat.item.spanId)) {
+          existingDraft.planBridgeSpans.push(pFeat.item);
+        }
+        continue;
+      }
+
+      const scopeDiff =
+        slotsEarly.scopeSuffix !== undefined &&
+        slotsNext.scopeSuffix !== undefined &&
+        slotsEarly.scopeSuffix !== slotsNext.scopeSuffix;
+      const strongPlanCoMention =
+        Math.max(earlyMatches[0].score, nextMatches[0].score) >= 0.7 &&
+        Math.min(earlyMatches[0].score, nextMatches[0].score) >= 0.45;
+
+      const bridgeConf = Number(
+        Math.min(0.86, (earlyMatches[0].score + nextMatches[0].score) / 2).toFixed(2),
+      );
+      const repPick = pickBestCanonicalNameFromClusters(
+        [earlyC, nextC],
+        identitySlotsBySpanId,
+        { preferLatest: true },
+      );
+      const entityIds = sortEntityIds([earlyC.projectId, nextC.projectId]);
+      const key = entityIds.join('|');
+      if (coveredEntityKeySet.has(key)) continue;
+
+      coveredEntityKeySet.add(key);
+      markCoveredPairs(entityIds);
+      draftCandidates.push({
+        entityIds,
+        planBridgeSpans: [pFeat.item],
+        recommendedCanonicalName: repPick.canonicalName,
+        recommendedShortCode: repPick.shortCode,
+        confidence: Math.max(0.76, bridgeConf),
+        highConfidencePrecheck: strongPlanCoMention && !scopeDiff,
+        isAmbiguousCompetingAnchor: false,
+        matchKinds: new Set(['plan_bridge']),
+        rationales: [
+          `经 ${planMonth} 月下月工作计划「${pFeat.leadTitle}」跨月别名桥接（${earlyC.canonicalName} -> ${nextC.canonicalName}）`,
+        ],
+        conflictReasons: scopeDiff
+          ? [`业务范围后缀差异（${slotsEarly.scopeSuffix} vs ${slotsNext.scopeSuffix}）`]
+          : [],
+      });
+    }
+  }
+
+  // Generator E: 严格编辑距离与业务范围后缀近似候选（edit_distance_proper_name，§4.3.4 & §4.3.5，绝不自动预勾选）
+  for (let i = 0; i < properClusters.length; i++) {
+    for (let j = i + 1; j < properClusters.length; j++) {
+      const cA = properClusters[i];
+      const cB = properClusters[j];
+      if (isPairAlreadyCovered(cA.projectId, cB.projectId)) continue;
+
+      const combinedSlots = [...getClusterSlots(cA), ...getClusterSlots(cB)];
+      if (checkGroupIdentityConflict(combinedSlots).conflict) continue;
+
+      const slotsA = getPrimarySlots(cA);
+      const slotsB = getPrimarySlots(cB);
+      const sA = slotsA.strippedStem.replace(/[-_\s]+/g, '');
+      const sB = slotsB.strippedStem.replace(/[-_\s]+/g, '');
+      if (sA === sB) continue;
+
+      const scopeDiffers =
+        slotsA.scopeSuffix !== undefined &&
+        slotsB.scopeSuffix !== undefined &&
+        slotsA.scopeSuffix !== slotsB.scopeSuffix;
+      const rootA = slotsA.scopeSuffix ? sA.slice(0, -slotsA.scopeSuffix.length) : sA;
+      const rootB = slotsB.scopeSuffix ? sB.slice(0, -slotsB.scopeSuffix.length) : sB;
+      const sameScopeStrippedRoot = scopeDiffers && rootA.length >= 3 && rootA === rootB;
+
+      const dist = levenshteinDistance(sA, sB);
+      const passesEditGate =
+        (sA.length >= 4 && sB.length >= 4 && dist <= 1) ||
+        (sA.length >= 6 &&
+          sB.length >= 6 &&
+          sA[0] === sB[0] &&
+          sA[sA.length - 1] === sB[sB.length - 1] &&
+          dist <= 2);
+
+      if (!sameScopeStrippedRoot && !passesEditGate) continue;
+
+      const antonymDiff = detectCoreAntonymDifference(sA, sB);
+      const conflictReasons: string[] = [];
+      if (scopeDiffers) {
+        conflictReasons.push(
+          `业务范围后缀差异（${slotsA.scopeSuffix} vs ${slotsB.scopeSuffix}），不能仅凭去后缀自动合并`,
+        );
+      }
+      if (antonymDiff) {
+        conflictReasons.push(`核心业务关键字差异（${antonymDiff}），不能仅凭编辑距离自动合并`);
+      }
+
+      const repPick = pickBestCanonicalNameFromClusters([cA, cB], identitySlotsBySpanId);
+      const entityIds = sortEntityIds([cA.projectId, cB.projectId]);
+      const key = entityIds.join('|');
+      if (coveredEntityKeySet.has(key)) continue;
+
+      coveredEntityKeySet.add(key);
+      markCoveredPairs(entityIds);
+      draftCandidates.push({
+        entityIds,
+        planBridgeSpans: [],
+        recommendedCanonicalName: repPick.canonicalName,
+        recommendedShortCode: repPick.shortCode,
+        confidence: antonymDiff ? 0.45 : scopeDiffers ? 0.68 : 0.74,
+        highConfidencePrecheck: false,
+        isAmbiguousCompetingAnchor: false,
+        matchKinds: new Set(['edit_distance_proper_name']),
+        rationales: [
+          sameScopeStrippedRoot
+            ? `核心词干「${rootA}」相同但业务范围后缀不同（${slotsA.scopeSuffix} vs ${slotsB.scopeSuffix}），仅供人工核对`
+            : `专名词干编辑距离为 ${dist}（${cA.canonicalName} / ${cB.canonicalName}），仅供人工核对`,
+        ],
+        conflictReasons,
+      });
+    }
+  }
+
+  // 全局竞争锚点后置消解（跨 Generator A/B/C/D/E 统一保证 §4.3.7 & E01）：
+  // 若任意两个候选共享某无槽位实体 U，但两者的并集触发硬身份冲突（如 23 vs 24、一期 vs 二期），
+  // 则两者均设为非预选歧义竞争候选并交叉回填 competingCandidateIds。
+  const mutualCompetingIndexMap = new Map<number, Set<number>>();
+  for (let i = 0; i < draftCandidates.length; i += 1) {
+    for (let j = i + 1; j < draftCandidates.length; j += 1) {
+      const dA = draftCandidates[i];
+      const dB = draftCandidates[j];
+      const sharesEntity = dA.entityIds.some((eid) => dB.entityIds.includes(eid));
+      if (!sharesEntity) continue;
+
+      const unionEntityIds = Array.from(new Set([...dA.entityIds, ...dB.entityIds]));
+      const unionSlots = unionEntityIds
+        .map((eid) => baseClusterById.get(eid))
+        .filter((c): c is DisambiguatedCluster => c !== undefined)
+        .flatMap(getClusterSlots);
+      const conflictCheck = checkGroupIdentityConflict(unionSlots);
+      if (!conflictCheck.conflict) continue;
+
+      dA.highConfidencePrecheck = false;
+      dA.isAmbiguousCompetingAnchor = true;
+      dB.highConfidencePrecheck = false;
+      dB.isAmbiguousCompetingAnchor = true;
+      for (const reason of conflictCheck.reasons) {
+        if (!dA.conflictReasons.includes(reason)) dA.conflictReasons.push(reason);
+        if (!dB.conflictReasons.includes(reason)) dB.conflictReasons.push(reason);
+      }
+
+      if (!mutualCompetingIndexMap.has(i)) mutualCompetingIndexMap.set(i, new Set());
+      if (!mutualCompetingIndexMap.has(j)) mutualCompetingIndexMap.set(j, new Set());
+      mutualCompetingIndexMap.get(i)!.add(j);
+      mutualCompetingIndexMap.get(j)!.add(i);
+    }
+  }
+
+  // 组装确定性 ProperNameMergeCandidate[] 并交叉回填 competingCandidateIds
+  const usedCandIds = new Set<string>();
+  const builtWithGroup: Array<{
+    cand: ProperNameMergeCandidate;
+    competingGroupKey?: string;
+  }> = draftCandidates.map((draft) => {
+    const memberClusters = draft.entityIds
+      .map((id) => baseClusterById.get(id))
+      .filter((c): c is DisambiguatedCluster => c !== undefined);
+    const combinedActual = sortSpansDeterministically(
+      memberClusters.flatMap((c) => c.actualSpans),
+    );
+    const planMap = new Map<string, RawWorkItem>();
+    for (const c of memberClusters) {
+      for (const p of c.planBridgeSpans) planMap.set(p.spanId, p);
+    }
+    for (const p of draft.planBridgeSpans) {
+      planMap.set(p.spanId, p);
+    }
+    const combinedPlans = sortSpansDeterministically(Array.from(planMap.values()));
+
+    const { primaryCategoryId, observedCategories } = computeCategoriesForCluster(
+      combinedActual,
+      combinedPlans,
+      new Set(combinedPlans.map((p) => p.spanId)),
+      monthCategoryCounts,
+    );
+
+    const leftLabel = memberClusters[0]?.canonicalName ?? draft.recommendedCanonicalName;
+    const rightNames = Array.from(
+      new Set(memberClusters.slice(1).map((c) => c.canonicalName)),
+    );
+    const rightLabel = rightNames.join(' / ') || draft.recommendedCanonicalName;
+
+    const rawCandHash = fnv1aHash6(
+      `${draft.entityIds.join('|')}|${draft.recommendedCanonicalName}`,
+    );
+    let candidateId = `cand_${rawCandHash}`;
+    let sfx = 2;
+    while (usedCandIds.has(candidateId)) {
+      candidateId = `cand_${rawCandHash}_${sfx++}`;
+    }
+    usedCandIds.add(candidateId);
+
+    const quoteSpans = [...combinedActual.slice(0, 5), ...draft.planBridgeSpans.slice(0, 2)];
+
+    return {
+      competingGroupKey: draft.competingGroupKey,
+      cand: {
+        candidateId,
+        entityIds: draft.entityIds,
+        memberSpanIds: Array.from(new Set(combinedActual.map((s) => s.spanId))),
+        planBridgeSpanIds: Array.from(new Set(combinedPlans.map((p) => p.spanId))),
+        leftLabel,
+        rightLabel,
+        recommendedCanonicalName: draft.recommendedCanonicalName,
+        ...(draft.recommendedShortCode
+          ? { recommendedShortCode: draft.recommendedShortCode }
+          : {}),
+        recommendedCategoryId: primaryCategoryId,
+        observedCategories,
+        confidence: draft.confidence,
+        highConfidencePrecheck: draft.highConfidencePrecheck,
+        isAmbiguousCompetingAnchor: draft.isAmbiguousCompetingAnchor,
+        competingCandidateIds: [],
+        matchKinds: Array.from(draft.matchKinds),
+        rationale: Array.from(new Set(draft.rationales)).join('；'),
+        conflictReasons: [...draft.conflictReasons],
+        evidenceQuotes: quoteSpans.slice(0, 6).map(formatSpanQuote),
+      },
+    };
+  });
+
+  builtWithGroup.forEach((item, idx) => {
+    const competingSet = new Set<string>();
+    if (item.competingGroupKey) {
+      for (const other of builtWithGroup) {
+        if (
+          other.competingGroupKey === item.competingGroupKey &&
+          other.cand.candidateId !== item.cand.candidateId
+        ) {
+          competingSet.add(other.cand.candidateId);
+        }
+      }
+    }
+    const extraPeers = mutualCompetingIndexMap.get(idx);
+    if (extraPeers) {
+      for (const peerIdx of extraPeers) {
+        const peerId = builtWithGroup[peerIdx]?.cand.candidateId;
+        if (peerId && peerId !== item.cand.candidateId) {
+          competingSet.add(peerId);
+        }
+      }
+    }
+    item.cand.competingCandidateIds = Array.from(competingSet);
+  });
+
+  const candidates = builtWithGroup.map((x) => x.cand);
   const { arbitrations: anomalyArbitrations, discardedSpanIds } = buildAnomalyArbitrations(
     bundle,
     anomalies,
     discardedItems,
   );
-  const clusterArbitrations = buildClusterArbitrations(clusters);
+  const clusterArbitrations = buildClusterArbitrations(baseClusters);
 
   return {
-    clusters,
+    baseClusters,
+    candidates,
+    identitySlotsBySpanId,
     discardedSpanIds,
     arbitrations: [...anomalyArbitrations, ...clusterArbitrations],
   };
+}
+
+export function adoptRecommendedDisambiguationCandidates(
+  result: DisambiguationResult,
+  options?: {
+    candidateIds?: ReadonlyArray<string>;
+    cannotLinkPairs?: ReadonlyArray<string>;
+  },
+): DisambiguationResult {
+  let clusters = result.clusters.map(cloneCluster);
+  const allCandidates = result.mergeCandidates ?? [];
+  const slotsMap: Record<SourceSpanId, IdentitySlots> = {
+    ...(result.identitySlotsBySpanId ?? {}),
+  };
+
+  const getSpanSlots = (span: RawWorkItem): IdentitySlots => {
+    if (!slotsMap[span.spanId]) {
+      slotsMap[span.spanId] = extractIdentitySlots(span);
+    }
+    return slotsMap[span.spanId];
+  };
+
+  const cannotLinkSet = new Set<string>();
+  for (const rawPair of options?.cannotLinkPairs ?? []) {
+    const parts = rawPair.split('::');
+    if (parts.length === 2 && parts[0] && parts[1]) {
+      cannotLinkSet.add(makeCanonicalSpanPairKey(parts[0], parts[1]));
+    }
+  }
+
+  const explicitIdSet =
+    options?.candidateIds !== undefined ? new Set(options.candidateIds) : null;
+  const targetCandidates =
+    explicitIdSet !== null
+      ? allCandidates.filter((c) => explicitIdSet.has(c.candidateId))
+      : allCandidates.filter(
+          (c) => c.highConfidencePrecheck && !c.isAmbiguousCompetingAnchor,
+        );
+
+  const selectedCandidateIdSet = new Set(targetCandidates.map((c) => c.candidateId));
+  const redirectMap = new Map<string, string>();
+  const appliedCandidateIds = new Set<string>();
+
+  const monthCategoryCounts = new Map<string, number>();
+  for (const cl of clusters) {
+    for (const s of cl.actualSpans) {
+      const k = `${s.month}:${s.categoryId}`;
+      monthCategoryCounts.set(k, (monthCategoryCounts.get(k) ?? 0) + 1);
+    }
+  }
+
+  for (const cand of targetCandidates) {
+    // 1. 互斥竞争候选保护：不可同时采纳或先后叠加两个互斥候选
+    const hasCompetingConflict = cand.competingCandidateIds.some(
+      (compId) => appliedCandidateIds.has(compId) || selectedCandidateIdSet.has(compId),
+    );
+    if (hasCompetingConflict) {
+      continue;
+    }
+
+    // 2. 解析当前存活的目标实体簇
+    const resolvedIds = Array.from(
+      new Set(
+        cand.entityIds
+          .map((eid) => resolveRedirectId(eid, redirectMap))
+          .filter((eid) => clusters.some((c) => c.projectId === eid)),
+      ),
+    );
+    let sourceClusters = resolvedIds
+      .map((eid) => clusters.find((c) => c.projectId === eid))
+      .filter((c): c is DisambiguatedCluster => c !== undefined);
+
+    if (sourceClusters.length < 2 && cand.memberSpanIds.length > 0) {
+      const memberSet = new Set(cand.memberSpanIds);
+      sourceClusters = clusters.filter((c) =>
+        c.actualSpans.some((s) => memberSet.has(s.spanId)),
+      );
+    }
+    if (sourceClusters.length < 2) {
+      continue;
+    }
+
+    // 3. cannotLinkPairs 禁止重并边校验
+    let blockedByCannotLink = false;
+    for (let i = 0; i < sourceClusters.length && !blockedByCannotLink; i++) {
+      for (let j = i + 1; j < sourceClusters.length && !blockedByCannotLink; j++) {
+        for (const sA of sourceClusters[i].actualSpans) {
+          for (const sB of sourceClusters[j].actualSpans) {
+            if (cannotLinkSet.has(makeCanonicalSpanPairKey(sA.spanId, sB.spanId))) {
+              blockedByCannotLink = true;
+              break;
+            }
+          }
+          if (blockedByCannotLink) break;
+        }
+      }
+    }
+    if (blockedByCannotLink) {
+      continue;
+    }
+
+    // 4. 全成员 O(k^2) checkGroupIdentityConflict 硬冲突守卫
+    const combinedActualSpans = sortSpansDeterministically(
+      Array.from(
+        new Map(
+          sourceClusters.flatMap((c) => c.actualSpans).map((s) => [s.spanId, s]),
+        ).values(),
+      ),
+    );
+    const combinedSlots = combinedActualSpans.map(getSpanSlots);
+    if (checkGroupIdentityConflict(combinedSlots).conflict) {
+      continue;
+    }
+
+    // 5. 执行合并
+    const anchor = sourceClusters[0];
+    const removedIds = new Set(sourceClusters.slice(1).map((c) => c.projectId));
+    for (const rid of removedIds) {
+      redirectMap.set(rid, anchor.projectId);
+    }
+
+    const planMap = new Map<string, RawWorkItem>();
+    const aliasSet = new Set<string>();
+    for (const sc of sourceClusters) {
+      aliasSet.add(sc.canonicalName);
+      for (const al of sc.aliases) aliasSet.add(al);
+      for (const p of sc.planBridgeSpans) planMap.set(p.spanId, p);
+    }
+    const combinedPlans = sortSpansDeterministically(Array.from(planMap.values()));
+
+    const { primaryCategoryId, observedCategories } = computeCategoriesForCluster(
+      combinedActualSpans,
+      combinedPlans,
+      new Set(combinedPlans.map((p) => p.spanId)),
+      monthCategoryCounts,
+    );
+
+    anchor.canonicalName = cand.recommendedCanonicalName;
+    anchor.shortCode =
+      cand.recommendedShortCode ??
+      sourceClusters.map((c) => c.shortCode).find((s) => s !== undefined);
+    anchor.aliases = Array.from(aliasSet);
+    anchor.actualSpans = combinedActualSpans;
+    anchor.planBridgeSpans = combinedPlans;
+    anchor.primaryCategoryId = primaryCategoryId;
+    anchor.observedCategories = observedCategories;
+    anchor.confidence = cand.confidence;
+    const preservedNotes = sourceClusters
+      .flatMap((c) => c.mergeRationale.split('；'))
+      .filter((r) => r.includes('年度考核表延续项目基线'));
+    anchor.mergeRationale = Array.from(new Set([cand.rationale, ...preservedNotes])).join('；');
+
+    clusters = clusters.filter((c) => !removedIds.has(c.projectId));
+    appliedCandidateIds.add(cand.candidateId);
+  }
+
+  // 重新按最早月份排序并为已合并簇重算内容稳定 projectId 与原型裂变 1-to-N DAG
+  clusters.sort((a, b) => {
+    const minA = Math.min(...a.actualSpans.map((s) => s.month));
+    const minB = Math.min(...b.actualSpans.map((s) => s.month));
+    if (minA !== minB) return minA - minB;
+    const catA = a.actualSpans[0]?.categoryId ?? 8;
+    const catB = b.actualSpans[0]?.categoryId ?? 8;
+    if (catA !== catB) return catA - catB;
+    return (a.actualSpans[0]?.spanId ?? '').localeCompare(b.actualSpans[0]?.spanId ?? '');
+  });
+
+  const usedFinalIds = new Set<string>();
+  for (const cl of clusters) {
+    const clSlots = cl.actualSpans.map(getSpanSlots);
+    const isProper = clSlots.some((sl) => sl.isProperName);
+    const matchedFam = isProper
+      ? inferClusterDomainFamily(cl, DOMAIN_FAMILY_RULES)
+      : undefined;
+    const familyKey =
+      matchedFam && cl.canonicalName === matchedFam.canonicalName
+        ? matchedFam.familyKey
+        : undefined;
+    cl.projectId = computeContentStableProjectId(
+      {
+        canonicalName: cl.canonicalName,
+        shortCode: cl.shortCode,
+        familyKey,
+        isProperName: isProper,
+        actualSpans: cl.actualSpans,
+      },
+      usedFinalIds,
+    );
+  }
+
+  applyPrototypeFissionDagOnClusters(clusters, DOMAIN_FAMILY_RULES);
+
+  const preservedAnomalyArbs = result.arbitrations
+    .filter((a) => a.kind !== 'CATEGORY_DRIFT' && a.kind !== 'ENTITY_MERGE')
+    .map(cloneArbitration);
+  const refreshedClusterArbs = buildClusterArbitrations(clusters);
+
+  return {
+    clusters,
+    baseClusters: (result.baseClusters ?? result.clusters).map(cloneCluster),
+    mergeCandidates: result.mergeCandidates ? [...result.mergeCandidates] : [],
+    identitySlotsBySpanId: slotsMap,
+    discardedSpanIds: [...result.discardedSpanIds],
+    arbitrations: [...preservedAnomalyArbs, ...refreshedClusterArbs],
+  };
+}
+
+export function disambiguateProjects(
+  bundle: IngestionBundle,
+  priorBaseline?: PriorDocxBaseline | null,
+  options?: {
+    adoptHighConfidence?: boolean;
+  },
+): DisambiguationResult {
+  const detected = detectNearDuplicateProperNames(bundle, priorBaseline);
+  const baseResult: DisambiguationResult = {
+    clusters: detected.baseClusters,
+    baseClusters: detected.baseClusters.map(cloneCluster),
+    mergeCandidates: detected.candidates,
+    identitySlotsBySpanId: detected.identitySlotsBySpanId,
+    discardedSpanIds: detected.discardedSpanIds,
+    arbitrations: detected.arbitrations,
+  };
+  if (options?.adoptHighConfidence) {
+    return adoptRecommendedDisambiguationCandidates(baseResult);
+  }
+  return baseResult;
 }
 
 // ============================================================================
@@ -2325,6 +4255,11 @@ export function applyLlmDisambiguationPatch(
 
   return {
     clusters,
+    ...(base.baseClusters ? { baseClusters: base.baseClusters.map(cloneCluster) } : {}),
+    ...(base.mergeCandidates ? { mergeCandidates: [...base.mergeCandidates] } : {}),
+    ...(base.identitySlotsBySpanId
+      ? { identitySlotsBySpanId: { ...base.identitySlotsBySpanId } }
+      : {}),
     discardedSpanIds: [...base.discardedSpanIds],
     arbitrations: [...preservedAnomalyArbs, ...refreshedClusterArbs],
   };

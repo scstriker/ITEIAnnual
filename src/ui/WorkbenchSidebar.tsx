@@ -9,7 +9,7 @@ import {
   type MonthlyReportParsed,
 } from '../core/contract';
 import { formatNormalizedReportDisplayName } from '../core/ingest';
-import type { CanvasView } from './AppHeader';
+export type CanvasView = 'word' | 'excel' | 'pptx';
 import {
   formatDaysValue,
   getArbitrationKindLabel,

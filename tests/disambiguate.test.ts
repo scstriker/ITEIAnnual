@@ -10,8 +10,13 @@ import type {
   RawWorkItem,
 } from '../src/core/contract';
 import {
+  adoptRecommendedDisambiguationCandidates,
   applyLlmDisambiguationPatch,
+  checkGroupIdentityConflict,
+  checkPairwiseIdentityConflict,
+  detectNearDuplicateProperNames,
   disambiguateProjects,
+  extractIdentitySlots,
   resolveClusterProjectId,
 } from '../src/core/disambiguate';
 import { ingestMonthlyFiles } from '../src/core/ingest';
@@ -1199,11 +1204,720 @@ function buildChenShi2026RealFixture(): {
   };
 }
 
-describe('AC-004: Entity Disambiguation, Plan-Bridging & Prototype Fission DAG', () => {
-  it('clusters MDES across M05-M10 and across Cat 5 & Cat 6 with canonical name 医疗器械产业数据系统（MDES）', () => {
-    const { bundle, priorBaseline } = buildChenShi2026RealFixture();
-    const res = disambiguateProjects(bundle, priorBaseline);
+describe('Batch 3 §4.3: IdentitySlots Extraction, Hard Conflict Guard & Candidate Disambiguation', () => {
+  it('extractIdentitySlots normalizes on a copy without mutating RawWorkItem and isolates primary title from casual body mentions', () => {
+    const item = makeItem({
+      month: 10,
+      section: 'actual',
+      categoryId: 1,
+      itemIndex: 0,
+      extractedTitleHint: '２３-球管可靠性',
+      rawText: '(1) 【２３-球管可靠性】：与课题二对接，补充YY/T 0310-2025等评价依据，参考医疗装备专项管理系统 - 5',
+      cleanedText: '【２３-球管可靠性】：与课题二对接，补充YY/T 0310-2025等评价依据，参考医疗装备专项管理系统',
+      itemizedDays: 5,
+    });
+    const snapshot = structuredClone(item);
 
+    const slots = extractIdentitySlots(item);
+    expect(item).toEqual(snapshot);
+
+    expect(slots.projectYears).toEqual(['23']);
+    expect(slots.strippedStem).toBe('球管可靠性');
+    expect(slots.topicNumbers).toEqual([]);
+    expect(slots.standardCodes).toEqual([]);
+    expect(slots.isProperName).toBe(true);
+  });
+
+  it('extractIdentitySlots extracts projectYears, topicNumbers, standardCodes, modelSpecs, phaseStages, prototype info, scopeSuffix, and distinctiveEnglishCodes while excluding quantifiers, dates, and generic words (E02, E03)', () => {
+    expect(extractIdentitySlots('23球管可靠性').projectYears).toEqual(['23']);
+    expect(extractIdentitySlots('２３-球管可靠性课题')).toMatchObject({
+      projectYears: ['23'],
+      strippedStem: '球管可靠性',
+      isProperName: true,
+    });
+
+    // Exclude quantities, dates, and alphanumeric code tails
+    for (const nonYearTitle of [
+      '23 个产品',
+      '23个产品调研',
+      '22类高端医疗装备',
+      '20余项关键指标',
+      '26日专家评审会',
+      '10月阶段工作汇总',
+      '完成7个可靠性设计报告',
+      'SWG26标准进度甘特图管理',
+    ]) {
+      expect(extractIdentitySlots(nonYearTitle).projectYears).toEqual([]);
+    }
+    expect(extractIdentitySlots('23 个产品').isProperName).toBe(false);
+
+    // Topic numbers normalized across whitespace and Chinese numerals
+    expect(extractIdentitySlots('行动计划-课题7-数字空间').topicNumbers).toEqual(['课题7']);
+    expect(extractIdentitySlots('数字空间课题 8').topicNumbers).toEqual(['课题8']);
+    expect(extractIdentitySlots('数字空间任务一').topicNumbers).toEqual(['任务1']);
+    expect(extractIdentitySlots('数字空间任务二').topicNumbers).toEqual(['任务2']);
+
+    // Standard codes & guillemet titles
+    expect(extractIdentitySlots('YY/T 0310-2025 医用X射线管组件标准').standardCodes).toContain(
+      'YY/T0310-2025',
+    );
+    expect(
+      extractIdentitySlots('修改中船海神《便携式一体化生命支持系统技术要求》标准草案').standardCodes,
+    ).toContain('STD:便携式一体化生命支持系统技术要求');
+
+    // Model specs & phase stages
+    expect(extractIdentitySlots('120 kV 高压发生器研发').modelSpecs).toContain('120kv');
+    expect(extractIdentitySlots('125kV高压发生器研发').modelSpecs).toContain('125kv');
+    expect(extractIdentitySlots('智慧实验室建设一期').phaseStages).toEqual(['一期']);
+    expect(extractIdentitySlots('智慧实验室建设第二期').phaseStages).toEqual(['二期']);
+    expect(extractIdentitySlots('平台验证一阶段').phaseStages).toEqual(['一阶段']);
+    expect(extractIdentitySlots('平台验证二阶段').phaseStages).toEqual(['二阶段']);
+
+    // Prototype vs subsystem
+    expect(extractIdentitySlots('高质量专项管理系统原型')).toMatchObject({
+      prototypeKind: 'prototype',
+      prototypeStem: '专项管理',
+      isProperName: true,
+    });
+    expect(extractIdentitySlots('传感器专项管理系统')).toMatchObject({
+      prototypeKind: 'subsystem',
+      prototypeStem: '专项管理',
+      scopeSuffix: '系统',
+      isProperName: true,
+    });
+    expect(extractIdentitySlots('通用光学检测系统原型')).toMatchObject({
+      prototypeKind: 'prototype',
+      prototypeStem: '光学检测',
+    });
+
+    // Scope suffixes preserved
+    expect(extractIdentitySlots('传感器管理平台').scopeSuffix).toBe('平台');
+    expect(extractIdentitySlots('传感器管理系统').scopeSuffix).toBe('系统');
+    expect(extractIdentitySlots('球管可靠性研究').scopeSuffix).toBe('研究');
+    expect(extractIdentitySlots('球管可靠性标准').scopeSuffix).toBe('标准');
+
+    // Distinctive English codes vs generic office/format words
+    expect(extractIdentitySlots('ITEI Research').distinctiveEnglishCodes).toEqual(['ITEIResearch']);
+    expect(extractIdentitySlots('ITEIResearch').distinctiveEnglishCodes).toEqual(['ITEIResearch']);
+    expect(extractIdentitySlots('医疗器械产业数据系统（MDES）').distinctiveEnglishCodes).toContain(
+      'MDES',
+    );
+    expect(extractIdentitySlots('PPT材料')).toMatchObject({
+      distinctiveEnglishCodes: [],
+      isProperName: false,
+    });
+    expect(extractIdentitySlots('PPT模板')).toMatchObject({
+      distinctiveEnglishCodes: [],
+      isProperName: false,
+    });
+    for (const scattered of [
+      '资料搜集',
+      '文献查阅',
+      '会议材料',
+      '日常巡检',
+      '设备巡检',
+      '准备年终总结',
+      '合并部门年终总结',
+      '行政报销',
+      'PDF文档整理',
+      'OA流程审批',
+    ]) {
+      expect(extractIdentitySlots(scattered).isProperName).toBe(false);
+    }
+  });
+
+  it('checkPairwiseIdentityConflict and checkGroupIdentityConflict veto conflicting years, topics, models, phases, standards, and prototype boundaries across all O(k^2) pairs (E02)', () => {
+    const s = (t: string) => extractIdentitySlots(t);
+
+    expect(checkPairwiseIdentityConflict(s('23球管可靠性'), s('24球管可靠性')).conflict).toBe(true);
+    expect(checkPairwiseIdentityConflict(s('23球管可靠性'), s('２３-球管可靠性')).conflict).toBe(
+      false,
+    );
+    expect(checkPairwiseIdentityConflict(s('23球管可靠性'), s('球管可靠性')).conflict).toBe(false);
+
+    expect(
+      checkPairwiseIdentityConflict(s('行动计划-课题7-数字空间'), s('数字空间课题 8')).conflict,
+    ).toBe(true);
+    expect(checkPairwiseIdentityConflict(s('数字空间任务一'), s('数字空间任务二')).conflict).toBe(
+      true,
+    );
+
+    expect(
+      checkPairwiseIdentityConflict(s('120 kV 高压发生器研发'), s('125 kV 高压发生器研发'))
+        .conflict,
+    ).toBe(true);
+    expect(
+      checkPairwiseIdentityConflict(s('智慧实验室建设一期'), s('智慧实验室建设二期')).conflict,
+    ).toBe(true);
+    expect(
+      checkPairwiseIdentityConflict(
+        s('YY/T 0310-2025 医用X射线管组件标准'),
+        s('YY/T 0311-2025 医用X射线管组件标准'),
+      ).conflict,
+    ).toBe(true);
+    expect(
+      checkPairwiseIdentityConflict(
+        s('《便携式一体化生命支持系统技术要求》标准草案'),
+        s('《医疗装备组件管理要求》标准草案'),
+      ).conflict,
+    ).toBe(true);
+
+    // Prototype parent vs specialized subsystems
+    const protoMgmt = s('高质量专项管理系统原型');
+    for (const childTitle of [
+      '传感器专项管理系统',
+      '传感器专家库系统',
+      '医疗装备专项管理系统',
+      '重点专项指南库/传感器专项指南管理软件',
+    ]) {
+      expect(checkPairwiseIdentityConflict(protoMgmt, s(childTitle)).conflict).toBe(true);
+    }
+    expect(
+      checkPairwiseIdentityConflict(protoMgmt, s('专项管理系统原型及项目管理流程')).conflict,
+    ).toBe(false);
+
+    const protoOptic = s('通用光学检测系统原型');
+    expect(checkPairwiseIdentityConflict(protoOptic, s('晶圆光学检测系统')).conflict).toBe(true);
+    expect(checkPairwiseIdentityConflict(protoOptic, s('封装光学检测系统')).conflict).toBe(true);
+    expect(
+      checkPairwiseIdentityConflict(s('通用声学成像系统原型'), s('水下声学成像系统')).conflict,
+    ).toBe(true);
+
+    // O(k^2) all-pairs check in checkGroupIdentityConflict
+    const groupConflict = checkGroupIdentityConflict([
+      s('球管可靠性'),
+      s('23球管可靠性'),
+      s('24球管可靠性'),
+    ]);
+    expect(groupConflict.conflict).toBe(true);
+    expect(groupConflict.reasons.length).toBeGreaterThan(0);
+
+    const groupClean = checkGroupIdentityConflict([
+      s('球管可靠性'),
+      s('23球管可靠性'),
+      s('２３-球管可靠性'),
+    ]);
+    expect(groupClean.conflict).toBe(false);
+    expect(groupClean.reasons).toEqual([]);
+  });
+
+  it('[E01] recommends full yeared name for unique year anchor + fullwidth/hyphen variants, and blocks precheck & transitive merge when competing year 24 appears', () => {
+    const uniqueAnchorBundle = buildBundleFromSpecs([
+      {
+        month: 2,
+        section: 'actual',
+        categoryId: 1,
+        itemIndex: 0,
+        extractedTitleHint: '23球管可靠性',
+        cleanedText: '23球管可靠性：撰写性能评价方案',
+        itemizedDays: 2,
+      },
+      {
+        month: 3,
+        section: 'actual',
+        categoryId: 1,
+        itemIndex: 0,
+        extractedTitleHint: '球管可靠性',
+        cleanedText: '球管可靠性：推进方案论证与医院数据对接',
+        itemizedDays: 3,
+      },
+      {
+        month: 4,
+        section: 'actual',
+        categoryId: 1,
+        itemIndex: 0,
+        extractedTitleHint: '２３-球管可靠性',
+        cleanedText: '２３-球管可靠性：完成阶段执行情况填报',
+        itemizedDays: 2,
+      },
+    ]);
+
+    // Before adoption: near-duplicates remain independent rows
+    const detectedUnique = disambiguateProjects(uniqueAnchorBundle);
+    expect(detectedUnique.clusters).toHaveLength(3);
+    expect(detectedUnique.mergeCandidates?.length).toBeGreaterThanOrEqual(2);
+    expect(
+      detectedUnique.mergeCandidates!.every(
+        (c) =>
+          c.recommendedCanonicalName === '23球管可靠性' &&
+          c.highConfidencePrecheck === true &&
+          c.isAmbiguousCompetingAnchor === false,
+      ),
+    ).toBe(true);
+
+    // Adopting high-confidence candidates unifies all 3 into 23球管可靠性
+    const adoptedUnique = adoptRecommendedDisambiguationCandidates(detectedUnique);
+    expect(adoptedUnique.clusters).toHaveLength(1);
+    expect(adoptedUnique.clusters[0].canonicalName).toBe('23球管可靠性');
+    expect(adoptedUnique.clusters[0].actualSpans).toHaveLength(3);
+
+    const directAdopted = disambiguateProjects(uniqueAnchorBundle, null, {
+      adoptHighConfidence: true,
+    });
+    expect(directAdopted.clusters).toHaveLength(1);
+    expect(directAdopted.clusters[0].canonicalName).toBe('23球管可靠性');
+
+    // Now add competing year anchor 24球管可靠性
+    const competingBundle = buildBundleFromSpecs([
+      ...uniqueAnchorBundle.reports.flatMap((r) =>
+        r.actualItems.map((it) => ({
+          month: it.month,
+          section: it.section,
+          categoryId: it.categoryId,
+          itemIndex: it.itemIndex,
+          extractedTitleHint: it.extractedTitleHint,
+          cleanedText: it.cleanedText,
+          itemizedDays: it.itemizedDays,
+        })),
+      ),
+      {
+        month: 5,
+        section: 'actual',
+        categoryId: 1,
+        itemIndex: 0,
+        extractedTitleHint: '24球管可靠性',
+        cleanedText: '24球管可靠性：启动新一轮立项指标论证',
+        itemizedDays: 4,
+      },
+    ]);
+
+    const detectedCompeting = disambiguateProjects(competingBundle);
+    // Unadopted advanced view shows all 4 distinct rows independently
+    expect(detectedCompeting.clusters).toHaveLength(4);
+
+    const yearAnchorCands = (detectedCompeting.mergeCandidates ?? []).filter((c) =>
+      c.matchKinds.includes('year_anchor_completion'),
+    );
+    expect(yearAnchorCands).toHaveLength(2);
+    for (const c of yearAnchorCands) {
+      expect(c.isAmbiguousCompetingAnchor).toBe(true);
+      expect(c.highConfidencePrecheck).toBe(false);
+      expect(c.competingCandidateIds).toHaveLength(1);
+    }
+    expect(yearAnchorCands[0].competingCandidateIds[0]).toBe(yearAnchorCands[1].candidateId);
+    expect(yearAnchorCands[1].competingCandidateIds[0]).toBe(yearAnchorCands[0].candidateId);
+
+    // Default adoption merges ２３-球管可靠性 -> 23球管可靠性, while keeping yearless 球管可靠性 & 24球管可靠性 separate
+    const adoptedCompeting = adoptRecommendedDisambiguationCandidates(detectedCompeting);
+    expect(adoptedCompeting.clusters).toHaveLength(3);
+    expect(adoptedCompeting.clusters.map((c) => c.canonicalName).sort()).toEqual(
+      ['23球管可靠性', '24球管可靠性', '球管可靠性'].sort(),
+    );
+
+    // Even if caller passes both competing candidateIds simultaneously, 23 and 24 never transitively merge
+    const forcedBoth = adoptRecommendedDisambiguationCandidates(detectedCompeting, {
+      candidateIds: yearAnchorCands.map((c) => c.candidateId),
+    });
+    const hasMerged23And24 = forcedBoth.clusters.some((c) => {
+      const texts = c.actualSpans.map((s) => s.cleanedText).join(' ');
+      return texts.includes('23球管可靠性') && texts.includes('24球管可靠性');
+    });
+    expect(hasMerged23And24).toBe(false);
+  });
+
+  it('[E02] never auto-merges hard-conflicting topics (7 vs 8), voltages (120 kV vs 125 kV), phases, standard numbers, or prototype parent vs 4 child subsystems, and counts prototype spans once', () => {
+    const bundle = buildBundleFromSpecs([
+      {
+        month: 1,
+        section: 'actual',
+        categoryId: 1,
+        itemIndex: 0,
+        extractedTitleHint: '行动计划-课题7-数字空间',
+        cleanedText: '行动计划-课题7-数字空间：完成术语词典开发',
+        itemizedDays: 4,
+      },
+      {
+        month: 2,
+        section: 'actual',
+        categoryId: 1,
+        itemIndex: 0,
+        extractedTitleHint: '行动计划-课题8-数字空间',
+        cleanedText: '行动计划-课题8-数字空间：完成物理仿真验证',
+        itemizedDays: 4,
+      },
+      {
+        month: 2,
+        section: 'actual',
+        categoryId: 3,
+        itemIndex: 0,
+        extractedTitleHint: '120 kV 球管高压电源',
+        cleanedText: '120 kV 球管高压电源：完成纹波测试',
+        itemizedDays: 3,
+      },
+      {
+        month: 3,
+        section: 'actual',
+        categoryId: 3,
+        itemIndex: 0,
+        extractedTitleHint: '125 kV 球管高压电源',
+        cleanedText: '125 kV 球管高压电源：完成耐压测试',
+        itemizedDays: 3,
+      },
+      {
+        month: 3,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 0,
+        extractedTitleHint: '实验室数据中台一期',
+        cleanedText: '实验室数据中台一期：完成基础采集建设',
+        itemizedDays: 3,
+      },
+      {
+        month: 4,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 0,
+        extractedTitleHint: '实验室数据中台二期',
+        cleanedText: '实验室数据中台二期：完成可视化看板建设',
+        itemizedDays: 3,
+      },
+      {
+        month: 4,
+        section: 'actual',
+        categoryId: 7,
+        itemIndex: 0,
+        extractedTitleHint: 'YY/T 0310-2025 标准研制',
+        cleanedText: 'YY/T 0310-2025 标准研制：完成征求意见稿',
+        itemizedDays: 2,
+      },
+      {
+        month: 5,
+        section: 'actual',
+        categoryId: 7,
+        itemIndex: 0,
+        extractedTitleHint: 'YY/T 0311-2025 标准研制',
+        cleanedText: 'YY/T 0311-2025 标准研制：完成草案编制',
+        itemizedDays: 2,
+      },
+      {
+        month: 6,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 0,
+        cleanedText: '完成高质量专项管理系统原型',
+        itemizedDays: 2,
+      },
+      {
+        month: 7,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 0,
+        cleanedText: '继续完善专项管理系统原型及项目管理流程',
+        itemizedDays: 2,
+      },
+      {
+        month: 8,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 0,
+        extractedTitleHint: '传感器专项管理系统',
+        cleanedText: '传感器专项管理系统：适配专项业务流程',
+        itemizedDays: 2,
+      },
+      {
+        month: 8,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 1,
+        extractedTitleHint: '传感器专家库系统',
+        cleanedText: '传感器专家库系统：新增专家库面板',
+        itemizedDays: 2,
+      },
+      {
+        month: 8,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 2,
+        extractedTitleHint: '医疗装备专项管理系统',
+        cleanedText: '医疗装备专项管理系统：统一两张表管理逻辑',
+        itemizedDays: 2,
+      },
+      {
+        month: 10,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 0,
+        extractedTitleHint: '重点专项指南库/传感器专项指南管理软件',
+        cleanedText: '重点专项指南库/传感器专项指南管理软件：完成1.0.0版本交付',
+        itemizedDays: 4,
+      },
+    ]);
+
+    const base = disambiguateProjects(bundle);
+    const adopted = adoptRecommendedDisambiguationCandidates(base);
+
+    // 8 conflicting items stay 8 distinct clusters + 1 prototype parent (M06+M07 merged) + 4 child systems = 13 clusters
+    expect(adopted.clusters).toHaveLength(13);
+
+    const proto = adopted.clusters.find((c) => c.canonicalName === '高质量专项管理系统原型');
+    expect(proto).toBeDefined();
+    expect(proto!.actualSpans.map((s) => s.month)).toEqual([6, 7]);
+    expect(proto!.childProjectIds).toHaveLength(4);
+
+    // Prototype hours/spans counted strictly once across all entities
+    const allSpanIds = adopted.clusters.flatMap((c) => c.actualSpans.map((s) => s.spanId));
+    expect(new Set(allSpanIds).size).toBe(14);
+    expect(allSpanIds).toHaveLength(14);
+  });
+
+  it('[E03] excludes quantifiers & generic office codes, refuses precheck on scope/antonym differences, and surfaces ITEI Research <-> ITEIResearch as high-confidence candidate', () => {
+    const bundle = buildBundleFromSpecs([
+      {
+        month: 1,
+        section: 'actual',
+        categoryId: 5,
+        itemIndex: 0,
+        cleanedText: '23 个产品调研汇总',
+        itemizedDays: 2,
+      },
+      {
+        month: 2,
+        section: 'actual',
+        categoryId: 8,
+        itemIndex: 0,
+        extractedTitleHint: 'PPT 材料',
+        cleanedText: 'PPT 材料：整理部门汇报幻灯片',
+        itemizedDays: 1,
+      },
+      {
+        month: 3,
+        section: 'actual',
+        categoryId: 8,
+        itemIndex: 0,
+        extractedTitleHint: 'PPT 模板',
+        cleanedText: 'PPT 模板：美化通用汇报母版',
+        itemizedDays: 1,
+      },
+      {
+        month: 4,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 0,
+        extractedTitleHint: '传感器管理平台',
+        cleanedText: '传感器管理平台：设计统一门户架构',
+        itemizedDays: 3,
+      },
+      {
+        month: 5,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 0,
+        extractedTitleHint: '传感器管理系统',
+        cleanedText: '传感器管理系统：开发后台审批接口',
+        itemizedDays: 3,
+      },
+      {
+        month: 6,
+        section: 'actual',
+        categoryId: 1,
+        itemIndex: 0,
+        extractedTitleHint: '球管可靠性检测系统',
+        cleanedText: '球管可靠性检测系统：完成寿命退化建模',
+        itemizedDays: 4,
+      },
+      {
+        month: 7,
+        section: 'actual',
+        categoryId: 1,
+        itemIndex: 0,
+        extractedTitleHint: '球管安全性检测系统',
+        cleanedText: '球管安全性检测系统：完成辐射泄漏防护联锁验证',
+        itemizedDays: 4,
+      },
+      {
+        month: 8,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 0,
+        extractedTitleHint: 'ITEI Research',
+        cleanedText: 'ITEI Research：完成文献检索流水线',
+        itemizedDays: 4,
+      },
+      {
+        month: 9,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 0,
+        extractedTitleHint: 'ITEIResearch',
+        cleanedText: 'ITEIResearch：完成云端部署与多租户鉴权',
+        itemizedDays: 4,
+      },
+    ]);
+
+    const base = disambiguateProjects(bundle);
+    expect(base.clusters).toHaveLength(9);
+
+    const candidates = base.mergeCandidates ?? [];
+    // PPT 材料 vs PPT 模板 must NOT produce any merge candidate
+    expect(
+      candidates.some(
+        (c) =>
+          (c.leftLabel.includes('PPT') || c.rightLabel.includes('PPT')) &&
+          (c.leftLabel.includes('材料') || c.rightLabel.includes('材料')),
+      ),
+    ).toBe(false);
+
+    // Scope difference (平台 vs 系统) and antonym difference (可靠性 vs 安全性) must NEVER get highConfidencePrecheck
+    for (const c of candidates) {
+      const pairText = `${c.leftLabel} ${c.rightLabel}`;
+      if (
+        (pairText.includes('传感器管理平台') && pairText.includes('传感器管理系统')) ||
+        (pairText.includes('可靠性') && pairText.includes('安全性'))
+      ) {
+        expect(c.highConfidencePrecheck).toBe(false);
+      }
+    }
+
+    // ITEI Research vs ITEIResearch enters candidates and gets highConfidencePrecheck: true
+    const iteiCand = candidates.find(
+      (c) =>
+        [c.leftLabel, c.rightLabel].includes('ITEI Research') &&
+        [c.leftLabel, c.rightLabel].includes('ITEIResearch'),
+    );
+    expect(iteiCand).toBeDefined();
+    expect(iteiCand!.highConfidencePrecheck).toBe(true);
+
+    // Adopting recommended candidates ONLY merges ITEI Research + ITEIResearch (9 -> 8 clusters)
+    const adopted = adoptRecommendedDisambiguationCandidates(base);
+    expect(adopted.clusters).toHaveLength(8);
+
+    // Respects cannotLinkPairs when user explicitly unmerged/rejected a pair
+    const span8 = base.clusters.find((c) => c.canonicalName === 'ITEI Research')!.actualSpans[0]
+      .spanId;
+    const span9 = base.clusters.find((c) => c.canonicalName === 'ITEIResearch')!.actualSpans[0]
+      .spanId;
+    const pairKey = [span8, span9].sort().join('::');
+    const blockedAdoption = adoptRecommendedDisambiguationCandidates(base, {
+      cannotLinkPairs: [pairKey],
+    });
+    expect(blockedAdoption.clusters).toHaveLength(9);
+  });
+
+  it('[E04] preserves complete scattered phrases ("资料搜集" 2d, cross-month identical "日常巡检", "文献查阅", "会议材料") as independent entities while discarding zero-day fragment "(1) 原子级"', () => {
+    const bundle = buildBundleFromSpecs(
+      [
+        {
+          month: 1,
+          section: 'actual',
+          categoryId: 5,
+          itemIndex: 0,
+          cleanedText: '资料搜集',
+          itemizedDays: 2,
+          categoryCellDays: 2,
+        },
+        {
+          month: 2,
+          section: 'actual',
+          categoryId: 5,
+          itemIndex: 0,
+          cleanedText: '文献查阅',
+          itemizedDays: null,
+          categoryCellDays: 1,
+        },
+        {
+          month: 2,
+          section: 'actual',
+          categoryId: 8,
+          itemIndex: 0,
+          cleanedText: '会议材料',
+          itemizedDays: null,
+          categoryCellDays: 1,
+        },
+        {
+          month: 3,
+          section: 'actual',
+          categoryId: 6,
+          itemIndex: 0,
+          cleanedText: '日常巡检',
+          itemizedDays: 1,
+          categoryCellDays: 1,
+        },
+        {
+          month: 4,
+          section: 'actual',
+          categoryId: 6,
+          itemIndex: 0,
+          cleanedText: '日常巡检',
+          itemizedDays: 1,
+          categoryCellDays: 1,
+        },
+        {
+          month: 7,
+          section: 'actual',
+          categoryId: 5,
+          itemIndex: 0,
+          rawText: '(1) 原子级',
+          cleanedText: '原子级',
+          itemizedDays: null,
+          categoryCellDays: 0,
+          isTruncatedFragment: true,
+        },
+      ],
+      [
+        {
+          id: 'anom-m07-frag',
+          type: 'TRUNCATED_FRAGMENT',
+          severity: 'warning',
+          month: 7,
+          categoryId: 5,
+          cellRef: 'B7',
+          spanId: 'M07#actual.cat5.i0',
+          message: '7月 B7 检测到残缺半截废片 "(1) 原子级"',
+        },
+      ],
+    );
+
+    const detected = detectNearDuplicateProperNames(bundle);
+    expect(detected.discardedSpanIds).toEqual(['M07#actual.cat5.i0']);
+    expect(detected.baseClusters).toHaveLength(5);
+    expect(detected.candidates).toHaveLength(0);
+
+    // Cross-month identical "日常巡检" stays 2 independent 1-span entities even after adoption
+    const adopted = adoptRecommendedDisambiguationCandidates(disambiguateProjects(bundle));
+    expect(adopted.clusters).toHaveLength(5);
+    const inspections = adopted.clusters.filter((c) => c.canonicalName === '日常巡检');
+    expect(inspections).toHaveLength(2);
+    expect(inspections[0].projectId).not.toBe(inspections[1].projectId);
+
+    const ziliao = adopted.clusters.find((c) => c.canonicalName === '资料搜集');
+    expect(ziliao).toBeDefined();
+    expect(ziliao!.actualSpans[0].itemizedDays).toBe(2);
+
+    const fragArb = adopted.arbitrations.find((a) => a.kind === 'FRAGMENT_DISCARD');
+    expect(fragArb).toBeDefined();
+    expect(fragArb!.evidenceSpans).toEqual(['M07#actual.cat5.i0']);
+  });
+
+  it('enforces source hygiene in src/core/disambiguate.ts (zero sensitive fixture strings, zero emojis, zero fullwidth exclamation marks, zero bidirectional arrows)', () => {
+    const disambiguatePath = path.resolve(process.cwd(), 'src/core/disambiguate.ts');
+    const source = fs.readFileSync(disambiguatePath, 'utf8');
+    expect(source).not.toContain('陈实');
+    expect(source).not.toContain('23球管');
+    expect(source).not.toContain('↔');
+    expect(source).not.toContain('！');
+    expect(/\p{Extended_Pictographic}/u.test(source)).toBe(false);
+  });
+});
+
+describe('AC-004: Entity Disambiguation, Plan-Bridging & Prototype Fission DAG', () => {
+  it('surfaces MDES candidate across M05-M10 & Cat 5/6 while keeping baseClusters unmerged, and unifies into 医疗器械产业数据系统（MDES） upon candidate adoption', () => {
+    const { bundle, priorBaseline } = buildChenShi2026RealFixture();
+    const baseRes = disambiguateProjects(bundle, priorBaseline);
+
+    // Unadopted baseClusters keep distinct MDES aliases separate
+    expect(
+      baseRes.clusters.find((c) => c.canonicalName === '医疗器械产业数据系统（MDES）'),
+    ).toBeUndefined();
+    const mdesCand = (baseRes.mergeCandidates ?? []).find(
+      (c) => c.recommendedCanonicalName === '医疗器械产业数据系统（MDES）',
+    );
+    expect(mdesCand).toBeDefined();
+    expect(mdesCand!.recommendedShortCode).toBe('MDES');
+    expect(mdesCand!.highConfidencePrecheck).toBe(true);
+    expect(mdesCand!.matchKinds).toContain('domain_family_alias');
+    expect(mdesCand!.entityIds.length).toBeGreaterThanOrEqual(4);
+
+    const res = adoptRecommendedDisambiguationCandidates(baseRes);
     const mdes = res.clusters.find((c) => c.canonicalName === '医疗器械产业数据系统（MDES）');
     expect(mdes).toBeDefined();
     expect(mdes!.shortCode).toBe('MDES');
@@ -1232,10 +1946,22 @@ describe('AC-004: Entity Disambiguation, Plan-Bridging & Prototype Fission DAG',
     expect(recOpt?.payload.categoryId).toBe(6);
   });
 
-  it('bridges 综述写作软件 / 研究报告生成平台 / PDF综述生成软件 / ITEIResearch / 按关键字生成行业研究综述报告 into AI综述与研究报告生成平台（ITEIResearch）', () => {
+  it('surfaces ITEIResearch candidate across M01/M03/M04 & Cat 6/8 while keeping baseClusters unmerged, and unifies into AI综述与研究报告生成平台（ITEIResearch） upon candidate adoption', () => {
     const { bundle, priorBaseline } = buildChenShi2026RealFixture();
-    const res = disambiguateProjects(bundle, priorBaseline);
+    const baseRes = disambiguateProjects(bundle, priorBaseline);
 
+    expect(
+      baseRes.clusters.find(
+        (c) => c.canonicalName === 'AI综述与研究报告生成平台（ITEIResearch）',
+      ),
+    ).toBeUndefined();
+    const iteiCand = (baseRes.mergeCandidates ?? []).find(
+      (c) => c.recommendedCanonicalName === 'AI综述与研究报告生成平台（ITEIResearch）',
+    );
+    expect(iteiCand).toBeDefined();
+    expect(iteiCand!.highConfidencePrecheck).toBe(true);
+
+    const res = adoptRecommendedDisambiguationCandidates(baseRes);
     const iteiResearch = res.clusters.find(
       (c) => c.canonicalName === 'AI综述与研究报告生成平台（ITEIResearch）',
     );
@@ -1263,8 +1989,11 @@ describe('AC-004: Entity Disambiguation, Plan-Bridging & Prototype Fission DAG',
 
   it('models 1-to-4 Prototype Fission DAG from 专项管理系统原型 (M06-M07) to 4 specialized systems (M08-M10) without duplicating spans', () => {
     const { bundle, priorBaseline } = buildChenShi2026RealFixture();
-    const res = disambiguateProjects(bundle, priorBaseline);
+    const baseRes = disambiguateProjects(bundle, priorBaseline);
+    const baseActualIds = baseRes.clusters.flatMap((c) => c.actualSpans.map((s) => s.spanId));
+    expect(new Set(baseActualIds).size).toBe(baseActualIds.length);
 
+    const res = adoptRecommendedDisambiguationCandidates(baseRes);
     const prototypeParent = res.clusters.find(
       (c) =>
         c.canonicalName.includes('专项管理系统原型') &&
@@ -1304,9 +2033,20 @@ describe('AC-004: Entity Disambiguation, Plan-Bridging & Prototype Fission DAG',
     expect(new Set(allClusterActualIds).size).toBe(allClusterActualIds.length);
   });
 
-  it('resolves 医养康一体化<->主动健康, 数字空间<->专项验收与数据汇交, 技术就绪度<->TRL/MRL评价系统, SWG26 code precision, and 迈瑞重智院 Cat 1 vs Cat 3 drift', () => {
+  it('resolves 医养康一体化<->主动健康, 数字空间<->专项验收与数据汇交, 技术就绪度<->TRL/MRL评价系统, SWG26 code precision, and 迈瑞重智院 Cat 1 vs Cat 3 drift via candidate adoption while keeping exact proper names grouped in baseClusters', () => {
     const { bundle, priorBaseline } = buildChenShi2026RealFixture();
-    const res = disambiguateProjects(bundle, priorBaseline);
+    const baseRes = disambiguateProjects(bundle, priorBaseline);
+
+    // Exact identical proper names (22超声, 23球管可靠性, 医养康一体化) are already grouped in baseClusters
+    expect(baseRes.clusters.find((c) => c.shortCode === '22超声')?.actualSpans).toHaveLength(2);
+    expect(baseRes.clusters.find((c) => c.shortCode === '23球管可靠性')?.actualSpans).toHaveLength(
+      9,
+    );
+    expect(
+      baseRes.clusters.find((c) => c.canonicalName.includes('数字空间'))?.actualSpans,
+    ).toHaveLength(2);
+
+    const res = adoptRecommendedDisambiguationCandidates(baseRes);
 
     const yiyangkang = res.clusters.find((c) => c.canonicalName.includes('医养康一体化'));
     expect(yiyangkang).toBeDefined();
@@ -1413,7 +2153,13 @@ describe('AC-004: Entity Disambiguation, Plan-Bridging & Prototype Fission DAG',
       },
     ]);
 
-    const res = disambiguateProjects(bundle, null);
+    const baseRes = disambiguateProjects(bundle, null);
+    expect(baseRes.clusters).toHaveLength(2);
+    expect(baseRes.mergeCandidates).toHaveLength(1);
+    expect(baseRes.mergeCandidates![0].matchKinds).toContain('plan_bridge');
+    expect(baseRes.mergeCandidates![0].planBridgeSpanIds).toHaveLength(1);
+
+    const res = adoptRecommendedDisambiguationCandidates(baseRes);
     expect(res.clusters).toHaveLength(1);
     const cluster = res.clusters[0];
     expect(cluster.actualSpans).toHaveLength(2);
@@ -1575,15 +2321,22 @@ describe('AC-004: Entity Disambiguation, Plan-Bridging & Prototype Fission DAG',
 
     const bundle = await ingestMonthlyFiles(monthlyFiles, 2026);
     const priorBaseline = await parsePriorAnnualDocx(priorBuf);
-    const res = disambiguateProjects(bundle, priorBaseline);
+    const baseRes = disambiguateProjects(bundle, priorBaseline);
 
-    // 1. Exact span partition invariant: every non-discarded actual span appears once
+    // 1. Exact span partition invariant on baseClusters BEFORE adoption
     const totalRawActual = bundle.reports.reduce((acc, r) => acc + r.actualItems.length, 0);
+    const baseActualIds = baseRes.clusters.flatMap((c) => c.actualSpans.map((s) => s.spanId));
+    expect(new Set(baseActualIds).size).toBe(baseActualIds.length);
+    expect(baseActualIds.length + baseRes.discardedSpanIds.length).toBe(totalRawActual);
+    expect((baseRes.mergeCandidates ?? []).length).toBeGreaterThanOrEqual(8);
+
+    // 2. Exact span partition invariant & trajectories AFTER candidate adoption
+    const res = adoptRecommendedDisambiguationCandidates(baseRes);
     const clusteredActualIds = res.clusters.flatMap((c) => c.actualSpans.map((s) => s.spanId));
     expect(new Set(clusteredActualIds).size).toBe(clusteredActualIds.length);
     expect(clusteredActualIds.length + res.discardedSpanIds.length).toBe(totalRawActual);
 
-    // 2. Plan spans never leak into actualSpans
+    // 3. Plan spans never leak into actualSpans
     expect(res.clusters.every((c) => c.actualSpans.every((s) => s.section === 'actual'))).toBe(
       true,
     );
@@ -1591,7 +2344,7 @@ describe('AC-004: Entity Disambiguation, Plan-Bridging & Prototype Fission DAG',
       res.clusters.every((c) => c.planBridgeSpans.every((s) => s.section === 'plan')),
     ).toBe(true);
 
-    // 3. Key real trajectories verified on real ExcelJS parsed items
+    // 4. Key real trajectories verified on real ExcelJS parsed items after adoption
     const mdes = res.clusters.find((c) => c.canonicalName === '医疗器械产业数据系统（MDES）');
     expect(mdes).toBeDefined();
     expect(mdes!.observedCategories).toEqual([5, 6]);
@@ -1904,8 +2657,11 @@ describe('AC-004: Entity Disambiguation, Plan-Bridging & Prototype Fission DAG',
       },
     ]);
 
-    const baseExpanded = disambiguateProjects(expandedBundle, null);
-    // Confirm representative names evolved in Month 3, changing the base projectIds
+    const unmergedExpanded = disambiguateProjects(expandedBundle, null);
+    expect((unmergedExpanded.mergeCandidates ?? []).length).toBeGreaterThanOrEqual(3);
+
+    const baseExpanded = adoptRecommendedDisambiguationCandidates(unmergedExpanded);
+    // Confirm representative names evolved in Month 3 after adopting plan-bridged candidates, changing projectIds
     expect(
       baseExpanded.clusters.some((c) => c.projectId === gatewayInitial.projectId),
     ).toBe(false);
@@ -1984,13 +2740,299 @@ describe('AC-004: Entity Disambiguation, Plan-Bridging & Prototype Fission DAG',
     expect(rebuiltState.priorBaseline).not.toBeNull();
     expect(rebuiltState.priorBaseline).toEqual(customBaseline);
     expect(rebuiltState.bundle.coveredMonths).toEqual([1, 2]);
-    expect(rebuiltState.resolvedMeta.department).toBe('智能传感与仪器创新中心');
-    expect(rebuiltState.resolvedMeta.jobTitle).toBe('高级工程师');
+    // B1/B4 Old-vs-New: runAnnualSynthesisPipeline does not pull department/jobTitle from priorBaseline or run automatic disambiguation
+    expect(rebuiltState.resolvedMeta.department).toBe('');
+    expect(rebuiltState.resolvedMeta.jobTitle).toBe('');
+    expect(rebuiltState.disambiguation.clusters).toEqual([]);
+  });
 
-    // Prior-year baseline continuity rationale is preserved on continuing projects (e.g. 22超声 / 医养康一体化)
-    const alignedCluster = rebuiltState.disambiguation.clusters.find((c) =>
-      c.mergeRationale.includes('年度考核表延续项目基线'),
+  it('[Review BLOCKER-2] blocks high-confidence auto-merge on shared technical acronyms (FPGA/PCCT), greedy domain-family / acronym competing year anchors (23 vs 24), and compound multi-topic next-month plans', () => {
+    const bundle = buildBundleFromSpecs([
+      // 2a: Shared generic/domain English acronyms with distinct stems
+      {
+        month: 2,
+        section: 'actual',
+        categoryId: 1,
+        itemIndex: 0,
+        extractedTitleHint: 'FPGA高速采集卡研制',
+        cleanedText: 'FPGA高速采集卡研制：完成AD转换板调试',
+        itemizedDays: 5,
+        categoryCellDays: 17,
+      },
+      {
+        month: 2,
+        section: 'actual',
+        categoryId: 3,
+        itemIndex: 0,
+        extractedTitleHint: 'PCCT专题调研报告',
+        cleanedText: 'PCCT专题调研报告：完成市场规模测算',
+        itemizedDays: 3,
+        categoryCellDays: 3,
+      },
+      // 2b-1: Domain family with unanchored M02 + competing 23 vs 24
+      {
+        month: 2,
+        section: 'actual',
+        categoryId: 1,
+        itemIndex: 1,
+        extractedTitleHint: '医养康一体化',
+        cleanedText: '医养康一体化：完成需求梳理',
+        itemizedDays: 2,
+        categoryCellDays: 17,
+      },
+      // 2b-2: Shared English code + competing years
+      {
+        month: 2,
+        section: 'actual',
+        categoryId: 1,
+        itemIndex: 2,
+        extractedTitleHint: '23球管可靠性（PCCT）',
+        cleanedText: '23球管可靠性（PCCT）：完成试验方案',
+        itemizedDays: 3,
+        categoryCellDays: 17,
+      },
+      // 2c: Compound next-month plan mentioning two independent topics
+      {
+        month: 2,
+        section: 'actual',
+        categoryId: 1,
+        itemIndex: 3,
+        extractedTitleHint: '太赫兹成像课题',
+        cleanedText: '太赫兹成像课题：完成样品扫描测试',
+        itemizedDays: 4,
+        categoryCellDays: 17,
+      },
+      {
+        month: 2,
+        section: 'plan',
+        categoryId: 1,
+        itemIndex: 0,
+        cleanedText: '推进太赫兹成像课题实验测试，开展激光测振课题方案论证',
+        categoryCellDays: 8,
+      },
+      {
+        month: 3,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 0,
+        extractedTitleHint: 'FPGA图像加速算法验证',
+        cleanedText: 'FPGA图像加速算法验证：完成卷积核定点化仿真',
+        itemizedDays: 4,
+        categoryCellDays: 4,
+      },
+      {
+        month: 3,
+        section: 'actual',
+        categoryId: 1,
+        itemIndex: 0,
+        extractedTitleHint: 'PCCT球管热设计仿真',
+        cleanedText: 'PCCT球管热设计仿真：完成阳极靶盘热场建模',
+        itemizedDays: 4,
+        categoryCellDays: 17,
+      },
+      {
+        month: 3,
+        section: 'actual',
+        categoryId: 1,
+        itemIndex: 1,
+        extractedTitleHint: '23医养康一体化',
+        cleanedText: '23医养康一体化：完成结题验收材料',
+        itemizedDays: 4,
+        categoryCellDays: 17,
+      },
+      {
+        month: 3,
+        section: 'actual',
+        categoryId: 1,
+        itemIndex: 2,
+        extractedTitleHint: '球管可靠性（PCCT）',
+        cleanedText: '球管可靠性（PCCT）：开展加速寿命测试',
+        itemizedDays: 4,
+        categoryCellDays: 17,
+      },
+      {
+        month: 3,
+        section: 'actual',
+        categoryId: 1,
+        itemIndex: 3,
+        extractedTitleHint: '激光测振课题',
+        cleanedText: '激光测振课题：完成光路总体设计',
+        itemizedDays: 5,
+        categoryCellDays: 17,
+      },
+      {
+        month: 4,
+        section: 'actual',
+        categoryId: 1,
+        itemIndex: 0,
+        extractedTitleHint: '24医养康一体化',
+        cleanedText: '24医养康一体化：开展新立项任务书编制',
+        itemizedDays: 4,
+        categoryCellDays: 8,
+      },
+      {
+        month: 4,
+        section: 'actual',
+        categoryId: 1,
+        itemIndex: 1,
+        extractedTitleHint: '24球管可靠性（PCCT）',
+        cleanedText: '24球管可靠性（PCCT）：完成新靶材可靠性建模',
+        itemizedDays: 4,
+        categoryCellDays: 8,
+      },
+    ]);
+
+    const adopted = disambiguateProjects(bundle, null, { adoptHighConfidence: true });
+    const clusterNames = adopted.clusters.map((c) => c.canonicalName);
+
+    // Every single one of these 12 items MUST remain an independent 1-span cluster even after adoptHighConfidence!
+    expect(adopted.clusters).toHaveLength(12);
+    expect(clusterNames).toContain('FPGA高速采集卡研制');
+    expect(clusterNames).toContain('FPGA图像加速算法验证');
+    expect(clusterNames).toContain('PCCT专题调研报告');
+    expect(clusterNames).toContain('PCCT球管热设计仿真');
+    expect(clusterNames).toContain('医养康一体化');
+    expect(clusterNames).toContain('23医养康一体化');
+    expect(clusterNames).toContain('24医养康一体化');
+    expect(clusterNames).toContain('23球管可靠性（PCCT）');
+    expect(clusterNames).toContain('球管可靠性（PCCT）');
+    expect(clusterNames).toContain('24球管可靠性（PCCT）');
+    expect(clusterNames).toContain('太赫兹成像课题');
+    expect(clusterNames).toContain('激光测振课题');
+
+    // Competing candidates involving '医养康一体化' or '球管可靠性（PCCT）' must be flagged ambiguous & non-prechecked
+    const yykCands = (adopted.mergeCandidates ?? []).filter(
+      (c) => c.leftLabel === '医养康一体化' || c.rightLabel.includes('医养康一体化'),
     );
-    expect(alignedCluster).toBeDefined();
+    expect(yykCands.length).toBeGreaterThanOrEqual(2);
+    expect(yykCands.every((c) => !c.highConfidencePrecheck && c.isAmbiguousCompetingAnchor)).toBe(
+      true,
+    );
+    expect(yykCands.every((c) => c.competingCandidateIds.length >= 1)).toBe(true);
+  });
+
+  it('[Review BLOCKER-3] keeps cross-month routine >=4-char scattered tasks independent, preserves positive-cell-day grade phrases like 完成等保三级, and retains zero-day non-truncated phrases like 保密学习 while still catching (1) 原子级', () => {
+    const bundle = buildBundleFromSpecs([
+      {
+        month: 3,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 0,
+        cleanedText: '精密仪器巡检工作',
+        itemizedDays: 1,
+        categoryCellDays: 3,
+      },
+      {
+        month: 3,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 1,
+        cleanedText: '实验室服务器日常维护',
+        itemizedDays: 2,
+        categoryCellDays: 3,
+      },
+      {
+        month: 3,
+        section: 'actual',
+        categoryId: 8,
+        itemIndex: 0,
+        cleanedText: '安全隐患排查',
+        itemizedDays: 1,
+        categoryCellDays: 1,
+      },
+      {
+        month: 4,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 0,
+        cleanedText: '精密仪器巡检工作',
+        itemizedDays: 1,
+        categoryCellDays: 3,
+      },
+      {
+        month: 4,
+        section: 'actual',
+        categoryId: 6,
+        itemIndex: 1,
+        cleanedText: '实验室服务器日常维护',
+        itemizedDays: 2,
+        categoryCellDays: 3,
+      },
+      {
+        month: 4,
+        section: 'actual',
+        categoryId: 8,
+        itemIndex: 0,
+        cleanedText: '安全隐患排查',
+        itemizedDays: 1,
+        categoryCellDays: 1,
+      },
+      // Single-item cell with 2 book days (itemizedDays: null) ending in 等保三级 -> MUST NOT be discarded!
+      {
+        month: 4,
+        section: 'actual',
+        categoryId: 5,
+        itemIndex: 0,
+        cleanedText: '完成等保三级',
+        itemizedDays: null,
+        categoryCellDays: 2,
+      },
+      // Zero-day complete phrases without truncation signs -> MUST NOT be discarded!
+      {
+        month: 5,
+        section: 'actual',
+        categoryId: 8,
+        itemIndex: 0,
+        cleanedText: '保密学习',
+        itemizedDays: null,
+        categoryCellDays: 0,
+      },
+      {
+        month: 5,
+        section: 'actual',
+        categoryId: 8,
+        itemIndex: 1,
+        cleanedText: '消防演练',
+        itemizedDays: null,
+        categoryCellDays: 0,
+      },
+      {
+        month: 5,
+        section: 'actual',
+        categoryId: 7,
+        itemIndex: 0,
+        cleanedText: '专利交底书',
+        itemizedDays: null,
+        categoryCellDays: 0,
+      },
+      // Genuine zero-day truncated modifier stub -> MUST still be discarded as FRAGMENT_DISCARD
+      {
+        month: 5,
+        section: 'actual',
+        categoryId: 5,
+        itemIndex: 0,
+        rawText: '(1) 原子级',
+        cleanedText: '原子级',
+        itemizedDays: null,
+        categoryCellDays: 0,
+      },
+    ]);
+
+    const res = disambiguateProjects(bundle, null, { adoptHighConfidence: true });
+    // Only '原子级' (1 item) discarded; all 10 valid items stay as 10 independent clusters!
+    expect(res.discardedSpanIds).toHaveLength(1);
+    expect(res.clusters).toHaveLength(10);
+
+    const patrolClusters = res.clusters.filter((c) => c.canonicalName.includes('精密仪器巡检工作'));
+    expect(patrolClusters).toHaveLength(2);
+    const maintClusters = res.clusters.filter((c) =>
+      c.canonicalName.includes('实验室服务器日常维护'),
+    );
+    expect(maintClusters).toHaveLength(2);
+    const dengbaoCluster = res.clusters.find((c) =>
+      c.actualSpans.some((s) => s.cleanedText === '完成等保三级'),
+    );
+    expect(dengbaoCluster).toBeDefined();
+    expect(dengbaoCluster!.canonicalName).toContain('等保三级');
   });
 });

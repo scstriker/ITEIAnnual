@@ -1,0 +1,1413 @@
+/*
+ * ITEIAnnual 高级模式（①-②-④）样式表
+ * - 严格遵守 design/itei/AGENTS.md 与 style-src 'self' CSP
+ * - 全量绑定 tokens.css 语义变量，支持浅色与 [data-theme="dark"]
+ * - 白底、1px --border 分层、零投影分层、0px/2px 直角
+ * - 仅使用容器宽度比例布局，禁止内联样式与投影分层
+ */
+
+/* ==========================================================================
+   共享基础按钮、表单与状态标签
+   ========================================================================== */
+
+.itei-adv-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background-color: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: opacity 140ms ease, background-color 140ms ease, border-color 140ms ease;
+}
+
+.itei-adv-btn:hover:not(:disabled) {
+  background-color: var(--surface-sunken);
+  border-color: var(--brand-navy);
+}
+
+.itei-adv-btn:disabled {
+  color: var(--ink-disabled);
+  border-color: var(--border);
+  background-color: var(--surface-sunken);
+  cursor: not-allowed;
+}
+
+.itei-adv-btn:focus-visible {
+  outline: var(--border-rule) solid var(--focus);
+  outline-offset: 2px;
+}
+
+.itei-adv-btn-sm {
+  padding: 4px 10px;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.itei-adv-btn-xs {
+  padding: 2px 6px;
+  font-size: 11px;
+  line-height: 15px;
+}
+
+.itei-adv-btn-primary {
+  background-color: var(--brand-navy);
+  border-color: var(--brand-navy);
+  color: var(--on-brand);
+}
+
+.itei-adv-btn-primary:hover:not(:disabled) {
+  background-color: var(--brand-navy-deep);
+  border-color: var(--brand-navy-deep);
+  color: var(--on-brand);
+}
+
+.itei-adv-btn-danger {
+  background-color: var(--surface);
+  border-color: var(--border-strong, var(--border));
+  color: var(--ink);
+}
+
+.itei-adv-btn-danger:hover:not(:disabled) {
+  background-color: var(--surface-sunken);
+  border-color: var(--brand-navy);
+  color: var(--brand-navy);
+}
+
+.itei-adv-btn-restart.is-open {
+  border-color: var(--brand-navy);
+  background-color: var(--surface-sunken);
+}
+
+.itei-adv-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-none);
+  background-color: var(--surface-sunken);
+  color: var(--ink);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.itei-adv-tag.is-info {
+  background-color: var(--info-bg);
+  border-color: var(--brand-sky);
+  color: var(--link);
+}
+
+.itei-adv-tag.is-warning {
+  background-color: var(--warning-bg);
+  border-color: var(--warning);
+  color: var(--warning);
+}
+
+.itei-adv-tag.is-success {
+  background-color: var(--success-bg);
+  border-color: var(--success);
+  color: var(--success);
+}
+
+.itei-adv-tag.is-muted {
+  background-color: var(--surface-sunken);
+  border-color: var(--border);
+  color: var(--ink-muted);
+}
+
+.itei-adv-input,
+.itei-adv-select,
+.itei-adv-search-input {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background-color: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 28px;
+}
+
+.itei-adv-input:focus-visible,
+.itei-adv-select:focus-visible,
+.itei-adv-search-input:focus-visible {
+  outline: var(--border-rule) solid var(--focus);
+  outline-offset: 2px;
+}
+
+.itei-adv-muted-note {
+  color: var(--ink-muted);
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 400;
+}
+
+.itei-adv-mono {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.itei-adv-error-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--brand-red);
+  background-color: var(--danger-bg);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 600;
+}
+
+.itei-adv-status-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border: 1px solid var(--border);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.itei-adv-status-banner.is-info {
+  background-color: var(--info-bg);
+  border-left: 3px solid var(--brand-sky);
+  color: var(--ink);
+}
+
+.itei-adv-status-banner.is-warning {
+  background-color: var(--warning-bg);
+  border-left: 3px solid var(--warning);
+  color: var(--warning);
+  font-weight: 600;
+}
+
+/* ==========================================================================
+   1. AdvancedPipelineHeader
+   ========================================================================== */
+
+.itei-adv-pipeline-shell {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  background-color: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.itei-adv-pipeline-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-height: 48px;
+  padding: 6px 16px;
+  background-color: var(--surface);
+}
+
+.itei-adv-step-list {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.itei-adv-step-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.itei-adv-step-arrow {
+  display: inline-flex;
+  align-items: center;
+  color: var(--ink-muted);
+}
+
+.itei-adv-step-locked {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-none);
+  background-color: var(--surface-sunken);
+  color: var(--ink-muted);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+  cursor: default;
+}
+
+.itei-adv-step-meta {
+  padding-left: 6px;
+  margin-left: 2px;
+  border-left: 1px solid var(--border);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--success);
+}
+
+.itei-adv-step-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border: 1px solid transparent;
+  border-bottom: 2px solid transparent;
+  border-radius: var(--radius-none);
+  background-color: transparent;
+  color: var(--ink-muted);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.itei-adv-step-btn:hover:not(:disabled) {
+  background-color: var(--surface-sunken);
+  color: var(--ink);
+}
+
+.itei-adv-step-btn.is-completed {
+  color: var(--ink);
+}
+
+.itei-adv-step-btn.is-current {
+  background-color: var(--info-bg);
+  color: var(--brand-navy);
+  border-bottom-color: var(--brand-navy);
+}
+
+.itei-adv-step-btn:disabled {
+  color: var(--ink-disabled);
+  cursor: not-allowed;
+}
+
+.itei-adv-step-numeral {
+  font-weight: 700;
+}
+
+.itei-adv-pipeline-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.itei-adv-pipeline-chip {
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  background-color: var(--surface-sunken);
+  color: var(--ink-muted);
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.itei-adv-pipeline-chip.is-numeric {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.itei-adv-pipeline-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.itei-adv-btn-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.itei-adv-divider {
+  width: 1px;
+  height: 20px;
+  background-color: var(--border);
+  margin: 0 2px;
+}
+
+.itei-adv-inline-confirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border);
+  border-left: 3px solid var(--brand-red);
+  background-color: var(--warning-bg);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.itei-adv-inline-confirm-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+}
+
+.itei-adv-inline-confirm-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ==========================================================================
+   2. ProjectReconcileMatrixView
+   ========================================================================== */
+
+.itei-adv-matrix-view {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 16px 20px;
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow-y: auto;
+  background-color: var(--surface);
+  color: var(--ink);
+}
+
+.itei-adv-panel {
+  border: 1px solid var(--border);
+  background-color: var(--surface);
+}
+
+.itei-adv-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  background-color: var(--surface-sunken);
+  border-bottom: 1px solid var(--border);
+}
+
+.itei-adv-panel-title-wrap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.itei-adv-panel-title {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 700;
+  color: var(--brand-navy);
+}
+
+.itei-adv-count-pill {
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  background-color: var(--surface);
+  color: var(--ink-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.itei-adv-panel-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.itei-adv-suggestions-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  max-height: 300px;
+  overflow-y: auto;
+}
+
+.itei-adv-empty-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+
+.itei-adv-suggestion-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.itei-adv-suggestion-group-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.itei-adv-suggestion-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.itei-adv-suggestion-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  background-color: var(--surface);
+}
+
+.itei-adv-suggestion-row.is-conflict {
+  background-color: var(--warning-bg);
+  border-color: var(--warning);
+}
+
+.itei-adv-suggestion-row.is-applied {
+  background-color: var(--success-bg);
+  border-color: var(--success);
+}
+
+.itei-adv-suggestion-row.is-rejected {
+  background-color: var(--surface-sunken);
+  color: var(--ink-muted);
+}
+
+.itei-adv-suggestion-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.itei-adv-suggestion-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.itei-adv-suggestion-diff {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.itei-adv-diff-before {
+  color: var(--ink-muted);
+}
+
+.itei-adv-diff-after {
+  color: var(--ink);
+}
+
+.itei-adv-diff-cat {
+  color: var(--link);
+  font-size: 12px;
+}
+
+.itei-adv-arb-title {
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.itei-adv-suggestion-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--ink-muted);
+}
+
+.itei-adv-conflict-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border: 1px solid var(--warning);
+  background-color: var(--surface);
+  color: var(--warning);
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 600;
+}
+
+.itei-adv-evidence-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.itei-adv-evidence-item {
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--ink-muted);
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  background-color: var(--surface-sunken);
+}
+
+.itei-adv-suggestion-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.itei-adv-arb-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.itei-adv-arb-opt-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 5px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background-color: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  cursor: pointer;
+  text-align: left;
+}
+
+.itei-adv-arb-opt-btn.is-selected {
+  border-color: var(--brand-navy);
+  background-color: var(--info-bg);
+}
+
+.itei-adv-arb-opt-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.itei-adv-opt-rec {
+  padding: 0 4px;
+  border: 1px solid var(--brand-sky);
+  color: var(--link);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.itei-adv-arb-opt-desc {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+/* 工具栏与合并预览条 */
+
+.itei-adv-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  background-color: var(--surface-sunken);
+}
+
+.itei-adv-filter-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.itei-adv-filter-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.itei-adv-search-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  color: var(--ink-muted);
+}
+
+.itei-adv-search-wrap svg {
+  position: absolute;
+  left: 8px;
+  pointer-events: none;
+}
+
+.itei-adv-search-input {
+  width: 220px;
+  padding-left: 28px;
+}
+
+.itei-adv-toolbar-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.itei-adv-toolbar-stat {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.itei-adv-selection-badge {
+  padding: 2px 8px;
+  border: 1px solid var(--brand-navy);
+  background-color: var(--info-bg);
+  color: var(--brand-navy);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.itei-adv-selection-strip {
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--brand-sky);
+  background-color: var(--info-bg);
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.itei-adv-merge-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--brand-navy);
+  background-color: var(--info-bg);
+}
+
+.itei-adv-merge-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.itei-adv-merge-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--brand-navy);
+}
+
+.itei-adv-merge-total {
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.itei-adv-merge-scope-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.itei-adv-scope-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: 1px solid var(--border-strong);
+  background-color: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.itei-adv-scope-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: transparent;
+  color: var(--ink-muted);
+  cursor: pointer;
+  padding: 1px;
+}
+
+.itei-adv-scope-chip-remove:hover {
+  color: var(--ink);
+}
+
+.itei-adv-merge-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.itei-adv-merge-form {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+}
+
+.itei-adv-form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 180px;
+  flex: 1 1 200px;
+}
+
+.itei-adv-form-field.is-compact {
+  flex: 0 1 140px;
+  min-width: 120px;
+}
+
+.itei-adv-merge-submit-wrap {
+  display: flex;
+  align-items: center;
+}
+
+/* 12 月互补矩阵表 */
+
+.itei-adv-matrix-wrap {
+  border: 1px solid var(--border);
+  overflow-x: auto;
+  background-color: var(--surface);
+}
+
+.itei-adv-matrix-table {
+  width: 100%;
+  min-width: 1120px;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.itei-adv-matrix-table th,
+.itei-adv-matrix-table td {
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  padding: 6px;
+  vertical-align: middle;
+}
+
+.itei-adv-matrix-table thead th {
+  background-color: var(--surface-sunken);
+  color: var(--ink);
+  font-weight: 700;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.itei-matrix-sticky-col {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  width: 310px;
+  min-width: 280px;
+  max-width: 340px;
+  background-color: var(--surface);
+  text-align: left;
+  border-right: 2px solid var(--border-strong);
+}
+
+.itei-matrix-sticky-col.is-header {
+  z-index: 3;
+  background-color: var(--surface-sunken);
+  text-align: left;
+}
+
+.itei-adv-matrix-table tbody tr.is-row-selected .itei-matrix-sticky-col {
+  background-color: var(--info-bg);
+}
+
+.itei-adv-matrix-table tbody tr.is-row-selected td {
+  background-color: var(--info-bg);
+}
+
+.itei-matrix-entity-cell {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.itei-matrix-checkbox {
+  margin-top: 6px;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  accent-color: var(--brand-navy);
+  cursor: pointer;
+}
+
+.itei-matrix-entity-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.itei-matrix-name-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.itei-matrix-name-input {
+  width: 100%;
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-none);
+  background-color: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.itei-matrix-name-input:hover,
+.itei-matrix-name-input:focus {
+  border-color: var(--brand-sky);
+}
+
+.itei-matrix-code-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.itei-matrix-field-hint {
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.itei-matrix-code-input {
+  width: 110px;
+  height: 22px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-none);
+  background-color: var(--surface);
+  color: var(--ink);
+  font-size: 11px;
+}
+
+.itei-matrix-cat-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.itei-matrix-cat-select {
+  height: 24px;
+  max-width: 175px;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-none);
+  background-color: var(--surface);
+  color: var(--ink);
+  font-size: 11px;
+}
+
+.itei-matrix-month-col {
+  width: 60px;
+  min-width: 56px;
+}
+
+.itei-matrix-month-td {
+  padding: 2px;
+  text-align: center;
+}
+
+.itei-matrix-month-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 44px;
+  padding: 2px 3px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-none);
+  background-color: transparent;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 15px;
+  cursor: pointer;
+}
+
+.itei-matrix-month-btn.is-empty {
+  color: var(--ink-disabled);
+}
+
+.itei-matrix-month-btn.is-active {
+  background-color: var(--info-bg);
+  color: var(--brand-navy);
+  font-weight: 700;
+  border-color: var(--border);
+}
+
+.itei-matrix-month-btn.is-zero-record {
+  background-color: var(--warning-bg);
+  color: var(--warning);
+  font-size: 11px;
+  font-weight: 600;
+  border-color: var(--warning);
+}
+
+.itei-matrix-month-btn:hover {
+  border-color: var(--brand-sky);
+}
+
+.itei-matrix-month-btn.is-drilldown-selected {
+  border: 2px solid var(--brand-navy);
+  background-color: var(--surface);
+  color: var(--brand-navy);
+}
+
+.itei-matrix-total-col {
+  width: 116px;
+  min-width: 108px;
+}
+
+.itei-matrix-total-td {
+  text-align: center;
+  background-color: var(--surface-sunken);
+}
+
+.itei-matrix-total-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.itei-matrix-total-val {
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.itei-matrix-empty-cell {
+  text-align: center;
+  padding: 24px 12px;
+  color: var(--ink-muted);
+}
+
+.itei-matrix-adj-row .itei-matrix-sticky-col.is-adj,
+.itei-matrix-adj-desc {
+  background-color: var(--surface-sunken);
+  color: var(--ink-muted);
+}
+
+.itei-matrix-adj-label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--ink);
+}
+
+.itei-adv-adj-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--brand-sky);
+  background-color: var(--surface-sunken);
+  color: var(--ink);
+  font-size: 12px;
+}
+
+/* 表底固定下钻面板 */
+
+.itei-adv-drilldown {
+  border: 1px solid var(--border);
+  background-color: var(--surface);
+}
+
+.itei-adv-drilldown-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  background-color: var(--surface-sunken);
+  border-bottom: 1px solid var(--border);
+}
+
+.itei-adv-drilldown-empty {
+  margin: 0;
+  padding: 14px 12px;
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+
+.itei-adv-drilldown-table-wrap {
+  overflow-x: auto;
+}
+
+.itei-adv-drilldown-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.itei-adv-drilldown-table th,
+.itei-adv-drilldown-table td {
+  border-bottom: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  padding: 7px 10px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.itei-adv-drilldown-table th {
+  background-color: var(--surface-sunken);
+  color: var(--ink);
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.itei-adv-quote-cell {
+  max-width: 480px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.itei-adv-drilldown-adj-note {
+  padding: 8px 12px;
+  background-color: var(--surface-sunken);
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.itei-adv-matrix-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  background-color: var(--surface-sunken);
+}
+
+.itei-adv-footer-stats {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+/* ==========================================================================
+   3. PptDeliverableView（左 220px 缩略栏 + 右 16:9 舞台，零内部滚动）
+   ========================================================================== */
+
+.itei-adv-ppt-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: hidden;
+  background-color: var(--surface);
+  color: var(--ink);
+}
+
+.itei-adv-ppt-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+  background-color: var(--surface-sunken);
+  flex-shrink: 0;
+}
+
+.itei-adv-ppt-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+
+.itei-adv-control-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.itei-adv-seg-btn {
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-none);
+  background-color: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.itei-adv-seg-btn.is-active {
+  background-color: var(--brand-navy);
+  border-color: var(--brand-navy);
+  color: var(--on-brand);
+}
+
+.itei-adv-seg-btn:disabled {
+  color: var(--ink-disabled);
+  cursor: not-allowed;
+}
+
+.itei-adv-motto-select {
+  max-width: 340px;
+}
+
+.itei-adv-ppt-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.itei-adv-scope-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border);
+  background-color: var(--surface);
+  font-size: 12px;
+  line-height: 18px;
+  flex-shrink: 0;
+}
+
+.itei-adv-scope-summary {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.itei-adv-scope-meta {
+  color: var(--ink-muted);
+}
+
+.itei-adv-capacity-warnings {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px;
+  border: 1px solid var(--warning);
+  background-color: var(--warning-bg);
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.itei-adv-ppt-body {
+  display: flex;
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.itei-adv-ppt-rail {
+  flex: 0 0 220px;
+  width: 220px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--border);
+  background-color: var(--surface-sunken);
+  overflow: hidden;
+}
+
+.itei-adv-ppt-rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+  flex-shrink: 0;
+}
+
+.itei-adv-ppt-thumb-list {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.itei-adv-ppt-thumb-btn {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding: 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-none);
+  background-color: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.itei-adv-ppt-thumb-btn:hover {
+  border-color: var(--brand-sky);
+}
+
+.itei-adv-ppt-thumb-btn.is-selected {
+  border: 2px solid var(--brand-navy);
+  background-color: var(--info-bg);
+}
+
+.itei-adv-ppt-thumb-canvas {
+  width: 100%;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.itei-adv-ppt-thumb-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--ink-muted);
+}
+
+.itei-adv-ppt-thumb-btn.is-selected .itei-adv-ppt-thumb-meta {
+  color: var(--brand-navy);
+  font-weight: 700;
+}
+
+.itei-adv-ppt-stage-pane {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background-color: var(--surface-sunken);
+}
+
+.itei-adv-ppt-stage-viewport {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  overflow: hidden;
+}
+
+.itei-adv-ppt-stage-frame {
+  position: relative;
+  width: 100%;
+  max-width: min(100%, 1080px, calc((100vh - 280px) * 16 / 9));
+  aspect-ratio: 16 / 9;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+@supports not (aspect-ratio: 16 / 9) {
+  .itei-adv-ppt-stage-frame {
+    height: 0;
+    padding-bottom: 56.25%;
+  }
+}
+
+.itei-adv-ppt-empty {
+  padding: 32px 24px;
+  border: 1px solid var(--border);
+  background-color: var(--surface);
+  color: var(--ink-muted);
+  font-size: 14px;
+}
+
+.itei-adv-ppt-pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  padding: 8px 16px;
+  border-top: 1px solid var(--border);
+  background-color: var(--surface);
+  flex-shrink: 0;
+}
+
+.itei-adv-ppt-pager-info {
+  font-size: 13px;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

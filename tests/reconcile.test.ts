@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   ITEI_CATEGORIES,
@@ -7,11 +10,19 @@ import {
   DisambiguatedCluster,
   DisambiguationResult,
   IngestionBundle,
+  MonthlyFileInput,
   MonthlyReportParsed,
   RawWorkItem,
   UserMetaSupplement,
 } from '../src/core/contract';
+import { disambiguateProjects } from '../src/core/disambiguate';
+import { ingestMonthlyFiles } from '../src/core/ingest';
 import { inferProjectPhase, reconcileAnnualLedger } from '../src/core/reconcile';
+import { WorkdayConservationError, assertWorkdayConservation } from '../src/core/workdays';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const FIXTURES_DIR = path.join(__dirname, 'fixtures');
 
 // ============================================================================
 // Test Helpers
@@ -93,22 +104,65 @@ function makeMonthlyReport(
 }
 
 function assertArithmeticInvariants(ledger: ReturnType<typeof reconcileAnnualLedger>): void {
-  let sumReconciled = 0;
+  expect(Number.isSafeInteger(ledger.totalAnnualCentiDays)).toBe(true);
+  expect(ledger.totalAnnualCentiDays!).toBeGreaterThanOrEqual(0);
+  expect(ledger.allocatedCentiDaysBySpanId).toBeDefined();
+
+  let sumReconciledCenti = 0;
+  let sumPermille = 0;
+
   for (const catDef of ITEI_CATEGORIES) {
     const cat = ledger.categories[catDef.id];
     expect(cat).toBeDefined();
-    const projectSum = cat.projects.reduce((acc, p) => acc + p.totalDays, 0);
-    expect(Math.abs(cat.reconciledDays - (projectSum + cat.nonProjectDaysAdjustment))).toBeLessThan(1e-6);
-    sumReconciled += cat.reconciledDays;
+    expect(Number.isSafeInteger(cat.reconciledCentiDays)).toBe(true);
+    expect(Number.isSafeInteger(cat.nonProjectAdjustmentCentiDays)).toBe(true);
+    expect(cat.reconciledCentiDays!).toBeGreaterThanOrEqual(0);
+    expect(cat.nonProjectAdjustmentCentiDays!).toBeGreaterThanOrEqual(0);
+
+    const projectCentiSum = cat.projects.reduce((acc, p) => acc + p.totalCentiDays!, 0);
+    expect(cat.reconciledCentiDays).toBe(projectCentiSum + cat.nonProjectAdjustmentCentiDays!);
+    expect(cat.reconciledDays).toBe(cat.reconciledCentiDays! / 100);
+    expect(cat.nonProjectDaysAdjustment).toBe(cat.nonProjectAdjustmentCentiDays! / 100);
+    sumReconciledCenti += cat.reconciledCentiDays!;
+
+    if (ledger.totalAnnualCentiDays === 0) {
+      expect(cat.sharePermille).toBeUndefined();
+    } else {
+      expect(Number.isSafeInteger(cat.sharePermille)).toBe(true);
+      expect(cat.sharePermille!).toBeGreaterThanOrEqual(0);
+      sumPermille += cat.sharePermille!;
+    }
 
     for (const proj of cat.projects) {
       expect(proj.categoryId).toBe(catDef.id);
-      const matrixSum = Object.values(proj.monthlyMatrix).reduce((acc, cell) => acc + cell.allocatedDays, 0);
-      expect(Math.abs(proj.totalDays - matrixSum)).toBeLessThan(1e-6);
+      expect(Number.isSafeInteger(proj.totalCentiDays)).toBe(true);
+      expect(proj.totalCentiDays!).toBeGreaterThanOrEqual(0);
+      expect(proj.totalDays).toBe(proj.totalCentiDays! / 100);
+
+      let matrixCentiSum = 0;
+      for (let m = 1; m <= 12; m++) {
+        const cell = proj.monthlyMatrix[m];
+        expect(cell).toBeDefined();
+        expect(Number.isSafeInteger(cell.allocatedCentiDays)).toBe(true);
+        expect(cell.allocatedCentiDays!).toBeGreaterThanOrEqual(0);
+        expect(cell.allocatedDays).toBe(cell.allocatedCentiDays! / 100);
+        matrixCentiSum += cell.allocatedCentiDays!;
+      }
+      expect(proj.totalCentiDays).toBe(matrixCentiSum);
+
+      const spanCentiSum = proj.allSourceSpanIds.reduce(
+        (acc, sid) => acc + ledger.allocatedCentiDaysBySpanId![sid],
+        0,
+      );
+      expect(proj.totalCentiDays).toBe(spanCentiSum);
     }
   }
-  expect(Math.abs(ledger.totalAnnualDays - sumReconciled)).toBeLessThan(1e-6);
-  expect(ledger.totalAnnualDays).toBeCloseTo(sumReconciled, 6);
+
+  expect(ledger.totalAnnualCentiDays).toBe(sumReconciledCenti);
+  expect(ledger.totalAnnualDays).toBe(ledger.totalAnnualCentiDays! / 100);
+  if (ledger.totalAnnualCentiDays! > 0) {
+    expect(sumPermille).toBe(1000);
+  }
 }
 
 // ============================================================================
@@ -847,138 +901,89 @@ describe('Arbitration option application & strict workday arithmetic conservatio
     return { bundle, disambiguation };
   }
 
-  it('reconciles default recommended options with cross-category drift, uneven 10/3 split, and phantom hours', () => {
+  // ==========================================================================
+  // 2026 B2 T06–T08 Contract Tests
+  // 旧预期：按 B 列分项工时覆写 C 列（10 个月真实样本 225d -> 233d）、
+  //         Hamilton 分摊到项目、PHANTOM_HOURS_CONFIRM 置零、FRAGMENT_DISCARD 丢弃残片、
+  //         跨类归口移动栏目工时（政府支撑 7.5 -> 4.5, 平台运维 109 -> 112）。
+  // 新预期（2026 B2 T06–T08）：
+  //   - 仅按原始 C3:C10 整数 CentiDays 每格累计一次，B 列不参与工时统计；
+  //   - 跨栏归口不挪工时，各栏 reconciledCentiDays 恒等于原表 C3:C10 之和；
+  //   - 空文有工时照计不虚构条目，有文零天照录不丢弃残片；
+  //   - 10 个月真实样本精确为 22500 CentiDays (225 天)，八栏 [54, 0, 18, 0, 7.5, 109, 22, 14.5]；
+  //   - 项目按原始出处顺序排列，不再按工时降序排列。
+  // ==========================================================================
+
+  it('2026 B2 T06: keeps original C3:C10 category totals unchanged across cross-category drift and ignores B-column overrides/fragment discards', () => {
     const { bundle, disambiguation } = buildComplexScenario();
     const ledger = reconcileAnnualLedger({ bundle, disambiguation, meta: BASE_META });
 
-    assertArithmeticInvariants(ledger);
-
+    // 原始 C3:C10 之和：cat5=4, cat6=24, cat7=10, cat8=2 -> total 40
     expect(ledger.totalAnnualDays).toBe(40);
     expect(ledger.categories[5].reportedDaysSum).toBe(4);
-    expect(ledger.categories[5].reconciledDays).toBe(1);
-    expect(ledger.categories[5].projects.map((p) => p.canonicalName)).toEqual(['信息安全评价']);
-
+    expect(ledger.categories[5].reconciledDays).toBe(4);
     expect(ledger.categories[6].reportedDaysSum).toBe(24);
-    expect(ledger.categories[6].reconciledDays).toBe(27);
-    const mdes = ledger.categories[6].projects.find((p) => p.projectId === 'cluster_mdes')!;
-    expect(mdes.totalDays).toBe(13);
-    expect(mdes.monthlyMatrix[6].originalCategoryId).toBe(5);
-
+    expect(ledger.categories[6].reconciledDays).toBe(24);
     expect(ledger.categories[7].reconciledDays).toBe(10);
-    const cat7Days = ledger.categories[7].projects.map((p) => p.totalDays).sort((a, b) => a - b);
-    expect(cat7Days).toEqual([3.3, 3.3, 3.4]);
-
     expect(ledger.categories[8].reconciledDays).toBe(2);
-    expect(ledger.categories[8].nonProjectDaysAdjustment).toBe(2);
-    expect(ledger.projects.some((p) => p.canonicalName.includes('原子级'))).toBe(false);
+
+    // B 列不产生 HOURS_CONFLICT 或 PHANTOM_HOURS_CONFIRM
+    expect(ledger.arbitrations.filter((a) => a.kind === 'HOURS_CONFLICT')).toHaveLength(0);
+    expect(ledger.arbitrations.filter((a) => a.kind === 'PHANTOM_HOURS_CONFIRM')).toHaveLength(0);
+
+    // 残片 M07#actual.cat5.i0 被自动保留不丢弃
+    const allSpanIds = ledger.projects.flatMap((p) => p.allSourceSpanIds);
+    expect(allSpanIds).toContain('M07#actual.cat5.i0');
+    // 所有项目工时为 0（不向项目分摊工时）
+    for (const proj of ledger.projects) {
+      expect(proj.totalCentiDays).toBe(0);
+    }
   });
 
-  it('applies user selectedOptions overrides across ALL 5 arbitration kinds while preserving strict workday conservation', () => {
+  it('2026 B2 T06: selectedOptions trying to zero phantom hours or pick B-col itemized cannot alter original C3:C10 totals', () => {
     const { bundle, disambiguation } = buildComplexScenario();
-
     const ledger = reconcileAnnualLedger({
       bundle,
       disambiguation,
       meta: BASE_META,
       selectedOptions: {
-        arb_frag_m7: 'keep',
-        arb_merge_mgmt: 'keep_separate',
-        arb_drift_mdes: 'opt-cat5',
-        arb_hours_m6_c6: 'cell',
-        arb_hours_m7_c6: 'cell',
-        arb_phantom_m9_c8: 'zero_out',
+        'arb-hours-m06-cat6': 'itemized',
+        'arb-phantom-m09-cat8': 'zero_out',
+        'arb-frag-m07-cat5': 'discard',
       },
     });
-
-    assertArithmeticInvariants(ledger);
-
-    expect(ledger.totalAnnualDays).toBe(38);
-    expect(ledger.categories[5].projects.some((p) => p.canonicalName.includes('原子级'))).toBe(true);
-    expect(ledger.categories[5].reconciledDays).toBe(14);
-
-    const cat6Names = ledger.categories[6].projects.map((p) => p.canonicalName);
-    expect(cat6Names).toContain('专项管理系统原型');
-    expect(cat6Names).toContain('传感器专项管理系统');
-
-    expect(ledger.categories[6].nonProjectDaysAdjustment).toBe(0);
-    expect(ledger.categories[6].reconciledDays).toBe(14);
-
-    expect(ledger.categories[8].reconciledDays).toBe(0);
-    expect(ledger.categories[8].nonProjectDaysAdjustment).toBe(0);
-
-    const returnedArbMap = Object.fromEntries(ledger.arbitrations.map((a) => [a.id, a.selectedOptionId]));
-    expect(returnedArbMap.arb_frag_m7).toBe('keep');
-    expect(returnedArbMap.arb_merge_mgmt).toBe('keep_separate');
-    expect(returnedArbMap.arb_drift_mdes).toBe('opt-cat5');
-    expect(returnedArbMap.arb_phantom_m9_c8).toBe('zero_out');
+    expect(ledger.totalAnnualDays).toBe(40);
+    expect(ledger.categories[6].reconciledDays).toBe(24);
+    expect(ledger.categories[8].reconciledDays).toBe(2);
+    expect(ledger.projects.flatMap((p) => p.allSourceSpanIds)).toContain('M07#actual.cat5.i0');
   });
 
-  it('allocates positive residual in partially itemized cells to unmarked items evenly', () => {
-    const marked = makeSpan({
-      spanId: 'M04#actual.cat3.i0',
-      month: 4,
-      categoryId: 3,
-      itemIndex: 0,
-      extractedTitleHint: '项目A',
-      cleanedText: '项目A：完成可靠性方案设计',
-      itemizedDays: 4,
-      categoryCellDays: 9,
-    });
-    const unmarked1 = makeSpan({
-      spanId: 'M04#actual.cat3.i1',
-      month: 4,
-      categoryId: 3,
-      itemIndex: 1,
-      extractedTitleHint: '项目B',
-      cleanedText: '项目B：推进原型搭建',
-      itemizedDays: null,
-      categoryCellDays: 9,
-    });
-    const unmarked2 = makeSpan({
-      spanId: 'M04#actual.cat3.i2',
-      month: 4,
-      categoryId: 3,
-      itemIndex: 2,
-      extractedTitleHint: '项目C',
-      cleanedText: '项目C：开展联调测试',
-      itemizedDays: null,
-      categoryCellDays: 9,
+  it('H01 (2026 B2): reconciles real monthly_01.xlsx .. monthly_10.xlsx strictly to 22500 (225d), 76 items, and [54,0,18,0,7.5,109,22,14.5] with missing [11, 12]', async () => {
+    const { ingestMonthlyFiles } = await import('../src/core/ingest');
+    const { disambiguateProjects } = await import('../src/core/disambiguate');
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const fixturesDir = path.resolve(__dirname, 'fixtures');
+    const files = Array.from({ length: 10 }, (_, idx) => {
+      const m = idx + 1;
+      const fname = `monthly_${String(m).padStart(2, '0')}.xlsx`;
+      return { filename: fname, buffer: new Uint8Array(fs.readFileSync(path.join(fixturesDir, fname))) };
     });
 
-    const bundle: IngestionBundle = {
-      year: 2026,
-      employeeName: '陈实',
-      coveredMonths: [4],
-      missingMonths: [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12],
-      reports: [makeMonthlyReport(4, { 3: 9 }, [marked, unmarked1, unmarked2])],
-      allAnomalies: [],
-    };
+    const bundle = await ingestMonthlyFiles(files, 2026);
+    expect(bundle.missingMonths).toEqual([11, 12]);
+    expect(bundle.reports.reduce((acc, r) => acc + r.actualItems.length, 0)).toBe(76);
 
-    const clusters: DisambiguatedCluster[] = [marked, unmarked1, unmarked2].map((s, idx) => ({
-      projectId: `p_${idx}`,
-      canonicalName: s.extractedTitleHint!,
-      aliases: [s.extractedTitleHint!],
-      primaryCategoryId: 3,
-      observedCategories: [3],
-      childProjectIds: [],
-      confidence: 1,
-      actualSpans: [s],
-      planBridgeSpans: [],
-      mergeRationale: '独立项目',
-    }));
+    const disambig = disambiguateProjects(bundle);
+    const ledger = reconcileAnnualLedger({ bundle, disambiguation: disambig, meta: BASE_META });
 
-    const ledger = reconcileAnnualLedger({
-      bundle,
-      disambiguation: { clusters, discardedSpanIds: [], arbitrations: [] },
-      meta: BASE_META,
-    });
-
-    assertArithmeticInvariants(ledger);
-    expect(ledger.totalAnnualDays).toBe(9);
-    expect(ledger.categories[3].nonProjectDaysAdjustment).toBe(0);
-    const byName = Object.fromEntries(ledger.categories[3].projects.map((p) => [p.canonicalName, p.totalDays]));
-    expect(byName['项目A']).toBe(4);
-    expect(byName['项目B']).toBe(2.5);
-    expect(byName['项目C']).toBe(2.5);
+    expect(ledger.totalAnnualCentiDays).toBe(22500);
+    expect(ledger.totalAnnualDays).toBe(225);
+    expect([1, 2, 3, 4, 5, 6, 7, 8].map((id) => ledger.categories[id as ITEICategoryId].reconciledCentiDays)).toEqual([
+      5400, 0, 1800, 0, 750, 10900, 2200, 1450,
+    ]);
+    expect(ledger.arbitrations.filter((a) => a.kind === 'HOURS_CONFLICT')).toHaveLength(0);
+    expect(ledger.arbitrations.filter((a) => a.kind === 'PHANTOM_HOURS_CONFIRM')).toHaveLength(0);
+    expect(ledger.projects.flatMap((p) => p.allSourceSpanIds)).toHaveLength(76);
   });
 });
