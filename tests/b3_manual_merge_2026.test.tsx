@@ -220,4 +220,64 @@ describe('B3 TDD: 可跳过的手动合并与原文顺序 (T13–T14, 回查 T05
     fireEvent.click(screen.getByRole('button', { name: '确定归入该栏' }));
     expect(onMerge).toHaveBeenCalledTimes(1);
   });
+
+  it('T13/T14 布局防护: 合并预览区域限高内部滚动，工作列表保留最小可用高度且长文本下可继续勾选/单独取消', async () => {
+    const cssPath = path.resolve(__dirname, '../src/styles/advancedMatrixPpt.css');
+    const css = fs.readFileSync(cssPath, 'utf8');
+
+    const previewBoxBlock = css.match(/\.itei-organize-preview-box\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(previewBoxBlock).toMatch(/max-height\s*:\s*\d+px/);
+    expect(previewBoxBlock).toMatch(/overflow-y\s*:\s*auto/);
+
+    const tableWrapBlock = css.match(/\.itei-organize-table-wrap\s*\{([^}]*)\}/)?.[1] ?? '';
+    const minHeightMatch = tableWrapBlock.match(/min-height\s*:\s*(\d+)px/);
+    expect(minHeightMatch).not.toBeNull();
+    expect(Number(minHeightMatch![1])).toBeGreaterThanOrEqual(180);
+
+    const panelBlock = css.match(/\.itei-organize-panel\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(panelBlock).toMatch(/overflow-y\s*:\s*auto/);
+
+    const longChunk = '持续推进仪器仪表可靠性与功能安全联合验证试验、完成阶段性实验数据分析与技术报告汇编归档';
+    const f1 = await buildMonthlyXlsx({
+      month: 1,
+      rows: {
+        1: {
+          text: Array.from({ length: 6 }, (_, idx) => `(${idx + 1}) 第${idx + 1}项：${longChunk}。`).join('\n'),
+          days: 12,
+        },
+      },
+    });
+    const bundle = await ingestMonthlyFiles([f1], 2026);
+    const wb = computePartitionWorkbenchBundle({
+      accountScope: 'local',
+      yearKey: 'year:2026',
+      year: 2026,
+      sessionEpoch: 0,
+      bundle,
+      meta: { year: 2026, employeeName: '测试员', department: '', jobTitle: '' },
+    });
+
+    render(
+      <ProjectReconcileMatrixView
+        ledger={wb.ledger}
+        partitionState={wb.entityPartition}
+        onMergeEntities={vi.fn(() => true)}
+        onUnmergeEntity={vi.fn()}
+        onProceedToWord={vi.fn()}
+      />,
+    );
+
+    const boxes = screen.getAllByRole('checkbox') as HTMLInputElement[];
+    expect(boxes).toHaveLength(6);
+    for (let i = 0; i < 5; i += 1) {
+      fireEvent.click(boxes[i]);
+    }
+    expect(screen.getByLabelText('合并结果预览')).toBeTruthy();
+
+    // 预览极长时仍可继续勾选第 6 条，且可单独取消中间某一条
+    fireEvent.click(boxes[5]);
+    expect(boxes[5].checked).toBe(true);
+    fireEvent.click(boxes[2]);
+    expect(boxes[2].checked).toBe(false);
+  });
 });
