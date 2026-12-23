@@ -1179,6 +1179,79 @@ export function unmergeEntityToAtomicSpans(
 }
 
 /**
+ * 2026 整理工作页：一键拆分单条已合并记录，严格按原始 (month, rowNumber, itemIndex) 恢复独立原子记录
+ */
+export function splitMergedEntityToAtomic2026(
+  partition: EntityPartitionState,
+  entityId: string,
+  bundle: IngestionBundle,
+): { ok: boolean; partition: EntityPartitionState; restoredEntityIds: string[]; error?: string } {
+  const target = partition.entitiesById[entityId];
+  if (!target) {
+    return {
+      ok: false,
+      partition,
+      restoredEntityIds: [],
+      error: '错误：未找到待拆分的合并记录。',
+    };
+  }
+  if (target.memberSpanIds.length <= 1 && target.origin !== 'manual_merge') {
+    return {
+      ok: true,
+      partition,
+      restoredEntityIds: [entityId],
+    };
+  }
+
+  const lookup = buildRawSpanLookup(bundle);
+  const next = clonePartitionState(partition);
+  const sortedSpans = sortSpanIdsByCanonicalOrder(target.memberSpanIds, lookup);
+
+  const disbandedSig = computeEntitySpanSignature(sortedSpans);
+  delete next.manualCategoryBySpanSignature[disbandedSig];
+  delete next.manualNameBySpanSignature[disbandedSig];
+
+  delete next.entitiesById[entityId];
+  const usedIds = new Set(Object.keys(next.entitiesById));
+  const restoredEntityIds: string[] = [];
+
+  for (const sid of sortedSpans) {
+    const item = lookup.actualById.get(sid);
+    const origCat: ITEICategoryId = item?.categoryId ?? target.categoryId;
+    const displayText = (item?.cleanedText || item?.rawText || '').trim();
+    const baseId = `atom_${sid.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+    let atomicId = baseId;
+    let suffix = 2;
+    while (usedIds.has(atomicId)) {
+      atomicId = `${baseId}_${suffix}`;
+      suffix += 1;
+    }
+    usedIds.add(atomicId);
+    restoredEntityIds.push(atomicId);
+
+    next.entitiesById[atomicId] = {
+      entityId: atomicId,
+      memberSpanIds: [sid],
+      canonicalName: displayText,
+      aliases: [],
+      categoryId: origCat,
+      observedCategories: [origCat],
+      planBridgeSpanIds: [],
+      childEntityIds: [],
+      confidence: 1,
+      origin: 'initial',
+      isProperName: false,
+      manualNameLocked: false,
+      manualCategoryLocked: false,
+      rationale: '原始条目独立保留',
+    };
+  }
+
+  next.orderedEntityIds = computeOrderedEntityIds(next.entitiesById, lookup);
+  return { ok: true, partition: next, restoredEntityIds };
+}
+
+/**
  * 全部采纳推荐口径（§4.4 L238）：
  * - 只处理仍有效且未裁定的候选与仲裁；
  * - 逐次复核硬冲突、人工拒绝及 cannotLinkPairs；

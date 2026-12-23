@@ -157,30 +157,42 @@ function computeAttachmentHeightEmu(att: AttachmentImage): number {
 }
 
 /**
- * 四槽位公文字体与字号属性（表内正文统一为 仿宋 14pt w:sz="28" #000000）
+ * 公文字体与字号属性（支持四槽纯仿宋或西文/复杂脚本 Times New Roman 槽位，以及独立 sz / szCs）
  */
 function buildRunProperties(opts?: {
   szHalfPt?: number;
+  szCsHalfPt?: number;
   bold?: boolean;
   rStyle?: string;
+  csFont?: '仿宋' | 'Times New Roman';
 }): string {
   const sz = opts?.szHalfPt ?? 28;
+  const szCs = opts?.szCsHalfPt ?? sz;
+  const csFont = opts?.csFont ?? 'Times New Roman';
   const styleXml = opts?.rStyle ? `<w:rStyle w:val="${escapeXml(opts.rStyle)}"/>` : '';
   const boldXml = opts?.bold ? '<w:b/><w:bCs/>' : '';
   return (
     `<w:rPr>` +
     styleXml +
-    `<w:rFonts w:hint="eastAsia" w:ascii="仿宋" w:hAnsi="仿宋" w:eastAsia="仿宋" w:cs="Times New Roman"/>` +
+    `<w:rFonts w:hint="eastAsia" w:ascii="仿宋" w:hAnsi="仿宋" w:eastAsia="仿宋" w:cs="${csFont}"/>` +
     boldXml +
     `<w:kern w:val="0"/>` +
     `<w:color w:val="000000"/>` +
     `<w:sz w:val="${sz}"/>` +
-    `<w:szCs w:val="${sz}"/>` +
+    `<w:szCs w:val="${szCs}"/>` +
     `</w:rPr>`
   );
 }
 
-function buildTextRun(text: string, opts?: { szHalfPt?: number; bold?: boolean }): string {
+function buildTextRun(
+  text: string,
+  opts?: {
+    szHalfPt?: number;
+    szCsHalfPt?: number;
+    bold?: boolean;
+    csFont?: '仿宋' | 'Times New Roman';
+  },
+): string {
   const rPr = buildRunProperties(opts);
   if (!text.includes('\n')) {
     return `<w:r>${rPr}<w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r>`;
@@ -198,17 +210,28 @@ function buildTextRun(text: string, opts?: { szHalfPt?: number; bold?: boolean }
 /**
  * 解析文本中可选的 `**加粗片段**` 并拆分为标准 `<w:r>` 序列
  */
-function buildRunsParsingMarkdownBold(text: string, defaultBold = false): string {
+function buildRunsParsingMarkdownBold(
+  text: string,
+  defaultBold = false,
+  runOpts?: {
+    szHalfPt?: number;
+    szCsHalfPt?: number;
+    csFont?: '仿宋' | 'Times New Roman';
+  },
+): string {
+  const szHalfPt = runOpts?.szHalfPt ?? 28;
+  const szCsHalfPt = runOpts?.szCsHalfPt ?? szHalfPt;
+  const csFont = runOpts?.csFont ?? 'Times New Roman';
   if (!text.includes('**')) {
-    return buildTextRun(text, { szHalfPt: 28, bold: defaultBold });
+    return buildTextRun(text, { szHalfPt, szCsHalfPt, bold: defaultBold, csFont });
   }
   const parts = text.split(/(\*\*[^*]+\*\*)/g).filter((p) => p.length > 0);
   return parts
     .map((part) => {
       if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
-        return buildTextRun(part.slice(2, -2), { szHalfPt: 28, bold: true });
+        return buildTextRun(part.slice(2, -2), { szHalfPt, szCsHalfPt, bold: true, csFont });
       }
-      return buildTextRun(part, { szHalfPt: 28, bold: defaultBold });
+      return buildTextRun(part, { szHalfPt, szCsHalfPt, bold: defaultBold, csFont });
     })
     .join('');
 }
@@ -220,9 +243,17 @@ interface TableParaOptions {
   indentLeftDxa?: number;
   exactLineHeightDxa?: number;
   bold?: boolean;
+  /** 是否贴合 312 dxa 文档行网格（标题与表单结构行开启，紧凑正文段关闭） */
+  snapToGrid?: boolean;
+  widowControl?: boolean;
+  szHalfPt?: number;
+  szCsHalfPt?: number;
+  csFont?: '仿宋' | 'Times New Roman';
 }
 
 function buildTableParagraphFromRuns(runsXml: string, opts?: TableParaOptions): string {
+  const widowXml = opts?.widowControl === false ? '' : '<w:widowControl/>';
+  const snapXml = opts?.snapToGrid ? '' : '<w:snapToGrid w:val="0"/>';
   const spacingXml = opts?.exactLineHeightDxa
     ? `<w:spacing w:line="${opts.exactLineHeightDxa}" w:lineRule="exact"/>`
     : '';
@@ -237,11 +268,19 @@ function buildTableParagraphFromRuns(runsXml: string, opts?: TableParaOptions): 
   }
 
   const jcXml = opts?.align ? `<w:jc w:val="${opts.align}"/>` : '';
-  const pRPr = buildRunProperties({ szHalfPt: 28, bold: opts?.bold });
+  const szHalfPt = opts?.szHalfPt ?? 28;
+  const szCsHalfPt = opts?.szCsHalfPt ?? (opts?.snapToGrid ? szHalfPt : 24);
+  const csFont = opts?.csFont ?? 'Times New Roman';
+  const pRPr = buildRunProperties({
+    szHalfPt,
+    szCsHalfPt,
+    bold: opts?.bold,
+    csFont,
+  });
 
   return (
     `<w:p>` +
-    `<w:pPr><w:widowControl/><w:snapToGrid w:val="0"/>${spacingXml}${indXml}${jcXml}${pRPr}</w:pPr>` +
+    `<w:pPr>${widowXml}${snapXml}${spacingXml}${indXml}${jcXml}${pRPr}</w:pPr>` +
     runsXml +
     `</w:p>`
   );
@@ -251,7 +290,17 @@ function buildTableTextParagraph(text: string, opts?: TableParaOptions): string 
   if (text.length === 0) {
     return buildTableParagraphFromRuns('', opts);
   }
-  return buildTableParagraphFromRuns(buildRunsParsingMarkdownBold(text, Boolean(opts?.bold)), opts);
+  const szHalfPt = opts?.szHalfPt ?? 28;
+  const szCsHalfPt = opts?.szCsHalfPt ?? (opts?.snapToGrid ? szHalfPt : 24);
+  const csFont = opts?.csFont ?? 'Times New Roman';
+  return buildTableParagraphFromRuns(
+    buildRunsParsingMarkdownBold(text, Boolean(opts?.bold), {
+      szHalfPt,
+      szCsHalfPt,
+      csFont,
+    }),
+    opts,
+  );
 }
 
 function buildIndentedBodyParagraphs(rawText: string | undefined | null): string[] {
@@ -285,30 +334,30 @@ function buildCoverParagraphsXml(params: {
 }): string {
   const paras: string[] = [];
 
-  // P[00]: 顶部空段 (20pt / sz=40, center)
+  // P[00]: 顶部空段 (20pt / sz=40, center，四槽纯仿宋)
   paras.push(
-    `<w:p><w:pPr><w:jc w:val="center"/>${buildRunProperties({ szHalfPt: 40 })}</w:pPr></w:p>`
+    `<w:p><w:pPr><w:jc w:val="center"/>${buildRunProperties({ szHalfPt: 40, csFont: '仿宋' })}</w:pPr></w:p>`
   );
 
   // P[01]: 仪综所{YEAR}年度 (居中，仿宋 20pt / w:sz="40")
   paras.push(
-    `<w:p><w:pPr><w:jc w:val="center"/>${buildRunProperties({ szHalfPt: 40 })}</w:pPr>` +
-      buildTextRun(`仪综所${params.year}年度`, { szHalfPt: 40 }) +
+    `<w:p><w:pPr><w:jc w:val="center"/>${buildRunProperties({ szHalfPt: 40, csFont: '仿宋' })}</w:pPr>` +
+      buildTextRun(`仪综所${params.year}年度`, { szHalfPt: 40, csFont: '仿宋' }) +
       `</w:p>`
   );
 
   // P[02]: 考核表 (居中，仿宋 28pt / w:sz="56")
   paras.push(
-    `<w:p><w:pPr><w:jc w:val="center"/>${buildRunProperties({ szHalfPt: 56 })}</w:pPr>` +
-      buildTextRun('考核表', { szHalfPt: 56 }) +
+    `<w:p><w:pPr><w:jc w:val="center"/>${buildRunProperties({ szHalfPt: 56, csFont: '仿宋' })}</w:pPr>` +
+      buildTextRun('考核表', { szHalfPt: 56, csFont: '仿宋' }) +
       `</w:p>`
   );
 
   // P[03]..P[11]: 9 个 16pt (w:sz="32") 居中空段
   for (let i = 0; i < 9; i++) {
     paras.push(
-      `<w:p><w:pPr><w:jc w:val="center"/>${buildRunProperties({ szHalfPt: 32 })}</w:pPr>` +
-        buildTextRun(' ', { szHalfPt: 32 }) +
+      `<w:p><w:pPr><w:jc w:val="center"/>${buildRunProperties({ szHalfPt: 32, csFont: '仿宋' })}</w:pPr>` +
+        buildTextRun(' ', { szHalfPt: 32, csFont: '仿宋' }) +
         `</w:p>`
     );
   }
@@ -321,18 +370,21 @@ function buildCoverParagraphsXml(params: {
   ];
   for (const [label, value] of coverFields) {
     paras.push(
-      `<w:p><w:pPr><w:ind w:firstLineChars="600" w:firstLine="1920"/>${buildRunProperties({ szHalfPt: 32 })}</w:pPr>` +
-        buildTextRun(label, { szHalfPt: 32 }) +
-        buildTextRun(value, { szHalfPt: 32 }) +
+      `<w:p><w:pPr><w:ind w:firstLineChars="600" w:firstLine="1920"/>${buildRunProperties({ szHalfPt: 32, csFont: '仿宋' })}</w:pPr>` +
+        buildTextRun(label, { szHalfPt: 32, csFont: '仿宋' }) +
+        buildTextRun(value, { szHalfPt: 32, csFont: '仿宋' }) +
         `</w:p>`
     );
   }
 
   // P[15]..P[26]: 12 个固定行距 320 dxa 空段，将主考核表自然推至第 2 页起始处
   for (let i = 0; i < 12; i++) {
-    const trailingRun = i === 11 ? buildTextRun(' ', { szHalfPt: 32 }) : '';
+    const isLast = i === 11;
+    const firstLine = isLast ? 1260 : 1920;
+    const sz = isLast ? 21 : 32;
+    const trailingRun = isLast ? buildTextRun(' ', { szHalfPt: 21, csFont: '仿宋' }) : '';
     paras.push(
-      `<w:p><w:pPr><w:spacing w:line="320" w:lineRule="exact"/><w:ind w:firstLineChars="600" w:firstLine="1920"/>${buildRunProperties({ szHalfPt: 32 })}</w:pPr>${trailingRun}</w:p>`
+      `<w:p><w:pPr><w:spacing w:line="320" w:lineRule="exact"/><w:ind w:firstLineChars="600" w:firstLine="${firstLine}"/>${buildRunProperties({ szHalfPt: sz, csFont: '仿宋' })}</w:pPr>${trailingRun}</w:p>`
     );
   }
 
@@ -451,9 +503,15 @@ function renderFinalizedSegmentParagraph(seg: FinalizedSegmentSnapshot): string 
     bodyText = bodyText.slice(prefixText.length).trim();
   }
 
-  const indexRun = indexLabel ? buildTextRun(indexLabel, { szHalfPt: 28, bold: false }) : '';
-  const prefixRun = prefixText ? buildTextRun(prefixText, { szHalfPt: 28, bold: prefixBold }) : '';
-  const bodyRuns = bodyText ? buildRunsParsingMarkdownBold(bodyText, false) : '';
+  const indexRun = indexLabel
+    ? buildTextRun(indexLabel, { szHalfPt: 28, szCsHalfPt: 24, bold: false })
+    : '';
+  const prefixRun = prefixText
+    ? buildTextRun(prefixText, { szHalfPt: 28, szCsHalfPt: 24, bold: prefixBold })
+    : '';
+  const bodyRuns = bodyText
+    ? buildRunsParsingMarkdownBold(bodyText, false, { szHalfPt: 28, szCsHalfPt: 24 })
+    : '';
 
   return buildTableParagraphFromRuns(indexRun + prefixRun + bodyRuns, {
     indentFirstLineChars: 200,
@@ -499,9 +557,15 @@ function renderRevisionSegmentParagraph(params: {
   const { indexLabel, prefixText, prefixBold, bodyText } = normalizeSegmentPrefixAndBody(seg);
 
   if (!trackChangesMode) {
-    const indexRun = indexLabel ? buildTextRun(indexLabel, { szHalfPt: 28, bold: false }) : '';
-    const prefixRun = prefixText ? buildTextRun(prefixText, { szHalfPt: 28, bold: prefixBold }) : '';
-    const bodyRuns = bodyText ? buildRunsParsingMarkdownBold(bodyText, false) : '';
+    const indexRun = indexLabel
+      ? buildTextRun(indexLabel, { szHalfPt: 28, szCsHalfPt: 24, bold: false })
+      : '';
+    const prefixRun = prefixText
+      ? buildTextRun(prefixText, { szHalfPt: 28, szCsHalfPt: 24, bold: prefixBold })
+      : '';
+    const bodyRuns = bodyText
+      ? buildRunsParsingMarkdownBold(bodyText, false, { szHalfPt: 28, szCsHalfPt: 24 })
+      : '';
     return buildTableParagraphFromRuns(indexRun + prefixRun + bodyRuns, {
       indentFirstLineChars: 200,
       indentFirstLineDxa: 560,
@@ -628,7 +692,7 @@ function buildAssessmentTableXml(input: DocxAssessmentRenderInput): string {
   const { year } = input;
   const rows: string[] = [];
 
-  // TR 00: 一、本人述职
+  // TR 00: 一、本人述职（开启文档网格对齐）
   rows.push(
     buildTableRowXml(600, [
       {
@@ -638,19 +702,28 @@ function buildAssessmentTableXml(input: DocxAssessmentRenderInput): string {
           buildTableTextParagraph('一、本人述职', {
             align: 'left',
             exactLineHeightDxa: 320,
+            snapToGrid: true,
+            widowControl: false,
+            csFont: '仿宋',
           }),
         ],
       },
     ])
   );
 
-  // TR 01: （一）{YEAR}年初确立的工作目标
+  // TR 01: （一）{YEAR}年初确立的工作目标（开启文档网格对齐）
   rows.push(
     buildTableRowXml(600, [
       {
         span: 10,
         vAlign: 'bottom',
-        paragraphsXml: [buildTableTextParagraph(`（一）${year}年初确立的工作目标`, { align: 'left' })],
+        paragraphsXml: [
+          buildTableTextParagraph(`（一）${year}年初确立的工作目标`, {
+            align: 'left',
+            snapToGrid: true,
+            csFont: '仿宋',
+          }),
+        ],
       },
     ])
   );
@@ -687,30 +760,50 @@ function buildAssessmentTableXml(input: DocxAssessmentRenderInput): string {
         {
           span: 10,
           vMerge: 'continue',
-          paragraphsXml: [buildTableTextParagraph('')],
+          paragraphsXml: [buildTableTextParagraph('', { snapToGrid: true, csFont: '仿宋' })],
         },
       ])
     );
   }
 
-  // TR 07: （二）述职报告
+  // TR 07: （二）述职报告（开启文档网格对齐）
   rows.push(
     buildTableRowXml(600, [
       {
         span: 10,
         vAlign: 'bottom',
-        paragraphsXml: [buildTableTextParagraph('（二）述职报告', { align: 'left' })],
+        paragraphsXml: [
+          buildTableTextParagraph('（二）述职报告', {
+            align: 'left',
+            snapToGrid: true,
+            csFont: '仿宋',
+          }),
+        ],
       },
     ])
   );
 
-  // TR 08: 述职报告主内容区（vMerge="restart"，覆盖 TR 08..TR 15，顶部对齐防止跨页纵向合并裁切）
+  // TR 08: 述职报告主内容区（小标题开启文档网格对齐获 31.2pt 呼吸行高，正文关闭网格吸附）
   const reportParas: string[] = [];
-  reportParas.push(buildTableTextParagraph('1.总体概述', { align: 'left', bold: true }));
+  reportParas.push(
+    buildTableTextParagraph('1.总体概述', {
+      bold: true,
+      snapToGrid: true,
+      widowControl: false,
+      szCsHalfPt: 28,
+    })
+  );
   reportParas.push(...buildIndentedBodyParagraphs(input.reportOverviewIntro));
   reportParas.push(...buildIndentedBodyParagraphs(input.reportOverviewPillars));
 
-  reportParas.push(buildTableTextParagraph('2.标志性工作成果说明', { align: 'left', bold: true }));
+  reportParas.push(
+    buildTableTextParagraph('2.标志性工作成果说明', {
+      bold: true,
+      snapToGrid: true,
+      widowControl: false,
+      szCsHalfPt: 28,
+    })
+  );
   reportParas.push(
     ...buildIndentedBodyParagraphs(
       ensurePrefixedFlagshipText(input.flagshipSupportAchievements, '（1）支撑类：')
@@ -722,7 +815,14 @@ function buildAssessmentTableXml(input: DocxAssessmentRenderInput): string {
     )
   );
 
-  reportParas.push(buildTableTextParagraph('3.工作执行情况', { align: 'left', bold: true }));
+  reportParas.push(
+    buildTableTextParagraph('3.工作执行情况', {
+      bold: true,
+      snapToGrid: true,
+      widowControl: false,
+      szCsHalfPt: 28,
+    })
+  );
   reportParas.push(...input.reportExecutionParagraphs);
 
   rows.push(
@@ -742,7 +842,7 @@ function buildAssessmentTableXml(input: DocxAssessmentRenderInput): string {
         {
           span: 10,
           vMerge: 'continue',
-          paragraphsXml: [buildTableTextParagraph('')],
+          paragraphsXml: [buildTableTextParagraph('', { snapToGrid: true, csFont: '仿宋' })],
         },
       ])
     );
@@ -754,7 +854,7 @@ function buildAssessmentTableXml(input: DocxAssessmentRenderInput): string {
       {
         span: 10,
         vMerge: 'continue',
-        paragraphsXml: [buildTableTextParagraph('')],
+        paragraphsXml: [buildTableTextParagraph('', { snapToGrid: true, csFont: '仿宋' })],
       },
     ])
   );
@@ -765,12 +865,18 @@ function buildAssessmentTableXml(input: DocxAssessmentRenderInput): string {
       {
         span: 10,
         vAlign: 'center',
-        paragraphsXml: [buildTableTextParagraph('（三）自我评价及努力方向', { align: 'left' })],
+        paragraphsXml: [
+          buildTableTextParagraph('（三）自我评价及努力方向', {
+            snapToGrid: true,
+            widowControl: false,
+            csFont: '仿宋',
+          }),
+        ],
       },
     ])
   );
 
-  // TR 17: 1.自我评价 + 2.努力方向（修复历史 13.5pt #1F2329 污染为标准 14pt #000000 仿宋）
+  // TR 17: 1.自我评价 + 2.努力方向
   const selfEvalParas: string[] = [
     buildTableTextParagraph('1.自我评价', { indentLeftDxa: 540 }),
     ...buildIndentedBodyParagraphs(input.selfEvaluation),
@@ -789,7 +895,11 @@ function buildAssessmentTableXml(input: DocxAssessmentRenderInput): string {
 
   // TR 18: （四）对本部门及全所工作的意见建议
   const suggestionParas: string[] = [
-    buildTableTextParagraph('（四）对本部门及全所工作的意见建议', { align: 'left' }),
+    buildTableTextParagraph('（四）对本部门及全所工作的意见建议', {
+      snapToGrid: true,
+      widowControl: false,
+      csFont: '仿宋',
+    }),
     ...buildIndentedBodyParagraphs(input.suggestions),
   ];
   rows.push(
@@ -802,16 +912,23 @@ function buildAssessmentTableXml(input: DocxAssessmentRenderInput): string {
     ])
   );
 
-  // TR 19: 本人签字栏（修复原表 Calibri 为四槽位仿宋 14pt #000000）
+  // TR 19: 本人签字栏（对齐 2025 参考母版：五号 10.5pt w:sz="21"，49 空格精准右偏，开启文档网格）
+  const signParaOpts: TableParaOptions = {
+    snapToGrid: true,
+    widowControl: false,
+    szHalfPt: 21,
+    szCsHalfPt: 22,
+    csFont: '仿宋',
+  };
   rows.push(
     buildTableRowXml(1170, [
       {
         span: 10,
         vAlign: 'center',
         paragraphsXml: [
-          buildTableTextParagraph(''),
-          buildTableTextParagraph('                                                 本人签字：'),
-          buildTableTextParagraph('                                               年   月   日'),
+          buildTableTextParagraph('', signParaOpts),
+          buildTableTextParagraph('                                                 本人签字：', signParaOpts),
+          buildTableTextParagraph('                                               年   月   日', signParaOpts),
         ],
       },
     ])
@@ -823,7 +940,14 @@ function buildAssessmentTableXml(input: DocxAssessmentRenderInput): string {
       {
         span: 10,
         vAlign: 'center',
-        paragraphsXml: [buildTableTextParagraph('二、考核结果', { align: 'left', bold: true })],
+        paragraphsXml: [
+          buildTableTextParagraph('二、考核结果', {
+            align: 'left',
+            bold: true,
+            snapToGrid: true,
+            csFont: '仿宋',
+          }),
+        ],
       },
     ])
   );
@@ -834,36 +958,60 @@ function buildAssessmentTableXml(input: DocxAssessmentRenderInput): string {
       {
         span: 10,
         vAlign: 'center',
-        paragraphsXml: [buildTableTextParagraph('（一）年度考核评价得分', { align: 'left', bold: true })],
+        paragraphsXml: [
+          buildTableTextParagraph('（一）年度考核评价得分', {
+            align: 'left',
+            bold: true,
+            snapToGrid: true,
+            csFont: '仿宋',
+          }),
+        ],
       },
     ])
   );
 
-  // TR 22: 评价权重表头（3 + 3 + 3 + 1(vMerge=restart) = 10）
+  // TR 22: 评价权重表头（对齐 2025 参考母版：仿宋五号 10.5pt w:sz="21" 加粗居中）
+  const scoreHeadOpts: TableParaOptions = {
+    align: 'center',
+    bold: true,
+    snapToGrid: true,
+    widowControl: false,
+    szHalfPt: 21,
+    szCsHalfPt: 22,
+    csFont: '仿宋',
+  };
+  const scoreBlankOpts: TableParaOptions = {
+    align: 'center',
+    snapToGrid: true,
+    widowControl: false,
+    szHalfPt: 21,
+    szCsHalfPt: 22,
+    csFont: '仿宋',
+  };
   rows.push(
     buildTableRowXml(1170, [
       {
         span: 3,
         vAlign: 'center',
         paragraphsXml: [
-          buildTableTextParagraph('本部门职工对干部评价', { align: 'center', bold: true }),
-          buildTableTextParagraph('（占比30%）', { align: 'center', bold: true }),
+          buildTableTextParagraph('本部门职工对干部评价', scoreHeadOpts),
+          buildTableTextParagraph('（占比30%）', scoreHeadOpts),
         ],
       },
       {
         span: 3,
         vAlign: 'center',
         paragraphsXml: [
-          buildTableTextParagraph('干部年度自评、互评及所领导评价', { align: 'center', bold: true }),
-          buildTableTextParagraph('（占比40%）', { align: 'center', bold: true }),
+          buildTableTextParagraph('干部年度自评、互评及所领导评价', scoreHeadOpts),
+          buildTableTextParagraph('（占比40%）', scoreHeadOpts),
         ],
       },
       {
         span: 3,
         vAlign: 'center',
         paragraphsXml: [
-          buildTableTextParagraph('当年中层干部月考核', { align: 'center', bold: true }),
-          buildTableTextParagraph('（占比30%）', { align: 'center', bold: true }),
+          buildTableTextParagraph('当年中层干部月考核', scoreHeadOpts),
+          buildTableTextParagraph('（占比30%）', scoreHeadOpts),
         ],
       },
       {
@@ -871,65 +1019,65 @@ function buildAssessmentTableXml(input: DocxAssessmentRenderInput): string {
         vMerge: 'restart',
         vAlign: 'center',
         paragraphsXml: [
-          buildTableTextParagraph('加权汇', { align: 'center', bold: true }),
-          buildTableTextParagraph('总得分', { align: 'center', bold: true }),
+          buildTableTextParagraph('加权汇', scoreHeadOpts),
+          buildTableTextParagraph('总得分', scoreHeadOpts),
         ],
       },
     ])
   );
 
-  // TR 23: 评价人数 / 得分 二级表头（2 + 1 + 1 + 2 + 1 + 2 + 1(vMerge=continue) = 10）
+  // TR 23: 评价人数 / 得分 二级表头（仿宋五号 10.5pt w:sz="21" 加粗居中）
   rows.push(
     buildTableRowXml(707, [
       {
         span: 2,
         vAlign: 'center',
-        paragraphsXml: [buildTableTextParagraph('评价人数', { align: 'center', bold: true })],
+        paragraphsXml: [buildTableTextParagraph('评价人数', scoreHeadOpts)],
       },
       {
         span: 1,
         vAlign: 'center',
-        paragraphsXml: [buildTableTextParagraph('得分', { align: 'center', bold: true })],
+        paragraphsXml: [buildTableTextParagraph('得分', scoreHeadOpts)],
       },
       {
         span: 1,
         vAlign: 'center',
-        paragraphsXml: [buildTableTextParagraph('评价人数', { align: 'center', bold: true })],
+        paragraphsXml: [buildTableTextParagraph('评价人数', scoreHeadOpts)],
       },
       {
         span: 2,
         vAlign: 'center',
-        paragraphsXml: [buildTableTextParagraph('得分', { align: 'center', bold: true })],
+        paragraphsXml: [buildTableTextParagraph('得分', scoreHeadOpts)],
       },
       {
         span: 1,
         vAlign: 'center',
-        paragraphsXml: [buildTableTextParagraph('评价月数', { align: 'center', bold: true })],
+        paragraphsXml: [buildTableTextParagraph('评价月数', scoreHeadOpts)],
       },
       {
         span: 2,
         vAlign: 'center',
-        paragraphsXml: [buildTableTextParagraph('得分', { align: 'center', bold: true })],
+        paragraphsXml: [buildTableTextParagraph('得分', scoreHeadOpts)],
       },
       {
         span: 1,
         vMerge: 'continue',
         vAlign: 'center',
-        paragraphsXml: [buildTableTextParagraph('')],
+        paragraphsXml: [buildTableTextParagraph('', scoreBlankOpts)],
       },
     ])
   );
 
-  // TR 24: 评分填写空白行（2 + 1 + 1 + 2 + 1 + 2 + 1 = 10）
+  // TR 24: 评分填写空白行（仿宋五号 10.5pt w:sz="21"）
   rows.push(
     buildTableRowXml(615, [
-      { span: 2, vAlign: 'center', paragraphsXml: [buildTableTextParagraph('', { align: 'center' })] },
-      { span: 1, vAlign: 'center', paragraphsXml: [buildTableTextParagraph('', { align: 'center' })] },
-      { span: 1, vAlign: 'center', paragraphsXml: [buildTableTextParagraph('', { align: 'center' })] },
-      { span: 2, vAlign: 'center', paragraphsXml: [buildTableTextParagraph('', { align: 'center' })] },
-      { span: 1, vAlign: 'center', paragraphsXml: [buildTableTextParagraph('', { align: 'center' })] },
-      { span: 2, vAlign: 'center', paragraphsXml: [buildTableTextParagraph('', { align: 'center' })] },
-      { span: 1, vAlign: 'center', paragraphsXml: [buildTableTextParagraph('', { align: 'center' })] },
+      { span: 2, vAlign: 'center', paragraphsXml: [buildTableTextParagraph('', scoreBlankOpts)] },
+      { span: 1, vAlign: 'center', paragraphsXml: [buildTableTextParagraph('', scoreBlankOpts)] },
+      { span: 1, vAlign: 'center', paragraphsXml: [buildTableTextParagraph('', scoreBlankOpts)] },
+      { span: 2, vAlign: 'center', paragraphsXml: [buildTableTextParagraph('', scoreBlankOpts)] },
+      { span: 1, vAlign: 'center', paragraphsXml: [buildTableTextParagraph('', scoreBlankOpts)] },
+      { span: 2, vAlign: 'center', paragraphsXml: [buildTableTextParagraph('', scoreBlankOpts)] },
+      { span: 1, vAlign: 'center', paragraphsXml: [buildTableTextParagraph('', scoreBlankOpts)] },
     ])
   );
 
@@ -940,40 +1088,62 @@ function buildAssessmentTableXml(input: DocxAssessmentRenderInput): string {
         span: 10,
         vAlign: 'center',
         paragraphsXml: [
-          buildTableTextParagraph('（二）考核领导小组建议考核档次', { align: 'left', bold: true }),
+          buildTableTextParagraph('（二）考核领导小组建议考核档次', {
+            align: 'left',
+            bold: true,
+            snapToGrid: true,
+            csFont: '仿宋',
+          }),
         ],
       },
     ])
   );
 
-  // TR 26: 优秀 | 合格 | 基本合格 | 不合格（3 + 2 + 3 + 2 = 10）
+  // TR 26: 优秀 | 合格 | 基本合格 | 不合格（仿宋四号 14pt w:sz="28" 居中）
+  const gradeParaOpts: TableParaOptions = {
+    align: 'center',
+    snapToGrid: true,
+    csFont: '仿宋',
+  };
   const gradeCells = (): CellSpec[] => [
-    { span: 3, vAlign: 'center', paragraphsXml: [buildTableTextParagraph('优秀', { align: 'center' })] },
-    { span: 2, vAlign: 'center', paragraphsXml: [buildTableTextParagraph('合格', { align: 'center' })] },
-    { span: 3, vAlign: 'center', paragraphsXml: [buildTableTextParagraph('基本合格', { align: 'center' })] },
-    { span: 2, vAlign: 'center', paragraphsXml: [buildTableTextParagraph('不合格', { align: 'center' })] },
+    { span: 3, vAlign: 'center', paragraphsXml: [buildTableTextParagraph('优秀', gradeParaOpts)] },
+    { span: 2, vAlign: 'center', paragraphsXml: [buildTableTextParagraph('合格', gradeParaOpts)] },
+    { span: 3, vAlign: 'center', paragraphsXml: [buildTableTextParagraph('基本合格', gradeParaOpts)] },
+    { span: 2, vAlign: 'center', paragraphsXml: [buildTableTextParagraph('不合格', gradeParaOpts)] },
   ];
   rows.push(buildTableRowXml(763, gradeCells()));
 
-  // TR 27: 考核领导小组签字日期栏
+  // TR 27: 考核领导小组签字日期栏（空行 11pt w:sz="22"，日期小四 12pt w:sz="24" 防止右端换行）
+  const groupBlankOpts: TableParaOptions = {
+    align: 'left',
+    exactLineHeightDxa: 500,
+    snapToGrid: true,
+    szHalfPt: 22,
+    szCsHalfPt: 22,
+    csFont: '仿宋',
+  };
   rows.push(
     buildTableRowXml(1170, [
       {
         span: 10,
         vAlign: 'center',
         paragraphsXml: [
-          buildTableTextParagraph('', { align: 'left', exactLineHeightDxa: 500 }),
-          buildTableTextParagraph('', { align: 'left', exactLineHeightDxa: 500 }),
-          buildTableTextParagraph('       ', { align: 'left', exactLineHeightDxa: 500 }),
+          buildTableTextParagraph('', groupBlankOpts),
+          buildTableTextParagraph('', groupBlankOpts),
+          buildTableTextParagraph('       ', groupBlankOpts),
           buildTableTextParagraph(
             '                                                            ',
-            { align: 'left', exactLineHeightDxa: 500 }
+            groupBlankOpts
           ),
           buildTableTextParagraph(' 年   月   日', {
             align: 'left',
             exactLineHeightDxa: 500,
             indentFirstLineChars: 2700,
             indentFirstLineDxa: 6480,
+            snapToGrid: true,
+            szHalfPt: 24,
+            szCsHalfPt: 24,
+            csFont: '仿宋',
           }),
         ],
       },
@@ -986,7 +1156,14 @@ function buildAssessmentTableXml(input: DocxAssessmentRenderInput): string {
       {
         span: 10,
         vAlign: 'center',
-        paragraphsXml: [buildTableTextParagraph('（三）批准年度考核档次', { align: 'left', bold: true })],
+        paragraphsXml: [
+          buildTableTextParagraph('（三）批准年度考核档次', {
+            align: 'left',
+            bold: true,
+            snapToGrid: true,
+            csFont: '仿宋',
+          }),
+        ],
       },
     ])
   );
@@ -994,12 +1171,16 @@ function buildAssessmentTableXml(input: DocxAssessmentRenderInput): string {
   // TR 29: 优秀 | 合格 | 基本合格 | 不合格（3 + 2 + 3 + 2 = 10）
   rows.push(buildTableRowXml(688, gradeCells()));
 
-  // TR 30: 单位公章与日期栏
+  // TR 30: 单位公章与日期栏（对齐 2025 参考母版：仿宋 11pt w:sz="22"）
   const sealParaOpts: TableParaOptions = {
     align: 'left',
     exactLineHeightDxa: 500,
     indentFirstLineChars: 2450,
     indentFirstLineDxa: 5390,
+    snapToGrid: true,
+    szHalfPt: 22,
+    szCsHalfPt: 22,
+    csFont: '仿宋',
   };
   rows.push(
     buildTableRowXml(1170, [
@@ -1017,20 +1198,28 @@ function buildAssessmentTableXml(input: DocxAssessmentRenderInput): string {
     ])
   );
 
-  // TR 31: 备注（1 + 9 = 10）
+  // TR 31: 备注（对齐 2025 参考母版：仿宋 11pt w:sz="22"）
+  const remarkParaOpts: TableParaOptions = {
+    align: 'left',
+    exactLineHeightDxa: 500,
+    snapToGrid: true,
+    szHalfPt: 22,
+    szCsHalfPt: 22,
+    csFont: '仿宋',
+  };
   rows.push(
     buildTableRowXml(921, [
       {
         span: 1,
         vAlign: 'center',
-        paragraphsXml: [buildTableTextParagraph('备注', { align: 'left', exactLineHeightDxa: 500 })],
+        paragraphsXml: [buildTableTextParagraph('备注', remarkParaOpts)],
       },
       {
         span: 9,
         vAlign: 'center',
         paragraphsXml: [
-          buildTableTextParagraph('', { align: 'left', exactLineHeightDxa: 500 }),
-          buildTableTextParagraph('', { align: 'left', exactLineHeightDxa: 500 }),
+          buildTableTextParagraph('', remarkParaOpts),
+          buildTableTextParagraph('', remarkParaOpts),
         ],
       },
     ])
@@ -1060,11 +1249,11 @@ function buildAssessmentTableXml(input: DocxAssessmentRenderInput): string {
 }
 
 function buildDocumentXml(coverXml: string, tableXml: string): string {
-  // 页面版心：A4 纵向 11906 x 16838 dxa，上下边距 1440 dxa (2.54cm)，左右边距 1797 dxa (3.17cm)
+  // 页面版心：A4 纵向 11906 x 16838 dxa，上下边距 1440 dxa (2.54cm)，左右边距 1800 dxa (3.18cm)
   const sectPrXml =
     `<w:sectPr>` +
     `<w:pgSz w:w="11906" w:h="16838"/>` +
-    `<w:pgMar w:top="1440" w:right="1797" w:bottom="1440" w:left="1797" w:header="851" w:footer="992" w:gutter="0"/>` +
+    `<w:pgMar w:top="1440" w:right="1800" w:bottom="1440" w:left="1800" w:header="851" w:footer="992" w:gutter="0"/>` +
     `<w:cols w:space="425"/>` +
     `<w:docGrid w:type="lines" w:linePitch="312"/>` +
     `</w:sectPr>`;
@@ -1113,9 +1302,10 @@ function buildStylesXml(): string {
     `<w:style w:type="paragraph" w:default="1" w:styleId="Normal">` +
     `<w:name w:val="Normal"/>` +
     `<w:qFormat/>` +
-    `<w:pPr><w:jc w:val="both"/></w:pPr>` +
+    `<w:pPr><w:widowControl w:val="0"/><w:jc w:val="both"/></w:pPr>` +
     `<w:rPr>` +
     `<w:rFonts w:hint="eastAsia" w:ascii="仿宋" w:hAnsi="仿宋" w:eastAsia="仿宋" w:cs="Times New Roman"/>` +
+    `<w:kern w:val="2"/>` +
     `<w:color w:val="000000"/>` +
     `<w:sz w:val="21"/>` +
     `<w:szCs w:val="22"/>` +
@@ -1202,8 +1392,11 @@ function buildSettingsXml(trackChangesMode: boolean): string {
     `<w:doNotExpandShiftReturn/>` +
     `<w:adjustLineHeightInTable/>` +
     `<w:useFELayout/>` +
-    `<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>` +
+    `<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="14"/>` +
     `<w:compatSetting w:name="overrideTableStyleFontSizeAndJustification" w:uri="http://schemas.microsoft.com/office/word" w:val="1"/>` +
+    `<w:compatSetting w:name="enableOpenTypeFeatures" w:uri="http://schemas.microsoft.com/office/word" w:val="1"/>` +
+    `<w:compatSetting w:name="doNotFlipMirrorIndents" w:uri="http://schemas.microsoft.com/office/word" w:val="1"/>` +
+    `<w:compatSetting w:name="useWord2013TrackBottomHyphenation" w:uri="http://schemas.microsoft.com/office/word" w:val="1"/>` +
     `</w:compat>` +
     `<w:themeFontLang w:val="en-US" w:eastAsia="zh-CN"/>` +
     `</w:settings>`
@@ -1447,11 +1640,11 @@ function buildLedgerExecutionParagraphs(params: {
     const segments = doc.categorySegments?.[catId] ?? [];
     const positiveHours = (catCenti !== undefined ? catCenti : catDays) > 0;
 
-    // T12-Word/T14: 0 天类别不输出“（0天）”，但仍须完整渲染跨栏合并至本栏的正文段落
+    // T12-Word/T14: 0 天类别不输出“（0天）”，标题开启文档网格对齐（31.2pt 呼吸行距）
     reportParas.push(
       buildTableTextParagraph(
         positiveHours ? `${cat.fullLabel}（${formatDays(catDays, catCenti)}天）` : cat.fullLabel,
-        { align: 'left', bold: true },
+        { bold: true, snapToGrid: true, widowControl: false, szCsHalfPt: 28 },
       ),
     );
 
@@ -1505,11 +1698,11 @@ function buildFinalizedExecutionParagraphs(finalized: FinalizedDocument): string
     const centi: CentiDays =
       resolveCentiDaysFromNumberOrCenti(block.reconciledCentiDays, 0) ?? 0;
 
-    // T12-Word/T14: 0 天类别不输出“（0天）”，但仍须完整渲染跨栏合并至本栏的正文段落
+    // T12-Word/T14: 0 天类别不输出“（0天）”，标题开启文档网格对齐（31.2pt 呼吸行距）
     reportParas.push(
       buildTableTextParagraph(
         centi > 0 ? `${block.fullLabel}（${formatCentiDays(centi)}天）` : block.fullLabel,
-        { align: 'left', bold: true },
+        { bold: true, snapToGrid: true, widowControl: false, szCsHalfPt: 28 },
       ),
     );
 

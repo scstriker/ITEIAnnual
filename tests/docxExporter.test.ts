@@ -653,14 +653,20 @@ describe('AC-008: docxExporter — 《仪综所年度考核表》清稿版与原
     expect(rowText(31)).toContain('备注');
   });
 
-  it('enforces uniform 仿宋 14pt (w:sz="28") #000000 + 4-slot rFonts + snapToGrid="0" across all table paragraphs with ZERO 13.5pt / #1F2329', async () => {
+  it('aligns with 2025 reference Word styles: compatibilityMode=14, 仿宋 #000000, grid-snapped headings, snapToGrid=0 body paragraphs (14pt), and 10.5pt/11pt/12pt scoring & signature rows with ZERO 13.5pt/#1F2329', async () => {
     const ledger = buildSampleLedger();
     const bytes = await exportAnnualDocx(ledger);
     const zip = await JSZip.loadAsync(bytes);
     const docXml = await zip.file('word/document.xml')!.async('string');
     const stylesXml = await zip.file('word/styles.xml')!.async('string');
+    const settingsXml = await zip.file('word/settings.xml')!.async('string');
 
-    // Strictly forbid historical Feishu paste pollution (13.5pt w:sz="27" & #1F2329)
+    // 1. Word 2010 CJK table layout compatibility engine (compatibilityMode=14 + adjustLineHeightInTable)
+    expect(settingsXml).toContain('w:name="compatibilityMode"');
+    expect(settingsXml).toContain('w:val="14"');
+    expect(settingsXml).toContain('<w:adjustLineHeightInTable/>');
+
+    // 2. Strictly forbid historical Feishu paste pollution (13.5pt w:sz="27" & #1F2329)
     expect(docXml).not.toMatch(/w:sz\s+w:val="27"/);
     expect(docXml).not.toMatch(/w:szCs\s+w:val="27"/);
     expect(docXml.toUpperCase()).not.toContain('1F2329');
@@ -669,25 +675,43 @@ describe('AC-008: docxExporter — 《仪综所年度考核表》清稿版与原
 
     const xmlDoc = parseXmlDocument(docXml);
     const tbl = xmlDoc.getElementsByTagName('w:tbl')[0];
+    const rows = Array.from(tbl.children).filter((el) => isTag(el, 'w:tr'));
 
-    const tableParas = Array.from(tbl.getElementsByTagName('w:p'));
-    expect(tableParas.length).toBeGreaterThan(40);
+    // 3. TR[8] report headings snap to 312 dxa docGrid (no snapToGrid="0"), while indented body paras disable snapToGrid
+    const tr08Paras = Array.from(rows[8].getElementsByTagName('w:p'));
+    const overviewHeading = tr08Paras.find((p) => (p.textContent ?? '').trim() === '1.总体概述')!;
+    const cat1Heading = tr08Paras.find((p) => (p.textContent ?? '').includes('（1）纵向项目执行（71天）'))!;
+    expect(overviewHeading.getElementsByTagName('w:snapToGrid').length).toBe(0);
+    expect(cat1Heading.getElementsByTagName('w:snapToGrid').length).toBe(0);
 
-    for (const [idx, p] of tableParas.entries()) {
-      const snap = p.getElementsByTagName('w:snapToGrid')[0];
-      expect(snap, `table paragraph #${idx} missing w:snapToGrid`).toBeDefined();
-      expect(snap.getAttribute('w:val')).toBe('0');
+    const indentedBodyParas = tr08Paras.filter(
+      (p) => p.getElementsByTagName('w:ind')[0]?.getAttribute('w:firstLineChars') === '200',
+    );
+    expect(indentedBodyParas.length).toBeGreaterThan(5);
+    for (const bp of indentedBodyParas) {
+      expect(bp.getElementsByTagName('w:snapToGrid')[0]?.getAttribute('w:val')).toBe('0');
     }
 
+    // 4. TR[19] signature & TR[22..23] score headers use 10.5pt (w:sz="21"), TR[27] date uses 12pt (w:sz="24"), TR[30..31] use 11pt (w:sz="22")
+    const getFirstRunSz = (trIdx: number): string | null =>
+      rows[trIdx].getElementsByTagName('w:r')[0]?.getElementsByTagName('w:sz')[0]?.getAttribute('w:val') ?? null;
+    expect(getFirstRunSz(19)).toBe('21');
+    expect(getFirstRunSz(22)).toBe('21');
+    expect(getFirstRunSz(23)).toBe('21');
+    expect(getFirstRunSz(30)).toBe('22');
+    expect(getFirstRunSz(31)).toBe('22');
+    const tr27Runs = Array.from(rows[27].getElementsByTagName('w:r'));
+    expect(tr27Runs[tr27Runs.length - 1]?.getElementsByTagName('w:sz')[0]?.getAttribute('w:val')).toBe('24');
+
+    // 5. All table runs enforce pure black #000000 and 仿宋 across ascii/hAnsi/eastAsia
     const tableRuns = Array.from(tbl.getElementsByTagName('w:r'));
     expect(tableRuns.length).toBeGreaterThan(30);
-
     for (const [idx, r] of tableRuns.entries()) {
       const rPr = r.getElementsByTagName('w:rPr')[0];
       expect(rPr, `table run #${idx} missing w:rPr`).toBeDefined();
 
-      const sz = rPr.getElementsByTagName('w:sz')[0];
-      expect(sz?.getAttribute('w:val'), `table run #${idx} w:sz`).toBe('28');
+      const szVal = rPr.getElementsByTagName('w:sz')[0]?.getAttribute('w:val');
+      expect(['21', '22', '24', '28'], `table run #${idx} w:sz`).toContain(szVal);
 
       const color = rPr.getElementsByTagName('w:color')[0];
       expect(color?.getAttribute('w:val'), `table run #${idx} w:color`).toBe('000000');
@@ -698,7 +722,7 @@ describe('AC-008: docxExporter — 《仪综所年度考核表》清稿版与原
       expect(rFonts.getAttribute('w:ascii')).toBe('仿宋');
       expect(rFonts.getAttribute('w:hAnsi')).toBe('仿宋');
       expect(rFonts.getAttribute('w:eastAsia')).toBe('仿宋');
-      expect(rFonts.getAttribute('w:cs')).toBe('Times New Roman');
+      expect(['仿宋', 'Times New Roman']).toContain(rFonts.getAttribute('w:cs'));
     }
   });
 
