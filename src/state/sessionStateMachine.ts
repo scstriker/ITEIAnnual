@@ -12,7 +12,7 @@ export type YearSourceMutationKind = 'upload' | 'replace' | 'remove' | 'assign_m
 
 export type DeliverableExportKind = 'docx' | 'pptx' | 'zip';
 
-export type Workflow2026Step = 'upload' | 'organize' | 'preview' | 'ppt';
+export type Workflow2026Step = 'upload' | 'organize' | 'preview';
 
 export function canProceedFromUpload2026(params: {
   employeeName: string;
@@ -41,7 +41,7 @@ export function canExportInWorkflow2026(
   employeeName: string,
 ): boolean {
   return (
-    (step === 'preview' || step === 'ppt') &&
+    step === 'preview' &&
     validMonthCount >= 1 &&
     employeeName.trim().length > 0
   );

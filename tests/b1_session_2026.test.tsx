@@ -205,18 +205,21 @@ describe('B1 TDD: 2026 单年内存会话、独占锁、手填署名、串行互
       expect(screen.getAllByText(/5 天/).length).toBeGreaterThan(0);
     });
 
-    // 姓名空时，“直接预览”和“整理工作”均应禁用，且未被他人姓名自动回填
+    // 姓名空时，“直接生成年度总结”和“整理工作”均应禁用，且未被他人姓名自动回填
     expect((screen.getByLabelText('姓名') as HTMLInputElement).value).toBe('');
-    expect((screen.getByLabelText('部门（选填）') as HTMLInputElement).value).toBe('');
-    expect((screen.getByRole('button', { name: /直接预览/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByLabelText('部门') as HTMLInputElement).value).toBe('');
+    expect((screen.getByRole('button', { name: /直接生成年度总结/ }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole('button', { name: /整理工作/ }) as HTMLButtonElement).disabled).toBe(true);
 
     // 仅手填姓名，部门留空
     fireEvent.change(screen.getByLabelText('姓名'), { target: { value: '赵新名' } });
-    expect((screen.getByRole('button', { name: /直接预览/ }) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByRole('button', { name: /直接生成年度总结/ }) as HTMLButtonElement).disabled).toBe(false);
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /直接预览/ }));
+      fireEvent.click(screen.getByRole('button', { name: /直接生成年度总结/ }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '确定直接生成' }));
     });
 
     const cover = await waitFor(() => screen.getByLabelText('考核表封面'));
@@ -227,12 +230,11 @@ describe('B1 TDD: 2026 单年内存会话、独占锁、手填署名、串行互
     expect(cover.textContent).not.toContain('传感与仪器中心');
     expect(cover.textContent).not.toContain('工程师');
 
-    // 返回上传页后署名与已上传月报仍在
-    fireEvent.click(screen.getByRole('button', { name: /返回上传/ }));
-    await waitFor(() => {
-      expect((screen.getByLabelText('姓名') as HTMLInputElement).value).toBe('赵新名');
-      expect((screen.getByLabelText('部门（选填）') as HTMLInputElement).value).toBe('');
-    });
+    // 进入预览后不再提供“返回上传月报”“预览 PPT”“下载 Word”按钮，仅提供悬浮“导出总结”
+    expect(screen.queryByRole('button', { name: /返回上传/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /预览 PPT/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /下载 Word/ })).toBeNull();
+    expect(screen.getByRole('button', { name: /导出总结/ })).toBeTruthy();
   });
 
   it('T03: 连续删除两个月串行执行，删除完成两个月都不会重新出现', async () => {
@@ -263,11 +265,13 @@ describe('B1 TDD: 2026 单年内存会话、独占锁、手填署名、串行互
       expect(screen.getAllByRole('button', { name: /移除/ }).length).toBeGreaterThanOrEqual(2);
     });
 
-    // 同时发起两次移除：第二次在第一次进行中应被互斥阻止；第一次完成后再删第二个月，两个月都不会重新出现
+    // 点击移除弹出防呆确认框，确认删掉后串行移除两个月，两个月都不会重新出现
     const removeBtns = screen.getAllByRole('button', { name: /移除/ });
     await act(async () => {
       fireEvent.click(removeBtns[0]);
-      fireEvent.click(removeBtns[1]);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '确定删掉' }));
     });
 
     await waitFor(() => {
@@ -278,6 +282,9 @@ describe('B1 TDD: 2026 单年内存会话、独占锁、手填署名、串行互
     expect(remainingRemoveBtns).toHaveLength(1);
     await act(async () => {
       fireEvent.click(remainingRemoveBtns[0]);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '确定删掉' }));
     });
 
     await waitFor(() => {
@@ -339,6 +346,9 @@ describe('B1 TDD: 2026 单年内存会话、独占锁、手填署名、串行互
     expect((screen.getByRole('button', { name: '确认指派' }) as HTMLButtonElement).disabled).toBe(false);
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: '确认指派' }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '确定算作该月' }));
     });
     await waitFor(() => {
       expect(screen.getByText(/1 \/ 12 月/)).toBeTruthy();
@@ -496,17 +506,11 @@ describe('B1 TDD: 2026 单年内存会话、独占锁、手填署名、串行互
     expect(window.localStorage.getItem('itei-annual-tab-lease:acct-noleak')).toBeNull();
   });
 
-  it('T03/T05: 真实合并后返回上传，取消变更或上传重复文件保留合并，确认新增月份才清除合并并递增版本', async () => {
+  it('T03/T05: 进入整理页后无返回上传入口，支持手动合并与撤销并进入预览悬浮导出总结', async () => {
     const m1 = await buildMonthlyXlsx({
       periodText: '2025年12月26日-2026年1月25日',
       rows: {
         1: { text: '(1) 任务甲：梳理需求。\n(2) 任务乙：完成设计。', days: 4 },
-      },
-    });
-    const m2 = await buildMonthlyXlsx({
-      periodText: '2026年1月26日-2026年2月25日',
-      rows: {
-        1: { text: '(1) 二月新增工作。', days: 3 },
       },
     });
 
@@ -527,10 +531,15 @@ describe('B1 TDD: 2026 单年内存会话、独占锁、手填署名、串行互
       expect(screen.getByText(/1 \/ 12 月/)).toBeTruthy();
     });
 
-    // 进入整理页手动合并两条工作
+    // 进入整理页（经防呆确认框）手动合并两条工作，且无返回上传按钮与无撤销按钮，支持一键拆分
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: /整理工作/ }));
     });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '核对无误，去整理' }));
+    });
+    expect(screen.queryByRole('button', { name: /返回上传/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: '撤销' })).toBeNull();
     const checkboxes = await waitFor(() => {
       const list = screen.getAllByRole('checkbox');
       expect(list.length).toBeGreaterThanOrEqual(2);
@@ -542,54 +551,31 @@ describe('B1 TDD: 2026 单年内存会话、独占锁、手填署名、串行互
     await act(async () => {
       fireEvent.click(mergeBtn);
     });
-
-    // 返回上传页 -> 新增 2 月份应先弹出影响确认
-    fireEvent.click(screen.getByRole('button', { name: /返回上传/ }));
-    await waitFor(() => {
-      expect(screen.getByLabelText('批量选择月度工作考评表')).toBeTruthy();
-    });
-
-    // 上传重复 1 月文件（改名）-> 不应弹影响确认，也不丢合并
-    fireEvent.change(screen.getByLabelText('批量选择月度工作考评表'), {
-      target: {
-        files: [
-          new File([new Uint8Array(m1)], 'm1_dup.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),
-        ],
-      },
-    });
-    await waitFor(() => {
-      expect(screen.getByText(/已自动去重 1 份重复文件/)).toBeTruthy();
-    });
-    expect(screen.queryByRole('alertdialog', { name: /月报变更影响确认/ })).toBeNull();
-
-    // 上传新 2 月文件 -> 必须先弹影响确认
-    fireEvent.change(screen.getByLabelText('批量选择月度工作考评表'), {
-      target: {
-        files: [
-          new File([new Uint8Array(m2)], 'm2.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),
-        ],
-      },
-    });
-    const confirmDialog = await screen.findByRole('alertdialog', { name: /月报变更影响确认/ });
-    // 取消确认 -> 保留 1 个月和原合并
-    fireEvent.click(within(confirmDialog).getByRole('button', { name: '取消' }));
-    expect(screen.getByText(/1 \/ 12 月/)).toBeTruthy();
-
-    // 再次上传 2 月并确认 -> 提交成功（2 / 12 月）且保留署名
-    fireEvent.change(screen.getByLabelText('批量选择月度工作考评表'), {
-      target: {
-        files: [
-          new File([new Uint8Array(m2)], 'm2.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),
-        ],
-      },
-    });
-    const confirmDialog2 = await screen.findByRole('alertdialog', { name: /月报变更影响确认/ });
     await act(async () => {
-      fireEvent.click(within(confirmDialog2).getByRole('button', { name: '确认继续' }));
+      fireEvent.click(screen.getByRole('button', { name: '确定合并' }));
+    });
+
+    // 合并后展示「一键拆分」按钮，点击经弹窗确认后拆回原 2 条独立记录
+    const splitBtn = await screen.findByRole('button', { name: '一键拆分' });
+    await act(async () => {
+      fireEvent.click(splitBtn);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '确定拆开' }));
     });
     await waitFor(() => {
-      expect(screen.getByText(/2 \/ 12 月/)).toBeTruthy();
+      expect(screen.getAllByRole('checkbox')).toHaveLength(2);
     });
-    expect((screen.getByLabelText('姓名') as HTMLInputElement).value).toBe('孙合并');
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '生成年度总结' }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '确定生成总结' }));
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /导出总结/ })).toBeTruthy();
+    });
+    expect(screen.queryByRole('button', { name: /返回上传/ })).toBeNull();
   });
 });
