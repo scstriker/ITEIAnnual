@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { IconLogout, IconRefresh } from '@tabler/icons-react';
 import iteiLogoUrl from '../../design/itei/assets/Logo/itei-logo.png';
+import { ConfirmActionModal } from './ConfirmActionModal';
 
 export const FIXED_SUMMARY_YEAR = 2026;
 
@@ -35,6 +36,7 @@ export function AppHeader(props: AppHeaderProps): JSX.Element {
   } = props;
 
   const [confirmingReset, setConfirmingReset] = useState(false);
+  const [confirmingLogout, setConfirmingLogout] = useState(false);
 
   const viewerDisplayName =
     viewer?.authenticated && (viewer.name || viewer.username || viewer.email || viewer.subject)
@@ -44,6 +46,11 @@ export function AppHeader(props: AppHeaderProps): JSX.Element {
   const handleConfirmReset = (): void => {
     setConfirmingReset(false);
     void onResetSession?.();
+  };
+
+  const handleConfirmLogout = (): void => {
+    setConfirmingLogout(false);
+    onLogout?.();
   };
 
   return (
@@ -73,7 +80,7 @@ export function AppHeader(props: AppHeaderProps): JSX.Element {
               className="itei-header-reset-btn"
               disabled={isBusy || isLoggingOut}
               aria-expanded={confirmingReset}
-              onClick={() => setConfirmingReset((prev) => !prev)}
+              onClick={() => setConfirmingReset(true)}
             >
               <IconRefresh size={14} stroke={2} aria-hidden="true" />
               <span>重新开始</span>
@@ -95,7 +102,7 @@ export function AppHeader(props: AppHeaderProps): JSX.Element {
               type="button"
               className="itei-header-logout-btn"
               disabled={isLoggingOut}
-              onClick={onLogout}
+              onClick={() => setConfirmingLogout(true)}
             >
               <IconLogout size={14} stroke={2} aria-hidden="true" />
               <span>{isLoggingOut ? '正在退出...' : '退出登录'}</span>
@@ -105,34 +112,35 @@ export function AppHeader(props: AppHeaderProps): JSX.Element {
       </header>
       <div className="itei-header-rule" />
 
-      {confirmingReset && canReset && onResetSession ? (
-        <div
-          className="itei-header-reset-confirm"
-          role="region"
-          aria-label="重新开始确认"
-        >
-          <span className="itei-header-reset-confirm-text">
-            确定清空当前 2026 年度的姓名、部门、已上传月报、合并记录和预览结果吗？
-          </span>
-          <div className="itei-header-reset-confirm-actions">
-            <button
-              type="button"
-              className="itei-btn-danger-outline itei-btn-sm"
-              disabled={isBusy}
-              onClick={handleConfirmReset}
-            >
-              确认清空
-            </button>
-            <button
-              type="button"
-              className="itei-btn-secondary itei-btn-sm"
-              onClick={() => setConfirmingReset(false)}
-            >
-              取消
-            </button>
-          </div>
-        </div>
-      ) : null}
+      <ConfirmActionModal
+        isOpen={Boolean(confirmingReset && canReset && onResetSession)}
+        title="确认重新开始"
+        tone="danger"
+        paragraphs={[
+          '重新开始会清空您填好的姓名、上传的全部月报以及整理好的内容，需要从头再来。',
+          '确定要全部清空吗？',
+        ]}
+        confirmLabel="确认清空"
+        cancelLabel="点错了，返回"
+        isBusy={isBusy}
+        onConfirm={handleConfirmReset}
+        onCancel={() => setConfirmingReset(false)}
+      />
+
+      <ConfirmActionModal
+        isOpen={Boolean(confirmingLogout && viewer?.authenticated && onLogout)}
+        title="确认退出登录"
+        tone="danger"
+        paragraphs={[
+          '退出登录后，刚才上传的月报和还没下载的年度总结都会清空。',
+          '请确认总结压缩包已经下载到电脑里了，确定现在退出吗？',
+        ]}
+        confirmLabel="确定退出"
+        cancelLabel="先不退出"
+        isBusy={isLoggingOut}
+        onConfirm={handleConfirmLogout}
+        onCancel={() => setConfirmingLogout(false)}
+      />
     </div>
   );
 }

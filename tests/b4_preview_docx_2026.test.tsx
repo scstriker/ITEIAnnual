@@ -147,9 +147,10 @@ describe('B4 TDD: 只读模态溯源与独立 Word 下载 (T09, T10, T12-Word)',
       />,
     );
     expect(screen.getByText((_c, el) => el?.textContent === '【设备管理】整理清单；完成盘点。')).toBeTruthy();
-    // 禁止网页编辑文本框与常驻右侧溯源栏
+    // 禁止网页编辑文本框与模态弹窗，采用右侧常驻类 Word 批注栏
     expect(document.querySelector('textarea')).toBeNull();
-    expect(document.querySelector('.itei-ws-inspector-rail')).toBeNull();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.querySelector('.itei-comment-rail')).not.toBeNull();
   });
 
   it('T10: 仅填会议通知不产生预设目标/概述/标志性成果前缀/导语/自评/建议，不改写「卡脖子」或「尚未验收」，无调整工时占位段', async () => {
@@ -237,7 +238,7 @@ describe('B4 TDD: 只读模态溯源与独立 Word 下载 (T09, T10, T12-Word)',
     expect(paras.some((p) => p.startsWith('【跨栏合集】'))).toBe(true);
   });
 
-  it('T09 弹窗溯源: 点击 10 月 B8 第 2 条弹出只读模态框并仅高亮第 2 条，按 Escape 关闭后焦点返回原句', async () => {
+  it('T09 右侧批注栏溯源: 点击 10 月 B8 第 2 条在右侧类 Word 批注栏展示极简 Excel 切片并仅高亮第 2 条，按 Escape 取消后焦点返回原句', async () => {
     const m10 = loadRealFixture(10);
     const bundle = await ingestMonthlyFiles([m10], 2026);
     const wb = computePartitionWorkbenchBundle({
@@ -253,38 +254,30 @@ describe('B4 TDD: 只读模态溯源与独立 Word 下载 (T09, T10, T12-Word)',
       <WordFinalizeSplitView
         finalized={wb.finalizedDocument}
         sourceSpanIndex={bundle.sourceSpanIndex ?? null}
-        workspaceKey="b4-modal"
-        canUndo={false}
-        canRedo={false}
+        workspaceKey="b4-rail"
         onCommitSegmentText={vi.fn()}
         onRestoreSegmentAuto={vi.fn()}
-        onApplyOrphanDraft={vi.fn()}
-        onUndo={vi.fn()}
-        onBackToStep2={vi.fn()}
-        onExportDocx={vi.fn()}
-        onConfirmFinalizePpt={vi.fn()}
       />,
     );
 
-    const clause2Btn = screen.getByRole('button', { name: /TRL评价细则证据核验自动化/ });
-    clause2Btn.focus();
-    // 原生 button 键盘焦点激活 (Enter) 与点击均应打开只读溯源弹窗并在 Escape 后归还焦点
-    fireEvent.keyDown(clause2Btn, { key: 'Enter', code: 'Enter' });
-    fireEvent.click(clause2Btn);
+    const clause2Span = screen.getByRole('button', { name: /TRL评价细则证据核验自动化/ });
+    // Tiptap 风格纯内联 <span> 保证窄列自然折行不越界，同时具备完整键盘无障碍语义
+    expect(clause2Span.tagName).toBe('SPAN');
+    expect(clause2Span.getAttribute('tabindex')).toBe('0');
 
-    const dialog = await screen.findByRole('dialog');
-    expect(dialog.getAttribute('aria-modal')).toBe('true');
-    const mark = dialog.querySelector('mark');
+    clause2Span.focus();
+    fireEvent.keyDown(clause2Span, { key: 'Enter', code: 'Enter' });
+
+    expect(screen.queryByRole('dialog')).toBeNull();
+    const card = await screen.findByRole('region', { name: '月报 Excel 原文切片' });
+    expect(within(card).getByRole('tab', { name: '10月' }).getAttribute('aria-selected')).toBe('true');
+    const mark = card.querySelector('mark');
     expect(mark?.textContent).toContain('TRL评价细则证据核验自动化');
     expect(mark?.textContent).not.toContain('TRL/MRL评价系统');
 
-    fireEvent.keyDown(dialog, { key: 'Escape' });
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(document.activeElement).toBe(clause2Btn);
-
-    // 确认原生 <button> 可接收 Space 语义并保持可聚焦
-    expect(clause2Btn.tagName).toBe('BUTTON');
-    expect(clause2Btn.getAttribute('type')).toBe('button');
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('region', { name: '月报 Excel 原文切片' })).toBeNull());
+    expect(document.activeElement).toBe(clause2Span);
   });
 
   it('T09 重复文本独立溯源: 4 个月完全相同文本在合并后点击各分句均精准定位各自月份与单元格', async () => {
@@ -346,11 +339,11 @@ describe('B4 TDD: 只读模态溯源与独立 Word 下载 (T09, T10, T12-Word)',
     expect(buttons).toHaveLength(4);
     for (let i = 0; i < 4; i += 1) {
       fireEvent.click(buttons[i]);
-      const dialog = await screen.findByRole('dialog');
-      expect(within(dialog).getByText(`m${i + 1}.xlsx`)).toBeTruthy();
-      expect(dialog.textContent).toContain(`${i + 1}月`);
-      fireEvent.keyDown(dialog, { key: 'Escape' });
-      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      const card = await screen.findByRole('region', { name: '月报 Excel 原文切片' });
+      expect(card.getAttribute('data-source-filename')).toBe(`m${i + 1}.xlsx`);
+      expect(within(card).getByRole('tab', { name: `${i + 1}月` }).getAttribute('aria-selected')).toBe('true');
+      fireEvent.keyDown(window, { key: 'Escape' });
+      await waitFor(() => expect(screen.queryByRole('region', { name: '月报 Excel 原文切片' })).toBeNull());
     }
   });
 

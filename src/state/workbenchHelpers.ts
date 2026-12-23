@@ -420,12 +420,14 @@ export function extractPersistedFileInputs(
 }
 
 export function formatSessionSummaryLine(
-  year: SummaryYear,
+  _year: SummaryYear,
   employeeName: string,
   coveredCount: number,
   totalCentiDays: CentiDays,
 ): string {
   const totalDays = centiDaysToDays(totalCentiDays);
-  const emp = employeeName || '未填姓名';
-  return `${emp} · ${year} 年度（已传 ${coveredCount} 个月，共 ${totalDays} 天）`;
+  const emp = employeeName.trim();
+  return emp
+    ? `${emp} · ${coveredCount} / 12 月 · ${totalDays} 天`
+    : `${coveredCount} / 12 月 · ${totalDays} 天`;
 }

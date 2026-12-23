@@ -3,9 +3,7 @@ import {
   IconAlertCircle,
   IconAlertTriangle,
   IconArrowRight,
-  IconCheck,
   IconInfoCircle,
-  IconListDetails,
   IconLoader2,
   IconRefresh,
   IconTrash,
@@ -22,12 +20,46 @@ import type {
 import type { DuplicateUploadRecord } from '../core/ingest';
 import { formatCentiDays, toCentiDays } from '../core/workdays';
 import type { CapturedSessionFence } from '../state/sessionFence';
+import { ConfirmActionModal } from './ConfirmActionModal';
 import { readFileBytes } from './labels';
 import '../styles/quickMode.css';
 
+type LandingConfirmDialogState =
+  | {
+      kind: 'remove_month';
+      month: number;
+      filename: string;
+      daysText: string;
+    }
+  | {
+      kind: 'assign_unassigned';
+      id: string;
+      filename: string;
+      targetMonth: number;
+      hasExistingInTargetMonth: boolean;
+    }
+  | {
+      kind: 'remove_unassigned';
+      id: string;
+      filename: string;
+    }
+  | {
+      kind: 'resolve_conflict';
+      conflictId: string;
+      month: number;
+      existingFilename: string;
+      incomingFilename: string;
+      decision: 'keep' | 'replace';
+    }
+  | {
+      kind: 'go_organize';
+    }
+  | {
+      kind: 'go_preview';
+    };
+
 const ALL_MONTHS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] as const;
 const MAX_SINGLE_FILE_BYTES = 20 * 1024 * 1024;
-const FIXED_YEAR = 2026;
 
 export interface LandingUnassignedFile {
   id: string;
@@ -65,7 +97,6 @@ export interface LandingCalendarUploadProps {
   monthConflicts?: LandingMonthConflictItem[];
   uploadError?: string | null;
   hasPendingSourceOps?: boolean;
-  hasManualMerges?: boolean;
   onCaptureUploadFence?: () => CapturedSessionFence | null;
   onReadingStateChange?: (isReading: boolean) => void;
   onUploadFiles: (files: MonthlyFileInput[], preCapturedFence?: CapturedSessionFence | null) => void;
@@ -84,12 +115,6 @@ function ensureErrorPrefix(message: string): string {
   const trimmed = message.trim();
   if (!trimmed) return '';
   return trimmed.startsWith('错误：') ? trimmed : `错误：${trimmed}`;
-}
-
-function formatMonthList(months: number[]): string {
-  const sorted = [...new Set(months)].filter((m) => m >= 1 && m <= 12).sort((a, b) => a - b);
-  if (sorted.length === 0) return '无';
-  return `${sorted.join('、')} 月`;
 }
 
 function formatIsolatedReasonLabel(reason: IsolatedUploadRecord['reason']): string {
@@ -115,35 +140,6 @@ function computeReportBookCentiDays(report: MonthlyReportParsed): CentiDays {
   return toCentiDays(Math.max(0, report.computedCategorySumDays || report.reportedTotalDays || 0));
 }
 
-function formatPeriodSummary(report?: MonthlyReportParsed, entry?: SourceMonthManifestEntry): string {
-  const raw = (report?.periodText ?? entry?.rawPeriodText ?? '').replace(/\u3000/g, ' ').trim();
-  if (!raw) {
-    const year = report?.yearHint ?? entry?.sourceYear;
-    const month = report?.month ?? entry?.confirmedMonth;
-    return year && month ? `${year}年${month}月` : '';
-  }
-  const lines = raw
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  return lines[0] ?? raw;
-}
-
-function formatMonthSourceTag(source?: SourceMonthManifestEntry['monthSource']): string | null {
-  switch (source) {
-    case 'slot':
-      return '人工指定';
-    case 'sheet_period':
-      return '表内周期';
-    case 'sheet_aux':
-      return '附表识别';
-    case 'filename':
-      return '文件名识别';
-    default:
-      return null;
-  }
-}
-
 function isAcceptedExcelFile(file: File): boolean {
   return /\.xlsx$/i.test(file.name);
 }
@@ -164,7 +160,6 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
     monthConflicts = [],
     uploadError,
     hasPendingSourceOps = false,
-    hasManualMerges = false,
     onCaptureUploadFence,
     onReadingStateChange,
     onUploadFiles,
@@ -184,6 +179,7 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
   const [localError, setLocalError] = useState<string | null>(null);
   const [isReadingLocal, setIsReadingLocal] = useState(false);
   const [assignDraftById, setAssignDraftById] = useState<Record<string, string>>({});
+  const [confirmDialog, setConfirmDialog] = useState<LandingConfirmDialogState | null>(null);
 
   const batchInputRef = useRef<HTMLInputElement | null>(null);
   const singleSlotInputRef = useRef<HTMLInputElement | null>(null);
@@ -216,10 +212,10 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
     return [...monthSet].sort((a, b) => a - b);
   }, [bundle, manifestEntriesByMonth]);
 
-  const missingMonths = useMemo(() => {
-    const coveredSet = new Set(coveredMonths);
-    return ALL_MONTHS.filter((m) => !coveredSet.has(m));
-  }, [coveredMonths]);
+  const missingMonths = useMemo(
+    () => ALL_MONTHS.filter((m) => !coveredMonths.includes(m)),
+    [coveredMonths],
+  );
 
   const totalBookCentiDays = useMemo(() => {
     if (typeof bookTotalCentiDays === 'number' && Number.isSafeInteger(bookTotalCentiDays) && bookTotalCentiDays >= 0) {
@@ -262,12 +258,12 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
   const canProceed = hasName && coveredMonths.length > 0 && !isBusy && !hasBlockingPending;
 
   const proceedDisabledReason = useMemo(() => {
-    if (isReadingLocal || isProcessing) return '正在处理月报文件，请稍候。';
-    if (unassignedFiles.length > 0) return '存在待指派月份的文件，请先指定 1–12 月或移除。';
-    if (monthConflicts.length > 0) return '存在同月冲突文件，请先确认保留原文件或替换为新文件。';
-    if (hasPendingSourceOps) return '当前仍有正在进行的操作，请稍候。';
-    if (coveredMonths.length === 0) return '请先上传至少 1 份 2026 年月度工作考评表（.xlsx）。';
-    if (!hasName) return '请先填写姓名（必填）后再继续。';
+    if (isReadingLocal || isProcessing) return '正在处理月报';
+    if (unassignedFiles.length > 0) return '请先指派或移除待定月份文件';
+    if (monthConflicts.length > 0) return '请先确认同月冲突文件';
+    if (hasPendingSourceOps) return '正在处理，请稍候';
+    if (coveredMonths.length === 0) return '请先上传月报';
+    if (!hasName) return '请填写姓名';
     return null;
   }, [
     isReadingLocal,
@@ -469,96 +465,61 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
         onDragLeave={handlePanelDragLeave}
         onDrop={handlePanelDrop}
       >
-        {/* 首屏手填署名栏（仅使用本处输入，绝不从文件名或表格中识别姓名） */}
-        <div className="itei-signature-bar" role="region" aria-label="考核表署名信息">
-          <div className="itei-signature-field">
-            <label htmlFor="itei-input-employee-name" className="itei-signature-label">
-              姓名
-            </label>
-            <input
-              id="itei-input-employee-name"
-              type="text"
-              required
-              autoComplete="off"
-              className="itei-signature-input"
-              placeholder="必填，用于封面与导出文件名"
-              value={employeeName}
-              onChange={(e) => onChangeEmployeeName(e.target.value)}
-            />
-          </div>
-          <div className="itei-signature-field">
-            <label htmlFor="itei-input-department" className="itei-signature-label">
-              部门（选填）
-            </label>
-            <input
-              id="itei-input-department"
-              type="text"
-              autoComplete="off"
-              className="itei-signature-input"
-              placeholder="可留空"
-              value={department}
-              onChange={(e) => onChangeDepartment(e.target.value)}
-            />
-          </div>
-        </div>
-
-        {/* 汇总摘要栏 */}
-        <div className="itei-landing-summary-bar">
-          <div className="itei-landing-metrics" role="region" aria-label="上传汇总摘要">
-            <div className="itei-landing-metric">
-              <span className="itei-landing-metric-label">考评年度</span>
-              <span className="itei-landing-metric-value">{FIXED_YEAR} 年</span>
+        {/* 顶部单行工具栏：左侧手填署名 + 右侧简洁统计与批量选择 */}
+        <div className="itei-landing-toolbar">
+          <div className="itei-signature-bar" role="region" aria-label="考核表署名信息">
+            <div className="itei-signature-field">
+              <label htmlFor="itei-input-employee-name" className="itei-signature-label">
+                姓名
+              </label>
+              <input
+                id="itei-input-employee-name"
+                type="text"
+                required
+                autoComplete="off"
+                className="itei-signature-input"
+                placeholder="必填"
+                value={employeeName}
+                onChange={(e) => onChangeEmployeeName(e.target.value)}
+              />
             </div>
-            <div className="itei-landing-metric">
-              <span className="itei-landing-metric-label">已识别月数</span>
-              <span className="itei-landing-metric-value">{coveredMonths.length} / 12 月</span>
-            </div>
-            <div className="itei-landing-metric">
-              <span className="itei-landing-metric-label">缺月</span>
-              <span className={`itei-landing-metric-value${missingMonths.length === 0 ? '' : ' is-muted'}`}>
-                {missingMonths.length === 0 ? '无缺月' : formatMonthList(missingMonths)}
-              </span>
-            </div>
-            <div className="itei-landing-metric">
-              <span className="itei-landing-metric-label">原表天数</span>
-              <span className="itei-landing-metric-value">{formatCentiDays(totalBookCentiDays)} 天</span>
+            <div className="itei-signature-field">
+              <label htmlFor="itei-input-department" className="itei-signature-label">
+                部门
+              </label>
+              <input
+                id="itei-input-department"
+                type="text"
+                autoComplete="off"
+                className="itei-signature-input is-dept"
+                placeholder="选填"
+                value={department}
+                onChange={(e) => onChangeDepartment(e.target.value)}
+              />
             </div>
           </div>
 
-          <div className="itei-landing-upload-actions">
-            <span className="itei-landing-upload-hint">支持点击单格、拖入单格或批量拖入（单文件上限 20 MB，仅限本机内存处理）</span>
+          <div className="itei-landing-upload-actions" role="region" aria-label="上传汇总摘要">
+            <span className={`itei-landing-stat-line${coveredMonths.length === 0 ? ' is-empty' : ''}`}>
+              <span>{coveredMonths.length} / 12 月</span>
+              <span className="itei-landing-stat-dot" aria-hidden="true">·</span>
+              <span>{formatCentiDays(totalBookCentiDays)} 天</span>
+            </span>
             <button
               type="button"
-              className="itei-q-btn itei-q-btn-primary"
+              className="itei-q-btn itei-landing-upload-btn"
               disabled={isBusy}
               onClick={() => batchInputRef.current?.click()}
             >
               {isBusy ? (
-                <IconLoader2 size={16} stroke={1.75} aria-hidden="true" />
+                <IconLoader2 size={15} stroke={1.75} aria-hidden="true" />
               ) : (
-                <IconUpload size={16} stroke={1.75} aria-hidden="true" />
+                <IconUpload size={15} stroke={1.75} aria-hidden="true" />
               )}
-              {isBusy ? '正在处理月报...' : '批量选择月报'}
+              {isBusy ? '正在处理...' : '批量选择月报'}
             </button>
           </div>
         </div>
-
-        {/* 已有手动合并时的变更影响提示（T05） */}
-        {hasManualMerges && (
-          <div className="itei-landing-notices">
-            <div className="itei-q-banner itei-q-banner-info" role="note">
-              <div className="itei-q-banner-main">
-                <IconInfoCircle size={16} stroke={1.75} className="itei-q-banner-icon" aria-hidden="true" />
-                <div className="itei-q-banner-content">
-                  <p className="itei-q-banner-title">当前已有手动合并记录</p>
-                  <p className="itei-q-banner-desc">
-                    仅查看本页、取消替换或上传重复/无效文件会保留现有合并与撤销记录；实际新增、替换或移除月报成功后，将保留其余月份与署名，并清除手动合并与撤销记录。
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
 
         {/* 内联异常 / 去重 / 隔离 / 待指派 / 同月冲突提示区 */}
         {(displayError ||
@@ -636,7 +597,13 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
                                 disabled={isBusy || !hasChosenMonth || !onAssignUnassignedFile}
                                 onClick={() => {
                                   if (hasChosenMonth) {
-                                    onAssignUnassignedFile?.(item.id, selectedMonthNum);
+                                    setConfirmDialog({
+                                      kind: 'assign_unassigned',
+                                      id: item.id,
+                                      filename: item.filename,
+                                      targetMonth: selectedMonthNum,
+                                      hasExistingInTargetMonth: reportsByMonth.has(selectedMonthNum),
+                                    });
                                   }
                                 }}
                               >
@@ -646,7 +613,13 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
                                 type="button"
                                 className="itei-q-btn itei-q-btn-sm"
                                 disabled={isBusy || !onRemoveUnassignedFile}
-                                onClick={() => onRemoveUnassignedFile?.(item.id)}
+                                onClick={() =>
+                                  setConfirmDialog({
+                                    kind: 'remove_unassigned',
+                                    id: item.id,
+                                    filename: item.filename,
+                                  })
+                                }
                               >
                                 移除
                               </button>
@@ -677,7 +650,6 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
                             </span>
                             <span className="itei-landing-inline-item-sub">
                               内容哈希不一致，需确认是否替换。
-                              {hasManualMerges ? '替换成功后将清除当前手动合并与撤销记录。' : ''}
                             </span>
                           </div>
                           <div className="itei-landing-inline-item-actions">
@@ -685,7 +657,16 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
                               type="button"
                               className="itei-q-btn itei-q-btn-sm"
                               disabled={isBusy || !onResolveMonthConflict}
-                              onClick={() => onResolveMonthConflict?.(conflict.id, 'keep')}
+                              onClick={() =>
+                                setConfirmDialog({
+                                  kind: 'resolve_conflict',
+                                  conflictId: conflict.id,
+                                  month: conflict.month,
+                                  existingFilename: conflict.existingFilename,
+                                  incomingFilename: conflict.incomingFilename,
+                                  decision: 'keep',
+                                })
+                              }
                             >
                               保留原文件
                             </button>
@@ -693,7 +674,16 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
                               type="button"
                               className="itei-q-btn itei-q-btn-sm itei-q-btn-primary"
                               disabled={isBusy || !onResolveMonthConflict}
-                              onClick={() => onResolveMonthConflict?.(conflict.id, 'replace')}
+                              onClick={() =>
+                                setConfirmDialog({
+                                  kind: 'resolve_conflict',
+                                  conflictId: conflict.id,
+                                  month: conflict.month,
+                                  existingFilename: conflict.existingFilename,
+                                  incomingFilename: conflict.incomingFilename,
+                                  decision: 'replace',
+                                })
+                              }
                             >
                               替换为新文件
                             </button>
@@ -801,10 +791,7 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
             const isFilled = Boolean(report || manifestEntry);
             const isDragOver = dragOverMonth === month;
             const monthLabel = String(month).padStart(2, '0');
-            const sourceTag = formatMonthSourceTag(report?.monthSource ?? manifestEntry?.monthSource);
-            const slotNote = report?.slotDiscrepancyNote ?? manifestEntry?.slotDiscrepancyNote;
             const filename = report?.filename ?? manifestEntry?.filename ?? '';
-            const periodText = formatPeriodSummary(report, manifestEntry);
             const monthDaysText = report
               ? `${formatCentiDays(computeReportBookCentiDays(report))} 天`
               : manifestEntry
@@ -847,20 +834,9 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
                     <span className="itei-month-num-unit">月</span>
                   </span>
                   {isFilled ? (
-                    <span
-                      className={`itei-q-badge ${
-                        slotNote ? 'itei-q-badge-warning' : 'itei-q-badge-success'
-                      }`}
-                    >
-                      {slotNote ? (
-                        <IconAlertTriangle size={12} stroke={1.75} aria-hidden="true" />
-                      ) : (
-                        <IconCheck size={12} stroke={1.75} aria-hidden="true" />
-                      )}
-                      {slotNote ? '有提示' : '已识别'}
-                    </span>
+                    <span className="itei-month-days">{monthDaysText}</span>
                   ) : (
-                    <span className="itei-q-badge">待上传</span>
+                    <span className="itei-month-empty-tag">待上传</span>
                   )}
                 </div>
 
@@ -870,12 +846,6 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
                       <p className="itei-month-filename" title={filename}>
                         {filename}
                       </p>
-                      <span className="itei-month-meta">
-                        {periodText}
-                        {sourceTag ? ` · ${sourceTag}` : ''}
-                      </span>
-                      <span className="itei-month-days">{monthDaysText}</span>
-                      {slotNote && <span className="itei-month-note">{slotNote}</span>}
                     </div>
                     <div className="itei-month-cell-actions">
                       <button
@@ -892,7 +862,14 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
                           type="button"
                           className="itei-q-btn itei-q-btn-sm"
                           disabled={isBusy}
-                          onClick={() => onRemoveMonth(month)}
+                          onClick={() =>
+                            setConfirmDialog({
+                              kind: 'remove_month',
+                              month,
+                              filename,
+                              daysText: monthDaysText,
+                            })
+                          }
                         >
                           <IconTrash size={13} stroke={1.75} aria-hidden="true" />
                           移除
@@ -900,58 +877,201 @@ export function LandingCalendarUpload(props: LandingCalendarUploadProps): JSX.El
                       )}
                     </div>
                   </>
-                ) : (
-                  <div className="itei-month-empty-cta">
-                    <IconUpload size={16} stroke={1.75} aria-hidden="true" />
-                    <span>点击或拖入本月 Excel</span>
-                  </div>
-                )}
+                ) : null}
               </div>
             );
           })}
         </div>
 
-        {/* 统一流程入口：整理工作（可跳过） / 直接预览 */}
+        {/* 底部操作栏：次要可选整理 + 醒目主入口直接生成年度总结 */}
         <div className="itei-landing-entry-bar">
-          <button
-            type="button"
-            className="itei-entry-btn is-advanced"
-            disabled={!canProceed}
-            onClick={onGoToOrganize}
-          >
-            <span className="itei-entry-btn-text">
-              <span className="itei-entry-btn-title">
-                <IconListDetails size={18} stroke={1.75} aria-hidden="true" />
-                整理工作（可选）
+          <div className="itei-landing-entry-status">
+            {proceedDisabledReason ? (
+              <span className="itei-landing-entry-reason" role="status">
+                {proceedDisabledReason}
               </span>
-              <span className="itei-entry-btn-desc">搜索原文、手动合并并支持撤销；也可直接跳过</span>
-            </span>
-            <IconArrowRight size={20} stroke={1.75} aria-hidden="true" />
-          </button>
-
-          <button
-            type="button"
-            className="itei-entry-btn is-quick"
-            disabled={!canProceed}
-            onClick={onGoToPreview}
-          >
-            <span className="itei-entry-btn-text">
-              <span className="itei-entry-btn-title">
-                <IconArrowRight size={18} stroke={1.75} aria-hidden="true" />
-                直接预览并下载
-              </span>
-              <span className="itei-entry-btn-desc">保留全部原始条目，核对出处并下载 Word</span>
-            </span>
-            <IconArrowRight size={20} stroke={1.75} aria-hidden="true" />
-          </button>
-        </div>
-
-        {proceedDisabledReason && (
-          <div className="itei-landing-entry-reason" role="status">
-            {proceedDisabledReason}
+            ) : null}
           </div>
-        )}
+
+          <div className="itei-landing-entry-actions">
+            <button
+              type="button"
+              className="itei-entry-btn is-advanced"
+              disabled={!canProceed}
+              onClick={() => setConfirmDialog({ kind: 'go_organize' })}
+            >
+              整理工作（可选）
+            </button>
+
+            <button
+              type="button"
+              className="itei-entry-btn is-quick"
+              disabled={!canProceed}
+              onClick={() => setConfirmDialog({ kind: 'go_preview' })}
+            >
+              <span>直接生成年度总结</span>
+              <IconArrowRight size={18} stroke={2} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
       </section>
+
+      {confirmDialog?.kind === 'remove_month' ? (
+        <ConfirmActionModal
+          isOpen={true}
+          title={`确认移除 ${confirmDialog.month} 月月报`}
+          tone="danger"
+          paragraphs={[
+            `要把 ${confirmDialog.month} 月的月报（${confirmDialog.filename}，${confirmDialog.daysText}）删掉吗？`,
+            '删掉后这一个月的天数和工作内容就不会算进年终总结里了。',
+          ]}
+          confirmLabel="确定删掉"
+          cancelLabel="保留"
+          isBusy={isBusy}
+          onConfirm={() => {
+            const targetMonth = confirmDialog.month;
+            setConfirmDialog(null);
+            onRemoveMonth?.(targetMonth);
+          }}
+          onCancel={() => setConfirmDialog(null)}
+        />
+      ) : null}
+
+      {confirmDialog?.kind === 'assign_unassigned' ? (
+        <ConfirmActionModal
+          isOpen={true}
+          title="确认指派月份"
+          tone="primary"
+          paragraphs={
+            confirmDialog.hasExistingInTargetMonth
+              ? [
+                  `确定把《${confirmDialog.filename}》算作 ${confirmDialog.targetMonth} 月的月报吗？`,
+                  `注意：${confirmDialog.targetMonth} 月目前已经有另一份月报，指派后还需您确认保留哪一份。`,
+                ]
+              : [`确定把《${confirmDialog.filename}》算作 ${confirmDialog.targetMonth} 月的月报吗？`]
+          }
+          confirmLabel="确定算作该月"
+          cancelLabel="再核对一下"
+          isBusy={isBusy}
+          onConfirm={() => {
+            const { id, targetMonth } = confirmDialog;
+            setConfirmDialog(null);
+            onAssignUnassignedFile?.(id, targetMonth);
+          }}
+          onCancel={() => setConfirmDialog(null)}
+        />
+      ) : null}
+
+      {confirmDialog?.kind === 'remove_unassigned' ? (
+        <ConfirmActionModal
+          isOpen={true}
+          title="确认移除文件"
+          tone="danger"
+          paragraphs={[
+            `确定不要《${confirmDialog.filename}》这份表了吗？`,
+            '移除后不会计入年终总结。',
+          ]}
+          confirmLabel="确定移除"
+          cancelLabel="保留"
+          isBusy={isBusy}
+          onConfirm={() => {
+            const { id } = confirmDialog;
+            setConfirmDialog(null);
+            onRemoveUnassignedFile?.(id);
+          }}
+          onCancel={() => setConfirmDialog(null)}
+        />
+      ) : null}
+
+      {confirmDialog?.kind === 'resolve_conflict' ? (
+        <ConfirmActionModal
+          isOpen={true}
+          title={`确认 ${confirmDialog.month} 月月报文件`}
+          tone="primary"
+          paragraphs={
+            confirmDialog.decision === 'keep'
+              ? [
+                  `${confirmDialog.month} 月目前有两份不同的文件：`,
+                  `确定继续采用原来的《${confirmDialog.existingFilename}》，放弃新传的《${confirmDialog.incomingFilename}》吗？`,
+                ]
+              : [
+                  `${confirmDialog.month} 月目前有两份不同的文件：`,
+                  `确定改用新传的《${confirmDialog.incomingFilename}》，替换掉原来的《${confirmDialog.existingFilename}》吗？`,
+                ]
+          }
+          confirmLabel={confirmDialog.decision === 'keep' ? '确定保留原文件' : '确定替换为新文件'}
+          cancelLabel="返回再看看"
+          isBusy={isBusy}
+          onConfirm={() => {
+            const { conflictId, decision } = confirmDialog;
+            setConfirmDialog(null);
+            onResolveMonthConflict?.(conflictId, decision);
+          }}
+          onCancel={() => setConfirmDialog(null)}
+        />
+      ) : null}
+
+      {confirmDialog?.kind === 'go_organize' ? (
+        <ConfirmActionModal
+          isOpen={true}
+          title="核对信息并去整理工作"
+          tone="primary"
+          paragraphs={[
+            '请核对下面的姓名、部门与已传月份：',
+            '进入下一步后将不能再退回补传月报或修改姓名（如需重传只能点右上角“重新开始”）。确定现在去整理工作内容吗？',
+          ]}
+          highlightBox={{
+            tone: missingMonths.length > 0 ? 'warning' : 'normal',
+            label: missingMonths.length > 0 ? '请留意缺月提醒' : '当前已核对信息',
+            lines: [
+              `姓名：${employeeName.trim()}　　部门：${department.trim() || '未填'}`,
+              `已上传：共 ${coveredMonths.length} 个月（${coveredMonths.map((m) => `${m}月`).join('、')}），共计 ${formatCentiDays(totalBookCentiDays)} 天`,
+              ...(missingMonths.length > 0
+                ? [`注意：还有 ${missingMonths.map((m) => `${m}月`).join('、')} 未上传`]
+                : ['全年 12 个月月报已齐全']),
+            ],
+          }}
+          confirmLabel="核对无误，去整理"
+          cancelLabel="返回再检查一下"
+          isBusy={isBusy}
+          onConfirm={() => {
+            setConfirmDialog(null);
+            onGoToOrganize();
+          }}
+          onCancel={() => setConfirmDialog(null)}
+        />
+      ) : null}
+
+      {confirmDialog?.kind === 'go_preview' ? (
+        <ConfirmActionModal
+          isOpen={true}
+          title="核对信息并直接生成年度总结"
+          tone="primary"
+          paragraphs={[
+            '选择“直接生成”将不合并跨月工作，直接按每月原记录逐条生成 Word 考核表和述职 PPT。',
+            '进入预览页后不能退回修改月报或姓名。确定直接生成吗？',
+          ]}
+          highlightBox={{
+            tone: missingMonths.length > 0 ? 'warning' : 'normal',
+            label: missingMonths.length > 0 ? '请留意缺月提醒' : '当前已核对信息',
+            lines: [
+              `姓名：${employeeName.trim()}　　部门：${department.trim() || '未填'}`,
+              `已上传：共 ${coveredMonths.length} 个月（${coveredMonths.map((m) => `${m}月`).join('、')}），共计 ${formatCentiDays(totalBookCentiDays)} 天`,
+              ...(missingMonths.length > 0
+                ? [`注意：还有 ${missingMonths.map((m) => `${m}月`).join('、')} 未上传`]
+                : ['全年 12 个月月报已齐全']),
+            ],
+          }}
+          confirmLabel="确定直接生成"
+          cancelLabel="返回检查"
+          isBusy={isBusy}
+          onConfirm={() => {
+            setConfirmDialog(null);
+            onGoToPreview();
+          }}
+          onCancel={() => setConfirmDialog(null)}
+        />
+      ) : null}
     </main>
   );
 }

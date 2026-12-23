@@ -200,8 +200,10 @@ describe('B3 TDD: 可跳过的手动合并与原文顺序 (T13–T14, 回查 T05
     expect(boxes).toHaveLength(3);
     fireEvent.click(boxes[0]);
     fireEvent.click(boxes[1]);
-    const titleInput = screen.getByLabelText(/合并标题/) as HTMLInputElement;
+    const titleInput = screen.getByLabelText(/合并后标题/) as HTMLInputElement;
     expect(titleInput.value).toBe('');
+    expect(screen.queryByRole('button', { name: '撤销' })).toBeNull();
+    expect(screen.queryByLabelText(/搜索原文/)).toBeNull();
     expect(screen.getByRole('button', { name: '合并' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: /合并到/ })).toBeNull();
 
@@ -214,6 +216,8 @@ describe('B3 TDD: 可跳过的手动合并与原文顺序 (T13–T14, 回查 T05
     expect(screen.queryByRole('button', { name: '合并到政府支撑' })).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: '合并到实验室和平台运维' }));
+    expect(onMerge).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '确定归入该栏' }));
     expect(onMerge).toHaveBeenCalledTimes(1);
   });
 });

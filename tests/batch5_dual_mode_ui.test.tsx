@@ -38,7 +38,6 @@ import { QuickResultView } from '../src/ui/quick/QuickResultView';
 import { AdvancedPipelineHeader } from '../src/ui/advanced/AdvancedPipelineHeader';
 import { ProjectReconcileMatrixView } from '../src/ui/advanced/ProjectReconcileMatrixView';
 import { WordFinalizeSplitView } from '../src/ui/advanced/WordFinalizeSplitView';
-import { PptDeliverableView } from '../src/ui/advanced/PptDeliverableView';
 
 function makeMinimalReport(month: number, overrides: Partial<MonthlyReportParsed> = {}): MonthlyReportParsed {
   return {
@@ -176,7 +175,7 @@ describe('Batch 5 Dual-Mode Workbench UI Acceptance (U01–U04)', () => {
 
     // 姓名为空时两个入口禁用
     expect((screen.getByRole('button', { name: /整理工作/ }) as HTMLButtonElement).disabled).toBe(true);
-    expect((screen.getByRole('button', { name: /直接预览/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: /直接生成年度总结/ }) as HTMLButtonElement).disabled).toBe(true);
 
     // 手填姓名后可直接进入预览或可选整理
     rerender(
@@ -194,8 +193,12 @@ describe('Batch 5 Dual-Mode Workbench UI Acceptance (U01–U04)', () => {
       />,
     );
     fireEvent.click(screen.getByRole('button', { name: /整理工作/ }));
+    expect(onGoToOrganize).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '核对无误，去整理' }));
     expect(onGoToOrganize).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByRole('button', { name: /直接预览/ }));
+    fireEvent.click(screen.getByRole('button', { name: /直接生成年度总结/ }));
+    expect(onGoToPreview).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '确定直接生成' }));
     expect(onGoToPreview).toHaveBeenCalledTimes(1);
   });
 
@@ -412,11 +415,12 @@ describe('Batch 5 Dual-Mode Workbench UI Acceptance (U01–U04)', () => {
         onProceedToWord={vi.fn()}
       />,
     );
-    expect(screen.getByRole('button', { name: /下一步：预览并下载 Word/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '生成年度总结' })).toBeTruthy();
     uMatrix();
 
-    // Step 3 preview view: 32x10 / 8666 dxa 只读表 + 点击分句弹模态溯源（无常驻右栏、无 textarea）
+    // 总结预览页: 32x10 / 8666 dxa 只读表 + Tiptap 纯内联 span 分句 + 右侧类 Word 批注栏 + 悬浮导出总结按钮
     const manifest = buildManifestEntriesByMonth(bundle);
+    const onExportZip = vi.fn();
     const { container: wsContainer, unmount: uWord } = render(
       <WordFinalizeSplitView
         finalized={wb.finalizedDocument}
@@ -424,40 +428,31 @@ describe('Batch 5 Dual-Mode Workbench UI Acceptance (U01–U04)', () => {
         manifestEntriesByMonth={manifest}
         onCommitSegmentText={vi.fn()}
         onRestoreSegmentAuto={vi.fn()}
-        onBackToStep2={vi.fn()}
-        onExportDocx={vi.fn()}
-        onConfirmFinalizePpt={vi.fn()}
+        onExportSummaryZip={onExportZip}
       />,
     );
     const table = wsContainer.querySelector('table[data-grid-dxa="8666"]');
     expect(table).not.toBeNull();
     expect(table!.querySelectorAll('tbody > tr').length).toBe(32);
     expect(wsContainer.querySelector('textarea')).toBeNull();
-    const firstAnchor = wsContainer.querySelector('.itei-clause-anchor') as HTMLButtonElement;
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    const firstAnchor = wsContainer.querySelector('.itei-clause-anchor') as HTMLElement;
     expect(firstAnchor).not.toBeNull();
+    expect(firstAnchor.tagName).toBe('SPAN');
     fireEvent.click(firstAnchor);
-    expect(screen.getByRole('dialog')).toBeTruthy();
-    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    expect(screen.getByRole('region', { name: '月报 Excel 原文切片' })).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('region', { name: '月报 Excel 原文切片' })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '导出总结' }));
+    fireEvent.click(screen.getByRole('button', { name: '开始下载' }));
+    expect(onExportZip).toHaveBeenCalledTimes(1);
     uWord();
 
-    // Step 4 PPT view: 左缩略栏 + 右 16:9 画布 + 禁用过期 PPT/ZIP 导出，但独立 Word 下载始终可用
+    // 底层 PPT 编译模型依然完整可用以供「导出总结」打包双件套 ZIP
     const deck = buildSlideDeckFromDocument(wb.finalizedDocument, createDefaultPptDisplayOptions());
-    render(
-      <PptDeliverableView
-        deck={deck}
-        isStale={true}
-        staleReason="错误：定稿已更新，请重新编译 PPT。"
-        onBackToWord={vi.fn()}
-        onExportPptx={vi.fn()}
-        onExportCleanDocx={vi.fn()}
-        onExportAllZip={vi.fn()}
-      />,
-    );
-    expect(screen.getByText(/错误：/)).toBeTruthy();
-    expect((screen.getByRole('button', { name: /打包双件套|打包下载|打包全部|下载 ZIP/ }) as HTMLButtonElement).disabled).toBe(true);
-    expect((screen.getByRole('button', { name: /下载清稿 \.docx/ }) as HTMLButtonElement).disabled).toBe(false);
-    expect(screen.queryByRole('radiogroup', { name: /详略密度/ })).toBeNull();
-    expect(screen.queryByLabelText(/十六字方针/)).toBeNull();
+    expect(deck.totalSlides).toBeGreaterThan(0);
 
     expect(confirmSpy).not.toHaveBeenCalled();
     expect(alertSpy).not.toHaveBeenCalled();

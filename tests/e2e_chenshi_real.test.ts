@@ -223,7 +223,7 @@ describe('B6 End-to-End 2026 Delivery & Dual Benchmarks (T01–T14)', () => {
         onProceedToWord: vi.fn(),
       }),
     );
-    expect(screen.getByRole('button', { name: /下一步：预览并下载 Word/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '生成年度总结' })).toBeTruthy();
     unmount();
 
     render(
@@ -233,15 +233,15 @@ describe('B6 End-to-End 2026 Delivery & Dual Benchmarks (T01–T14)', () => {
         workspaceKey: 'b6-preview',
         onCommitSegmentText: vi.fn(),
         onRestoreSegmentAuto: vi.fn(),
-        onExportDocx: vi.fn(),
+        onExportSummaryZip: vi.fn(),
       }),
     );
     const btn2 = screen.getByRole('button', { name: /TRL评价细则证据核验自动化/ });
     fireEvent.click(btn2);
-    const dialog = await screen.findByRole('dialog');
-    expect(dialog.querySelector('mark')?.textContent).toContain('TRL评价细则证据核验自动化');
-    fireEvent.keyDown(dialog, { key: 'Escape' });
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    const card = await screen.findByRole('region', { name: '月报 Excel 原文切片' });
+    expect(card.querySelector('mark')?.textContent).toContain('TRL评价细则证据核验自动化');
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('region', { name: '月报 Excel 原文切片' })).toBeNull());
     cleanup();
 
     // 6. PPTX + 2-file ZIP 一致性
@@ -339,10 +339,11 @@ describe('B6 End-to-End 2026 Delivery & Dual Benchmarks (T01–T14)', () => {
     expect(dupBtns).toHaveLength(4);
     for (const [idx, expectedMonth] of [3, 4, 5, 10].entries()) {
       fireEvent.click(dupBtns[idx]);
-      const dlg = await screen.findByRole('dialog');
-      expect(within(dlg).getByText(`dup_${expectedMonth}.xlsx`)).toBeTruthy();
-      fireEvent.keyDown(dlg, { key: 'Escape' });
-      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      const card = await screen.findByRole('region', { name: '月报 Excel 原文切片' });
+      expect(card.getAttribute('data-source-filename')).toBe(`dup_${expectedMonth}.xlsx`);
+      expect(within(card).getByRole('tab', { name: `${expectedMonth}月` }).getAttribute('aria-selected')).toBe('true');
+      fireEvent.keyDown(window, { key: 'Escape' });
+      await waitFor(() => expect(screen.queryByRole('region', { name: '月报 Excel 原文切片' })).toBeNull());
     }
   });
 });

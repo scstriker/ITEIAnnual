@@ -16,10 +16,8 @@ import {
   rebindParsedReportMonth,
   type DuplicateUploadRecord,
 } from './core/ingest';
-import { manualMergeEntities } from './core/entityPartition';
+import { manualMergeEntities, splitMergedEntityToAtomic2026 } from './core/entityPartition';
 import { buildSlideDeckFromDocument } from './core/slideDeckModel';
-import { exportFinalizedDocx } from './exporters/docxExporter';
-import { exportPptxFromSlideDeck } from './exporters/pptxExporter';
 import { exportDeliverableBundleZip } from './exporters/zipExporter';
 import { computeSourceManifestHash } from './core/accountStore';
 import { sanitizeSameOriginAuthPath, type CapturedSessionFence } from './state/sessionFence';
@@ -30,8 +28,6 @@ import {
 } from './state/sessionStateMachine';
 import { FIXED_YEAR_2026, useAnnualSession } from './state/useAnnualSession';
 import {
-  DOCX_MIME,
-  PPTX_MIME,
   ZIP_MIME,
   buildAllocatedCentiDaysBySpanId,
   buildManifestEntriesByMonth,
@@ -54,7 +50,6 @@ import {
   type ManualMergeRequest,
 } from './ui/advanced/ProjectReconcileMatrixView';
 import { WordFinalizeSplitView } from './ui/advanced/WordFinalizeSplitView';
-import { PptDeliverableView } from './ui/advanced/PptDeliverableView';
 
 export { sanitizeSameOriginAuthPath };
 export interface AppProps {
@@ -129,13 +124,8 @@ export function App(props: AppProps = {}): JSX.Element {
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [isReadingUpload, setIsReadingUpload] = useState(false);
-  const [busyExport, setBusyExport] = useState<string | null>(null);
+  const [isExportingZip, setIsExportingZip] = useState(false);
   const [entityPartitionState, setEntityPartitionState] = useState<EntityPartitionState | null>(null);
-  const [undoStack, setUndoStack] = useState<EntityPartitionState[]>([]);
-  const [pendingImpactConfirm, setPendingImpactConfirm] = useState<{
-    message: string;
-    run: () => Promise<void>;
-  } | null>(null);
 
   const confirmedReportsRef = useRef<MonthlyReportParsed[]>([]);
   confirmedReportsRef.current = confirmedReports;
@@ -143,8 +133,6 @@ export function App(props: AppProps = {}): JSX.Element {
   unassignedQueueRef.current = unassignedQueue;
   const conflictQueueRef = useRef<ConflictEntry[]>([]);
   conflictQueueRef.current = conflictQueue;
-  const undoStackRef = useRef<EntityPartitionState[]>([]);
-  undoStackRef.current = undoStack;
   const manifestHashRef = useRef<string>('');
   const prevGenerationRef = useRef<number>(sessionGeneration);
   const isBusyRef = useRef<boolean>(isBusy);
@@ -169,14 +157,11 @@ export function App(props: AppProps = {}): JSX.Element {
   );
 
   const hasManualMerges = useMemo(() => {
-    if (undoStack.length > 0) return true;
     if (!entityPartitionState) return false;
     return Object.values(entityPartitionState.entitiesById).some(
       (e) => e.origin === 'manual_merge' || e.memberSpanIds.length > 1,
     );
-  }, [entityPartitionState, undoStack.length]);
-  const hasManualMergesRef = useRef<boolean>(hasManualMerges);
-  hasManualMergesRef.current = hasManualMerges;
+  }, [entityPartitionState]);
 
   // 会话代次变更（重置、登出、切换账户）时彻底清空内存业务状态与署名之外的队列
   useEffect(() => {
@@ -194,10 +179,8 @@ export function App(props: AppProps = {}): JSX.Element {
       setUploadError(null);
       setActionError(null);
       setIsReadingUpload(false);
-      setBusyExport(null);
+      setIsExportingZip(false);
       setEntityPartitionState(null);
-      setUndoStack([]);
-      setPendingImpactConfirm(null);
       manifestHashRef.current = '';
     }
   }, [sessionGeneration]);
@@ -263,25 +246,6 @@ export function App(props: AppProps = {}): JSX.Element {
     }
   }, [accountScope, activeBundle, documentRevision, effectiveMeta, entityPartitionState, sessionGeneration]);
 
-  const pptCompileState = useMemo((): { deck: ReturnType<typeof buildSlideDeckFromDocument> | null; error: string | null } => {
-    if (!workbench || step !== 'ppt') return { deck: null, error: null };
-    try {
-      const deck = buildSlideDeckFromDocument(workbench.finalizedDocument, {
-        pptDensity: 'comprehensive',
-        nextYearMotto: workbench.finalizedDocument.nextYearMotto ?? '',
-        optionsRevision: 0,
-      });
-      return { deck, error: null };
-    } catch (err) {
-      return {
-        deck: null,
-        error: ensureErrorText(err instanceof Error ? err.message : String(err)),
-      };
-    }
-  }, [step, workbench]);
-  const slideDeck = pptCompileState.deck;
-  const pptCompileError = pptCompileState.error;
-
   const manifestEntriesByMonth = useMemo(
     () => buildManifestEntriesByMonth(activeBundle, null),
     [activeBundle],
@@ -294,7 +258,6 @@ export function App(props: AppProps = {}): JSX.Element {
     () => getBookTotalCentiDays(activeBundle),
     [activeBundle],
   );
-  const mergeCandidates = workbench?.disambiguation.mergeCandidates ?? [];
 
   /**
    * 仅当已确认月报清单哈希实际变化时才清空手动合并、撤销历史并递增版本作废旧导出（T05）
@@ -333,8 +296,6 @@ export function App(props: AppProps = {}): JSX.Element {
       if (changed) {
         manifestHashRef.current = nextHash;
         setEntityPartitionState(null);
-        undoStackRef.current = [];
-        setUndoStack([]);
         bumpDocumentRevision();
       }
       return true;
@@ -521,51 +482,23 @@ export function App(props: AppProps = {}): JSX.Element {
         }
 
         if (newConfirmedList.length > 0) {
-          const nextReportsToCommit = Array.from(nextConfirmedMap.values());
-          if (hasManualMergesRef.current) {
-            const monthsText = newConfirmedList.map((r) => `${r.month} 月`).join('、');
-            setPendingImpactConfirm({
-              message: `新增 ${monthsText} 月报将清除当前手动合并与撤销记录（其余月份和署名保留）。确定继续吗？`,
-              run: async () => {
-                await runSerialOp(async (confirmCtx) => {
-                  if (!confirmCtx.isStillValid()) return;
-                  commitConfirmedReports(nextReportsToCommit);
-                });
-              },
-            });
-          } else {
-            commitConfirmedReports(nextReportsToCommit);
-          }
+          commitConfirmedReports(Array.from(nextConfirmedMap.values()));
         }
       });
     },
-    [commitConfirmedReports, runSerialOp],
+    [commitConfirmedReports, runSerialOp, updateConflictQueue, updateUnassignedQueue],
   );
 
-  const executeRemoveMonth = useCallback(
-    async (month: number) => {
-      await runSerialOp(async (ctx) => {
+  const handleRemoveMonth = useCallback(
+    (month: number) => {
+      if (isBusyRef.current) return;
+      void runSerialOp(async (ctx) => {
         if (!ctx.isStillValid()) return;
         const next = confirmedReportsRef.current.filter((r) => r.month !== month);
         commitConfirmedReports(next);
       });
     },
     [commitConfirmedReports, runSerialOp],
-  );
-
-  const handleRemoveMonth = useCallback(
-    (month: number) => {
-      if (isBusyRef.current) return;
-      if (hasManualMergesRef.current) {
-        setPendingImpactConfirm({
-          message: `移除 ${month} 月月报将清除当前手动合并与撤销记录（其余月份和署名保留）。确定继续吗？`,
-          run: () => executeRemoveMonth(month),
-        });
-        return;
-      }
-      void executeRemoveMonth(month);
-    },
-    [executeRemoveMonth],
   );
 
   const executeAssignUnassigned = useCallback(
@@ -641,25 +574,6 @@ export function App(props: AppProps = {}): JSX.Element {
           return;
         }
 
-        if (hasManualMergesRef.current) {
-          setPendingImpactConfirm({
-            message: `将“${rebound.filename}”指派至 ${targetMonth} 月将清除当前手动合并与撤销记录（其余月份和署名保留）。确定继续吗？`,
-            run: async () => {
-              await runSerialOp(async (confirmCtx) => {
-                if (!confirmCtx.isStillValid()) return;
-                const ok = commitConfirmedReports([
-                  ...confirmedReportsRef.current.filter((r) => r.month !== targetMonth),
-                  rebound,
-                ]);
-                if (ok) {
-                  updateUnassignedQueue((p) => p.filter((u) => u.item.id !== id));
-                }
-              });
-            },
-          });
-          return;
-        }
-
         const ok = commitConfirmedReports([
           ...confirmedReportsRef.current.filter((r) => r.month !== targetMonth),
           rebound,
@@ -692,29 +606,18 @@ export function App(props: AppProps = {}): JSX.Element {
         });
         return;
       }
-      const doReplace = async () => {
-        await runSerialOp(async (ctx) => {
-          if (!ctx.isStillValid()) return;
-          const found = conflictQueueRef.current.find((c) => c.item.id === conflictId);
-          if (!found) return;
-          const ok = commitConfirmedReports([
-            ...confirmedReportsRef.current.filter((r) => r.month !== found.item.month),
-            found.incomingReport,
-          ]);
-          if (ok) {
-            updateConflictQueue((p) => p.filter((c) => c.item.id !== conflictId));
-          }
-        });
-      };
-      if (hasManualMergesRef.current) {
+      void runSerialOp(async (ctx) => {
+        if (!ctx.isStillValid()) return;
         const found = conflictQueueRef.current.find((c) => c.item.id === conflictId);
-        setPendingImpactConfirm({
-          message: `替换 ${found?.item.month ?? ''} 月月报将清除当前手动合并与撤销记录（其余月份和署名保留）。确定继续吗？`,
-          run: doReplace,
-        });
-        return;
-      }
-      void doReplace();
+        if (!found) return;
+        const ok = commitConfirmedReports([
+          ...confirmedReportsRef.current.filter((r) => r.month !== found.item.month),
+          found.incomingReport,
+        ]);
+        if (ok) {
+          updateConflictQueue((p) => p.filter((c) => c.item.id !== conflictId));
+        }
+      });
     },
     [commitConfirmedReports, runSerialOp, updateConflictQueue],
   );
@@ -757,12 +660,6 @@ export function App(props: AppProps = {}): JSX.Element {
     (nextPartition: EntityPartitionState) => {
       void runSerialOp(async (ctx) => {
         if (!ctx.isStillValid()) return;
-        const current = entityPartitionRef.current;
-        if (current) {
-          const nextStack = [...undoStackRef.current.slice(-29), structuredClone(current)];
-          undoStackRef.current = nextStack;
-          setUndoStack(nextStack);
-        }
         entityPartitionRef.current = nextPartition;
         setEntityPartitionState(nextPartition);
         bumpDocumentRevision();
@@ -771,84 +668,46 @@ export function App(props: AppProps = {}): JSX.Element {
     [bumpDocumentRevision, runSerialOp],
   );
 
-  const handleUndo = useCallback(() => {
-    void runSerialOp(async (ctx) => {
-      if (!ctx.isStillValid()) return;
-      const stack = undoStackRef.current;
-      if (stack.length === 0) return;
-      const restored = stack[stack.length - 1];
-      const nextStack = stack.slice(0, -1);
-      undoStackRef.current = nextStack;
-      setUndoStack(nextStack);
-      entityPartitionRef.current = restored;
-      setEntityPartitionState(restored);
-      bumpDocumentRevision();
-    });
-  }, [bumpDocumentRevision, runSerialOp]);
-
-  const runExport = useCallback(
-    async (kind: 'docx' | 'pptx' | 'zip') => {
-      if (!workbench) return;
-      if (!canExportInWorkflow2026(step, confirmedReportsRef.current.length, employeeName)) {
-        setActionError('错误：请先在首屏填写姓名并上传至少 1 份有效 2026 年月报后再导出。');
-        return;
-      }
-      await runSerialOp(async (ctx) => {
-        const exportFence = captureFence({ requireDocumentRevision: true });
-        setBusyExport(kind === 'docx' ? 'docx-clean' : kind);
-        setActionError(null);
-        try {
-          const names = buildSafeExportFilenames(workbench.finalizedDocument);
-          if (kind === 'docx') {
-            const bytes = await exportFinalizedDocx(workbench.finalizedDocument);
-            const check = session.verifyExportBeforeDownload(exportFence, 'docx', ctx.generation);
-            if (!check.ok) {
-              if (ctx.isStillValid()) setActionError(ensureErrorText(check.error));
-              return;
-            }
-            triggerBrowserDownload(bytes, names.docx, DOCX_MIME);
-          } else {
-            const deck = buildSlideDeckFromDocument(workbench.finalizedDocument, {
-              pptDensity: 'comprehensive',
-              nextYearMotto: workbench.finalizedDocument.nextYearMotto ?? '',
-              optionsRevision: 0,
-            });
-            if (kind === 'pptx') {
-              const bytes = await exportPptxFromSlideDeck(deck);
-              const check = session.verifyExportBeforeDownload(exportFence, 'pptx', ctx.generation);
-              if (!check.ok) {
-                if (ctx.isStillValid()) setActionError(ensureErrorText(check.error));
-                return;
-              }
-              triggerBrowserDownload(bytes, names.pptx, PPTX_MIME);
-            } else {
-              const zip = await exportDeliverableBundleZip({
-                finalized: workbench.finalizedDocument,
-                slideDeck: deck,
-                docxFilename: names.docx,
-                pptxFilename: names.pptx,
-              });
-              const check = session.verifyExportBeforeDownload(exportFence, 'zip', ctx.generation);
-              if (!check.ok) {
-                if (ctx.isStillValid()) setActionError(ensureErrorText(check.error));
-                return;
-              }
-              triggerBrowserDownload(zip.zipBytes, names.zip, ZIP_MIME);
-            }
-          }
-        } catch (err) {
-          if (ctx.isStillValid()) {
-            setActionError(ensureErrorText(err instanceof Error ? err.message : String(err)));
-          }
-        } finally {
-          if (ctx.isStillValid()) {
-            setBusyExport(null);
-          }
+  const handleExportSummaryZip = useCallback(async () => {
+    if (!workbench) return;
+    if (!canExportInWorkflow2026(step, confirmedReportsRef.current.length, employeeName)) {
+      setActionError('错误：请先在首屏填写姓名并上传至少 1 份有效 2026 年月报后再导出。');
+      return;
+    }
+    await runSerialOp(async (ctx) => {
+      const exportFence = captureFence({ requireDocumentRevision: true });
+      setIsExportingZip(true);
+      setActionError(null);
+      try {
+        const names = buildSafeExportFilenames(workbench.finalizedDocument);
+        const deck = buildSlideDeckFromDocument(workbench.finalizedDocument, {
+          pptDensity: 'comprehensive',
+          nextYearMotto: workbench.finalizedDocument.nextYearMotto ?? '',
+          optionsRevision: 0,
+        });
+        const zip = await exportDeliverableBundleZip({
+          finalized: workbench.finalizedDocument,
+          slideDeck: deck,
+          docxFilename: names.docx,
+          pptxFilename: names.pptx,
+        });
+        const check = session.verifyExportBeforeDownload(exportFence, 'zip', ctx.generation);
+        if (!check.ok) {
+          if (ctx.isStillValid()) setActionError(ensureErrorText(check.error));
+          return;
         }
-      });
-    },
-    [captureFence, employeeName, runSerialOp, session, step, workbench],
-  );
+        triggerBrowserDownload(zip.zipBytes, names.zip, ZIP_MIME);
+      } catch (err) {
+        if (ctx.isStillValid()) {
+          setActionError(ensureErrorText(err instanceof Error ? err.message : String(err)));
+        }
+      } finally {
+        if (ctx.isStillValid()) {
+          setIsExportingZip(false);
+        }
+      }
+    });
+  }, [captureFence, employeeName, runSerialOp, session, step, workbench]);
 
   // 未登录鉴权门禁
   if (session.authStatus !== 'authenticated') {
@@ -931,10 +790,10 @@ export function App(props: AppProps = {}): JSX.Element {
   }
 
   const summaryLine =
-    confirmedReports.length > 0 && activeBundle
+    step !== 'upload' && confirmedReports.length > 0 && activeBundle
       ? formatSessionSummaryLine(
           FIXED_YEAR_2026,
-          employeeName.trim(),
+          employeeName,
           activeBundle.coveredMonths.length,
           bookTotalCentiDays,
         )
@@ -959,32 +818,6 @@ export function App(props: AppProps = {}): JSX.Element {
         isBusy={isBusy}
         onResetSession={() => session.resetInMemorySession()}
       />
-
-      {pendingImpactConfirm ? (
-        <div className="itei-header-banner-bar is-warning" role="alertdialog" aria-label="月报变更影响确认">
-          <span>{pendingImpactConfirm.message}</span>
-          <div className="itei-header-banner-actions">
-            <button
-              type="button"
-              className="itei-btn-primary itei-btn-sm"
-              onClick={() => {
-                const run = pendingImpactConfirm.run;
-                setPendingImpactConfirm(null);
-                void run();
-              }}
-            >
-              确认继续
-            </button>
-            <button
-              type="button"
-              className="itei-btn-secondary itei-btn-sm"
-              onClick={() => setPendingImpactConfirm(null)}
-            >
-              取消
-            </button>
-          </div>
-        </div>
-      ) : null}
 
       {actionError ? (
         <div className="itei-header-banner-bar is-error" role="alert">
@@ -1021,7 +854,6 @@ export function App(props: AppProps = {}): JSX.Element {
             monthConflicts={conflictQueue.map((c) => c.item)}
             uploadError={uploadError}
             hasPendingSourceOps={isBusy}
-            hasManualMerges={hasManualMerges}
             onCaptureUploadFence={() => captureFence()}
             onReadingStateChange={setIsReadingUpload}
             onUploadFiles={(files, fence) => void handleUploadFiles(files, fence)}
@@ -1039,32 +871,6 @@ export function App(props: AppProps = {}): JSX.Element {
           />
         ) : step === 'organize' && workbench ? (
           <div className="itei-adv-flow-wrap">
-            <div className="itei-flow-subbar">
-              <button
-                type="button"
-                className="itei-q-btn itei-q-btn-sm"
-                disabled={isBusy}
-                onClick={() => navigateStep('upload')}
-              >
-                返回上传月报
-              </button>
-              <button
-                type="button"
-                className="itei-q-btn itei-q-btn-sm"
-                disabled={undoStack.length === 0 || isBusy}
-                onClick={handleUndo}
-              >
-                撤销
-              </button>
-              <button
-                type="button"
-                className="itei-q-btn itei-q-btn-sm itei-q-btn-primary"
-                disabled={isBusy}
-                onClick={() => navigateStep('preview')}
-              >
-                跳过并预览下载
-              </button>
-            </div>
             <ProjectReconcileMatrixView
               ledger={workbench.ledger}
               partitionState={workbench.entityPartition}
@@ -1084,45 +890,25 @@ export function App(props: AppProps = {}): JSX.Element {
                 if (r.error) setActionError(ensureErrorText(r.error));
                 return false;
               }}
+              onUnmergeEntity={(entityId: string) => {
+                if (!activeBundle || isBusyRef.current) return;
+                const r = splitMergedEntityToAtomic2026(
+                  workbench.entityPartition,
+                  entityId,
+                  activeBundle,
+                );
+                if (r.ok) {
+                  setActionError(null);
+                  applyPartitionUpdate(r.partition);
+                  return;
+                }
+                if (r.error) setActionError(ensureErrorText(r.error));
+              }}
               onProceedToWord={() => navigateStep('preview')}
             />
           </div>
         ) : step === 'preview' && workbench ? (
           <div className="itei-adv-flow-wrap">
-            <div className="itei-flow-subbar">
-              <button
-                type="button"
-                className="itei-q-btn itei-q-btn-sm"
-                disabled={isBusy}
-                onClick={() => navigateStep('upload')}
-              >
-                返回上传月报
-              </button>
-              <button
-                type="button"
-                className="itei-q-btn itei-q-btn-sm"
-                disabled={isBusy}
-                onClick={() => navigateStep('organize')}
-              >
-                整理工作
-              </button>
-              <button
-                type="button"
-                className="itei-q-btn itei-q-btn-sm"
-                disabled={isBusy}
-                onClick={() => navigateStep('ppt')}
-              >
-                预览 PPT
-              </button>
-              <button
-                type="button"
-                className="itei-q-btn itei-q-btn-sm itei-q-btn-primary"
-                disabled={isBusy || busyExport !== null}
-                onClick={() => void runExport('docx')}
-              >
-                {busyExport === 'docx-clean' ? '正在生成 Word...' : '下载 Word (.docx)'}
-              </button>
-            </div>
             <WordFinalizeSplitView
               finalized={workbench.finalizedDocument}
               sourceSpanIndex={activeBundle?.sourceSpanIndex ?? null}
@@ -1130,53 +916,19 @@ export function App(props: AppProps = {}): JSX.Element {
               allocatedCentiDaysBySpanId={allocatedBySpanId}
               orphanedDraftsBySegmentId={workbench.orphanedBySegmentId}
               workspaceKey={`${accountScope ?? ''}:year:2026:e${sessionGeneration}`}
-              canUndo={undoStack.length > 0}
-              canRedo={false}
               onCommitSegmentText={() => {}}
               onRestoreSegmentAuto={() => {}}
               onApplyOrphanDraft={(_segId: string, _draft: OrphanedDraftReference) => {}}
-              onUndo={handleUndo}
-              onBackToStep2={() => navigateStep('organize')}
-              onExportDocx={() => void runExport('docx')}
-              onConfirmFinalizePpt={() => navigateStep('ppt')}
-              isBusy={isBusy || busyExport !== null}
+              onExportSummaryZip={() => void handleExportSummaryZip()}
+              isExporting={isExportingZip}
+              isBusy={isBusy || isExportingZip}
               errorMessage={actionError}
-            />
-          </div>
-        ) : step === 'ppt' && workbench ? (
-          <div className="itei-adv-flow-wrap">
-            <div className="itei-flow-subbar">
-              <button
-                type="button"
-                className="itei-q-btn itei-q-btn-sm"
-                disabled={isBusy}
-                onClick={() => navigateStep('upload')}
-              >
-                返回上传月报
-              </button>
-            </div>
-            <PptDeliverableView
-              deck={slideDeck}
-              isCompiling={false}
-              busyExport={busyExport}
-              errorMessage={actionError ?? pptCompileError}
-              onBackToWord={() => navigateStep('preview')}
-              onExportPptx={() => void runExport('pptx')}
-              onExportCleanDocx={() => void runExport('docx')}
-              onExportAllZip={() => void runExport('zip')}
             />
           </div>
         ) : (
           <section className="itei-recovery-panel" role="alert">
             <h2>当前未上传有效月报</h2>
-            <p>请返回上传页添加至少 1 份 2026 年月报文件。</p>
-            <button
-              type="button"
-              className="itei-btn-primary itei-btn-sm"
-              onClick={() => navigateStep('upload')}
-            >
-              返回上传月报
-            </button>
+            <p>请点击顶栏“重新开始”后上传至少 1 份 2026 年月报文件。</p>
           </section>
         )}
       </main>

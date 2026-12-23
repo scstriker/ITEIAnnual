@@ -11,7 +11,7 @@ import { buildSlideDeckFromDocument } from '../src/core/slideDeckModel';
 import { exportFinalizedDocx } from '../src/exporters/docxExporter';
 import { exportPptxFromSlideDeck } from '../src/exporters/pptxExporter';
 import { exportDeliverableBundleZip } from '../src/exporters/zipExporter';
-import { PptDeliverableView } from '../src/ui/advanced/PptDeliverableView';
+import { WordFinalizeSplitView } from '../src/ui/advanced/WordFinalizeSplitView';
 
 async function buildMonthlyXlsx(params: {
   month: number;
@@ -139,23 +139,6 @@ describe('B5 TDD: 完整 PPT 分页、去简报/去空页、2列表格与 ZIP �
     const zip = await JSZip.loadAsync(pptxBytes);
     const coreXml = await zip.file('docProps/core.xml')!.async('string');
     expect(coreXml).not.toContain('ITEIAnnual');
-
-    // UI 移除详略密度切换与末页方针下拉框
-    render(
-      <PptDeliverableView
-        deck={deck}
-        isCompiling={false}
-        busyExport={null}
-        errorMessage={null}
-        onBackToWord={vi.fn()}
-        onExportPptx={vi.fn()}
-        onExportCleanDocx={vi.fn()}
-        onExportAllZip={vi.fn()}
-      />,
-    );
-    expect(screen.queryByRole('radiogroup', { name: /详略密度/ })).toBeNull();
-    expect(screen.queryByText('简报版')).toBeNull();
-    expect(screen.queryByLabelText(/十六字方针/)).toBeNull();
   });
 
   it('T11 续页完整性: 超长文本自动跨页（续），重复表头，首尾文字 100% 可还原', async () => {
@@ -244,26 +227,40 @@ describe('B5 TDD: 完整 PPT 分页、去简报/去空页、2列表格与 ZIP �
     expect(isolatedDocx.length).toBeGreaterThan(0);
   });
 
-  it('T12-Isolation: PPT 编译异常时页面显示错误且「下载清稿 .docx」仍可点击，独立 Word 导出不依赖 PPT', async () => {
-    const onExportWord = vi.fn();
+  it('T12-FAB: 总结预览页仅提供悬浮「导出总结」按钮并移除杂乱顶栏与单文件下载入口', async () => {
+    const f1 = await buildMonthlyXlsx({
+      month: 1,
+      rows: { 1: { text: '(1) 悬浮打包按钮测试', days: 2 } },
+    });
+    const bundle = await ingestMonthlyFiles([f1], 2026);
+    const wb = computePartitionWorkbenchBundle({
+      accountScope: 'local',
+      yearKey: 'year:2026',
+      year: 2026,
+      sessionEpoch: 0,
+      bundle,
+      meta: { year: 2026, employeeName: '悬浮测试', department: '', jobTitle: '' },
+    });
+    const onExportZip = vi.fn();
     render(
-      <PptDeliverableView
-        deck={null}
-        isCompiling={false}
-        busyExport={null}
-        errorMessage="错误：模拟 PPT 编译失败"
-        onBackToWord={vi.fn()}
-        onExportPptx={vi.fn()}
-        onExportCleanDocx={onExportWord}
-        onExportAllZip={vi.fn()}
+      <WordFinalizeSplitView
+        finalized={wb.finalizedDocument}
+        sourceSpanIndex={bundle.sourceSpanIndex ?? null}
+        onCommitSegmentText={vi.fn()}
+        onRestoreSegmentAuto={vi.fn()}
+        onExportSummaryZip={onExportZip}
+        errorMessage="错误：模拟打包异常"
       />,
     );
-    expect(screen.getByRole('alert').textContent).toContain('模拟 PPT 编译失败');
-    expect((screen.getByRole('button', { name: /下载 \.pptx/ }) as HTMLButtonElement).disabled).toBe(true);
-    expect((screen.getByRole('button', { name: /打包双件套/ }) as HTMLButtonElement).disabled).toBe(true);
-    const wordBtn = screen.getByRole('button', { name: /下载清稿 \.docx/ }) as HTMLButtonElement;
-    expect(wordBtn.disabled).toBe(false);
-    wordBtn.click();
-    expect(onExportWord).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('alert').textContent).toContain('模拟打包异常');
+    expect(screen.queryByText(/Word 只读预览/)).toBeNull();
+    expect(screen.queryByText(/核定总计/)).toBeNull();
+    const fab = screen.getByRole('button', { name: '导出总结' }) as HTMLButtonElement;
+    expect(fab.disabled).toBe(false);
+    fab.click();
+    expect(onExportZip).not.toHaveBeenCalled();
+    const confirmBtn = await screen.findByRole('button', { name: '开始下载' });
+    confirmBtn.click();
+    expect(onExportZip).toHaveBeenCalledTimes(1);
   });
 });

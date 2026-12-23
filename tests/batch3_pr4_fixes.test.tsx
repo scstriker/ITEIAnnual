@@ -223,10 +223,14 @@ describe('Batch 3 PR #4 Workbench Interaction & Boundary Fixes (P2-1, P2-2, P2-4
     fireEvent.change(screen.getByLabelText('姓名'), { target: { value: '赵导出' } });
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /直接预览/ }));
+      fireEvent.click(screen.getByRole('button', { name: /直接生成年度总结/ }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '确定直接生成' }));
     });
     await waitFor(() => expect(container.querySelector('table[data-grid-dxa="8666"]')).not.toBeNull());
-    fireEvent.click(screen.getAllByRole('button', { name: /下载 Word/ })[0]);
+    fireEvent.click(screen.getByRole('button', { name: /导出总结/ }));
+    fireEvent.click(screen.getByRole('button', { name: '开始下载' }));
 
     await waitFor(() => expect(exportedBytes).not.toBeNull());
     const zip = await JSZip.loadAsync(exportedBytes!);

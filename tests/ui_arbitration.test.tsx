@@ -245,9 +245,9 @@ describe('AppHeader (2026 B1 Global Shell: Identity, Fixed 2026 & Inline Reset)'
     expect(screen.queryByLabelText('切换汇总年度')).toBeNull();
     expect(screen.queryByRole('status')).toBeNull();
 
-    // Inline 重新开始 confirmation (zero native confirm)
+    // Modal 重新开始 confirmation (zero native confirm)
     fireEvent.click(screen.getByRole('button', { name: '重新开始' }));
-    expect(screen.getByRole('region', { name: '重新开始确认' })).toBeTruthy();
+    expect(screen.getByRole('dialog', { name: '确认重新开始' })).toBeTruthy();
     expect(onReset).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole('button', { name: '确认清空' }));
@@ -315,6 +315,9 @@ describe('AppHeader (2026 B1 Global Shell: Identity, Fixed 2026 & Inline Reset)'
     expect(logoutBtn.disabled).toBe(false);
 
     fireEvent.click(logoutBtn);
+    expect(screen.getByRole('dialog', { name: '确认退出登录' })).toBeTruthy();
+    expect(onLogout).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '确定退出' }));
     expect(onLogout).toHaveBeenCalledTimes(1);
 
     rerender(
@@ -774,7 +777,6 @@ describe('CSP & ITEI Design System Source Audit (NFR-002 & NFR-003)', () => {
     'src/ui/advanced/ProjectReconcileMatrixView.tsx',
     'src/ui/advanced/WordFinalizeSplitView.tsx',
     'src/ui/advanced/MonthlyXlsxSliceInspector.tsx',
-    'src/ui/advanced/PptDeliverableView.tsx',
     'src/ui/SlideDeckCanvas.tsx',
     'src/ui/labels.ts',
     'src/styles/quickMode.css',

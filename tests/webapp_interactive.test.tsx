@@ -362,6 +362,7 @@ describe('Interactive Dual-Mode Workbench Flows (§7.2 Migrated Regressions)', (
     const beforeVisibility = healthCalls;
 
     fireEvent.click(screen.getByRole('button', { name: '退出登录' }));
+    fireEvent.click(screen.getByRole('button', { name: '确定退出' }));
     await waitFor(() => expect(navSpy).toHaveBeenCalledWith('/logout'));
     expect(fetchMock.mock.calls.some((c) => String(c[0]).includes('/api/annual/logout'))).toBe(true);
     expect(idb.deleteCalls.length).toBe(0);
@@ -411,19 +412,24 @@ describe('Interactive Dual-Mode Workbench Flows (§7.2 Migrated Regressions)', (
     await waitFor(() => expect(screen.getByText(/已自动去重/)).toBeTruthy());
     expect(screen.getByText(/非 2026 年已隔离/)).toBeTruthy();
 
-    // 同月异哈希内联冲突确认 -> 替换为新文件 (15 天)
+    // 同月异哈希内联冲突确认 -> 防呆弹窗确认 -> 替换为新文件 (15 天)
     fireEvent.change(batchInput, { target: { files: [fileJanConflict] } });
     await waitFor(() => expect(screen.getByRole('button', { name: /替换为新文件/ })).toBeTruthy());
     fireEvent.click(screen.getByRole('button', { name: /替换为新文件/ }));
+    fireEvent.click(screen.getByRole('button', { name: '确定替换为新文件' }));
     await waitFor(() => expect(screen.getAllByText(/15 天/).length).toBeGreaterThan(0));
 
-    // 手填姓名后进入预览 -> 导出可见 -> 返回上传页 -> 重新开始清空
+    // 手填姓名后进入预览 -> 防呆弹窗确认 -> 导出可见 -> 重新开始清空
     fireEvent.change(screen.getByLabelText('姓名'), { target: { value: '张手填' } });
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /直接预览/ }));
+      fireEvent.click(screen.getByRole('button', { name: /直接生成年度总结/ }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '确定直接生成' }));
     });
     await waitFor(() => expect(container.querySelector('table[data-grid-dxa="8666"]')).not.toBeNull());
-    expect(screen.getAllByRole('button', { name: /下载 Word/ }).length).toBeGreaterThan(0);
+    expect(screen.getByRole('button', { name: /导出总结/ })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /返回上传|预览 PPT|下载 Word/ })).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: '重新开始' }));
     fireEvent.click(screen.getByRole('button', { name: '确认清空' }));

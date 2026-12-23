@@ -1,10 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   IconAlertTriangle,
-  IconArrowLeft,
   IconCheck,
-  IconFileWord,
-  IconPresentation,
+  IconLoader2,
+  IconPackageExport,
 } from '@tabler/icons-react';
 import {
   ITEI_CATEGORIES,
@@ -18,7 +17,8 @@ import {
   type SourceSpanIndex,
 } from '../../core/contract';
 import { formatCentiDays } from '../../core/workdays';
-import { MonthlyXlsxSliceModal } from './MonthlyXlsxSliceInspector';
+import { ConfirmActionModal } from '../ConfirmActionModal';
+import { MonthlyXlsxSliceInspector } from './MonthlyXlsxSliceInspector';
 import '../../styles/wordSplitInspector.css';
 
 export type WordCoverEditableField = 'employeeName' | 'department' | 'jobTitle';
@@ -41,22 +41,21 @@ export type WordExternalGuardAction =
 export interface WordFinalizeSplitViewProps {
   /** 只读定稿快照（来源于 pipeline.buildFinalizedDocument） */
   finalized: FinalizedDocument;
-  /** 来源索引（供模态溯源弹窗展示真实 Excel 切片） */
+  /** 来源索引（供右侧类 Word 批注栏展示真实 Excel 切片） */
   sourceSpanIndex?: SourceSpanIndex | null;
   /** 按月份（1..12）索引的锁定月报元数据与原格原文 */
   manifestEntriesByMonth?: Partial<Record<number, SourceMonthManifestEntry>>;
   /** 按 spanId 索引的核定分摊工时（CentiDays） */
   allocatedCentiDaysBySpanId?: Record<SourceSpanId, CentiDays>;
-  /** 历史兼容参数（只读预览模式不再展示手改草稿卡） */
+  /** 历史兼容参数 */
   orphanedDraftsBySegmentId?: Record<string, OrphanedDraftReference[]>;
   /** 原表不可用时的提示 */
   sourceUnavailableMessage?: string | null;
-  /** 工作区隔离键（如 accountScope + yearKey + sessionEpoch），变化时关闭弹窗 */
+  /** 工作区隔离键（如 accountScope + yearKey + sessionEpoch），变化时重置选中态 */
   workspaceKey?: string;
   /** 历史兼容参数 */
   canUndo?: boolean;
   canRedo?: boolean;
-  /** 历史兼容回调（只读预览模式不提供网页正文编辑） */
   onCommitSegmentText: (segmentId: string, nextText: string) => void;
   onRestoreSegmentAuto: (segmentId: string) => void;
   onApplyOrphanDraft?: (segmentId: string, draft: OrphanedDraftReference) => void;
@@ -64,19 +63,20 @@ export interface WordFinalizeSplitViewProps {
   onUpdateDocField?: (field: WordEditableDocField, value: string) => void;
   onUndo?: () => void;
   onRedo?: () => void;
-  /** 返回第 ② 步 */
   onBackToStep2?: () => void;
-  /** 独立导出 Word (.docx) */
   onExportDocx?: () => void;
-  /** 前往完整 PPT 预览与导出 */
   onConfirmFinalizePpt?: () => void;
+  /** 浮动大按钮：一键导出包含 Word (.docx) 与述职 PPT (.pptx) 的 ZIP 压缩包 */
+  onExportSummaryZip?: () => void;
+  /** 是否正在打包导出 */
+  isExporting?: boolean;
   /** 忙碌状态 */
   isBusy?: boolean;
   /** 外部错误消息（自动确保以“错误：”开头） */
   errorMessage?: string | null;
   /** 外部状态提示 */
   statusMessage?: string | null;
-  /** 外部动作直通钩子（无未确认草稿拦截） */
+  /** 外部动作直通钩子 */
   externalGuardRef?: React.MutableRefObject<((action: WordExternalGuardAction) => void) | null>;
 }
 
@@ -86,7 +86,7 @@ const COVER_FIELD_LABELS: Record<WordCoverEditableField, string> = {
   jobTitle: '技术职务',
 };
 
-interface ModalTraceTarget {
+interface ActiveTraceTarget {
   segment: FinalizedSegmentSnapshot;
   clause: ClauseProvenance | null;
 }
@@ -145,6 +145,8 @@ export function WordFinalizeSplitView(props: WordFinalizeSplitViewProps): JSX.El
     onBackToStep2,
     onExportDocx,
     onConfirmFinalizePpt,
+    onExportSummaryZip,
+    isExporting = false,
     isBusy = false,
     errorMessage = null,
     statusMessage = null,
@@ -153,14 +155,15 @@ export function WordFinalizeSplitView(props: WordFinalizeSplitViewProps): JSX.El
   const derivedWorkspaceKey =
     workspaceKey ?? `${finalized.accountScope}::${finalized.yearKey}::${finalized.sessionEpoch}`;
 
-  const [modalTarget, setModalTarget] = useState<ModalTraceTarget | null>(null);
-  const lastTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const [activeTarget, setActiveTarget] = useState<ActiveTraceTarget | null>(null);
+  const [confirmingExport, setConfirmingExport] = useState(false);
+  const lastTriggerRef = useRef<HTMLElement | null>(null);
   const prevWorkspaceKeyRef = useRef<string>(derivedWorkspaceKey);
 
   useEffect(() => {
     if (prevWorkspaceKeyRef.current !== derivedWorkspaceKey) {
       prevWorkspaceKeyRef.current = derivedWorkspaceKey;
-      setModalTarget(null);
+      setActiveTarget(null);
       lastTriggerRef.current = null;
     }
   }, [derivedWorkspaceKey]);
@@ -182,29 +185,43 @@ export function WordFinalizeSplitView(props: WordFinalizeSplitViewProps): JSX.El
     };
   }, [props.externalGuardRef, onBackToStep2, onExportDocx, onConfirmFinalizePpt]);
 
-  const openClauseModal = useCallback(
+  const selectClause = useCallback(
     (
       segment: FinalizedSegmentSnapshot,
       clause: ClauseProvenance | null,
-      triggerEl: HTMLButtonElement,
+      triggerEl: HTMLElement,
     ): void => {
       lastTriggerRef.current = triggerEl;
-      setModalTarget({ segment, clause });
+      setActiveTarget({ segment, clause });
     },
     [],
   );
 
-  const closeClauseModal = useCallback((): void => {
-    setModalTarget(null);
-    const trigger = lastTriggerRef.current;
-    if (trigger) {
-      queueMicrotask(() => {
-        if (document.body.contains(trigger)) {
-          trigger.focus();
-        }
-      });
+  const clearClauseSelection = useCallback((restoreFocus = false): void => {
+    setActiveTarget(null);
+    if (restoreFocus) {
+      const trigger = lastTriggerRef.current;
+      if (trigger) {
+        queueMicrotask(() => {
+          if (document.body.contains(trigger)) {
+            trigger.focus();
+          }
+        });
+      }
     }
   }, []);
+
+  useEffect(() => {
+    if (!activeTarget) return;
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        clearClauseSelection(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeTarget, clearClauseSelection]);
 
   const renderCoverRow = (field: WordCoverEditableField, value: string): JSX.Element => {
     const label = COVER_FIELD_LABELS[field];
@@ -228,6 +245,40 @@ export function WordFinalizeSplitView(props: WordFinalizeSplitViewProps): JSX.El
           </p>
         ))}
       </div>
+    );
+  };
+
+  const renderInlineClauseSpan = (params: {
+    key: string;
+    clauseId?: string;
+    text: string;
+    isActive: boolean;
+    segment: FinalizedSegmentSnapshot;
+    clause: ClauseProvenance | null;
+  }): JSX.Element => {
+    const { key, clauseId, text, isActive, segment, clause } = params;
+    return (
+      <span
+        key={key}
+        role="button"
+        tabIndex={0}
+        aria-pressed={isActive}
+        data-clause-id={clauseId}
+        className={`itei-clause-anchor${isActive ? ' is-active' : ''}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          selectClause(segment, clause, e.currentTarget);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            e.stopPropagation();
+            selectClause(segment, clause, e.currentTarget);
+          }
+        }}
+      >
+        {text}
+      </span>
     );
   };
 
@@ -266,18 +317,17 @@ export function WordFinalizeSplitView(props: WordFinalizeSplitViewProps): JSX.El
         }
         const sliceText = effectiveBody.slice(start, end);
         const isActive =
-          modalTarget?.segment.segmentId === seg.segmentId &&
-          modalTarget.clause?.clauseId === clause.clauseId;
+          activeTarget?.segment.segmentId === seg.segmentId &&
+          activeTarget.clause?.clauseId === clause.clauseId;
         nodes.push(
-          <button
-            key={clause.clauseId}
-            type="button"
-            className={`itei-clause-anchor ${isActive ? 'is-active' : ''}`.trim()}
-            data-clause-id={clause.clauseId}
-            onClick={(e) => openClauseModal(seg, clause, e.currentTarget)}
-          >
-            {sliceText}
-          </button>,
+          renderInlineClauseSpan({
+            key: clause.clauseId,
+            clauseId: clause.clauseId,
+            text: sliceText,
+            isActive,
+            segment: seg,
+            clause,
+          }),
         );
         cursor = end;
       });
@@ -286,16 +336,15 @@ export function WordFinalizeSplitView(props: WordFinalizeSplitViewProps): JSX.El
       }
     } else {
       const firstClause = seg.clauses[0] ?? null;
-      const isActive = modalTarget?.segment.segmentId === seg.segmentId;
+      const isActive = activeTarget?.segment.segmentId === seg.segmentId;
       nodes.push(
-        <button
-          key="body-full"
-          type="button"
-          className={`itei-clause-anchor ${isActive ? 'is-active' : ''}`.trim()}
-          onClick={(e) => openClauseModal(seg, firstClause, e.currentTarget)}
-        >
-          {effectiveBody}
-        </button>,
+        renderInlineClauseSpan({
+          key: 'body-full',
+          text: effectiveBody,
+          isActive,
+          segment: seg,
+          clause: firstClause,
+        }),
       );
     }
 
@@ -311,56 +360,7 @@ export function WordFinalizeSplitView(props: WordFinalizeSplitViewProps): JSX.El
   };
 
   return (
-    <section className="itei-ws-root" aria-label="年度考核表只读预览与原表溯源">
-      {/* 顶部操作栏 */}
-      <div className="itei-ws-toolbar">
-        <div className="itei-ws-toolbar-group">
-          {onBackToStep2 ? (
-            <button
-              type="button"
-              className="itei-ws-btn"
-              disabled={isBusy}
-              onClick={onBackToStep2}
-            >
-              <IconArrowLeft size={14} stroke={2} aria-hidden="true" />
-              <span>返回第 ② 步</span>
-            </button>
-          ) : null}
-          <span className="itei-ws-toolbar-title">
-            <span>③ Word 只读预览</span>
-          </span>
-          <span className="itei-ws-toolbar-meta">
-            核定总计 {formatCentiDays(finalized.totalAnnualCentiDays)} 天 · 点击正文任意条目查看月报原表
-          </span>
-        </div>
-
-        <div className="itei-ws-toolbar-group">
-          {onExportDocx ? (
-            <button
-              type="button"
-              className="itei-ws-btn-primary"
-              disabled={isBusy}
-              onClick={onExportDocx}
-            >
-              <IconFileWord size={14} stroke={2} aria-hidden="true" />
-              <span>导出正式清稿 (.docx)</span>
-            </button>
-          ) : null}
-          {onConfirmFinalizePpt ? (
-            <button
-              type="button"
-              className="itei-ws-btn"
-              disabled={isBusy}
-              onClick={onConfirmFinalizePpt}
-            >
-              <IconPresentation size={14} stroke={2} aria-hidden="true" />
-              <span>前往 PPT 与打包导出</span>
-            </button>
-          ) : null}
-        </div>
-      </div>
-
-      {/* 错误或状态提示条 */}
+    <section className="itei-ws-root" aria-label="年度考核表预览与月报溯源">
       {errorMessage ? (
         <div className="itei-ws-status-bar is-error" role="alert">
           <IconAlertTriangle size={15} stroke={2} aria-hidden="true" />
@@ -373,9 +373,17 @@ export function WordFinalizeSplitView(props: WordFinalizeSplitViewProps): JSX.El
         </div>
       ) : null}
 
-      {/* 全宽居中 A4 纸面只读预览 */}
+      {/* 左 A4 纸面 + 右侧类 Word 批注栏 */}
       <div className="itei-ws-split-body">
-        <div className="itei-ws-paper-pane" aria-label="年度考核表 A4 纸面预览">
+        <div
+          className="itei-ws-paper-pane"
+          aria-label="年度考核表 A4 纸面预览"
+          onClick={() => {
+            if (activeTarget) {
+              clearClauseSelection(false);
+            }
+          }}
+        >
           {/* 独立封面页 */}
           <article className="itei-ws-a4-page itei-ws-a4-cover" aria-label="考核表封面">
             <p className="itei-ws-cover-org">仪综所{finalized.coverYear}年度</p>
@@ -455,15 +463,15 @@ export function WordFinalizeSplitView(props: WordFinalizeSplitViewProps): JSX.El
                 {/* TR 08（rowSpan 8 覆盖 TR 08..TR 15） */}
                 <tr>
                   <td colSpan={10} rowSpan={8}>
-                    <div className="itei-ws-subhead">1.总体概述</div>
+                    <div className="itei-ws-subhead is-grid-snapped">1.总体概述</div>
                     {renderDocFieldBlock('reportOverviewIntro')}
                     {renderDocFieldBlock('reportOverviewPillars')}
 
-                    <div className="itei-ws-subhead">2.标志性工作成果说明</div>
+                    <div className="itei-ws-subhead is-grid-snapped">2.标志性工作成果说明</div>
                     {renderDocFieldBlock('flagshipSupportAchievements')}
                     {renderDocFieldBlock('flagshipTechAchievements')}
 
-                    <div className="itei-ws-subhead">3.工作执行情况</div>
+                    <div className="itei-ws-subhead is-grid-snapped">3.工作执行情况</div>
                     {finalized.orderedCategoryBlocks.map((block) => {
                       const headingText =
                         block.reconciledCentiDays > 0
@@ -471,7 +479,7 @@ export function WordFinalizeSplitView(props: WordFinalizeSplitViewProps): JSX.El
                           : block.fullLabel;
                       return (
                         <div key={`cat-${block.categoryId}`}>
-                          <div className="itei-ws-cat-title">{headingText}</div>
+                          <div className="itei-ws-cat-title is-grid-snapped">{headingText}</div>
                           {block.introText ? (
                             <p className="itei-ws-para">{block.introText}</p>
                           ) : null}
@@ -540,19 +548,19 @@ export function WordFinalizeSplitView(props: WordFinalizeSplitViewProps): JSX.El
 
                 {/* TR 22 */}
                 <tr>
-                  <td colSpan={3} className="itei-ws-row-bold is-center">
+                  <td colSpan={3} className="itei-ws-row-bold is-center itei-ws-sz-5">
                     <div>本部门职工对干部评价</div>
                     <div>（占比30%）</div>
                   </td>
-                  <td colSpan={3} className="itei-ws-row-bold is-center">
+                  <td colSpan={3} className="itei-ws-row-bold is-center itei-ws-sz-5">
                     <div>干部年度自评、互评及所领导评价</div>
                     <div>（占比40%）</div>
                   </td>
-                  <td colSpan={3} className="itei-ws-row-bold is-center">
+                  <td colSpan={3} className="itei-ws-row-bold is-center itei-ws-sz-5">
                     <div>当年中层干部月考核</div>
                     <div>（占比30%）</div>
                   </td>
-                  <td colSpan={1} rowSpan={2} className="itei-ws-row-bold is-center">
+                  <td colSpan={1} rowSpan={2} className="itei-ws-row-bold is-center itei-ws-sz-5">
                     <div>加权汇</div>
                     <div>总得分</div>
                   </td>
@@ -560,22 +568,22 @@ export function WordFinalizeSplitView(props: WordFinalizeSplitViewProps): JSX.El
 
                 {/* TR 23 */}
                 <tr>
-                  <td colSpan={2} className="itei-ws-row-bold is-center">
+                  <td colSpan={2} className="itei-ws-row-bold is-center itei-ws-sz-5">
                     评价人数
                   </td>
-                  <td colSpan={1} className="itei-ws-row-bold is-center">
+                  <td colSpan={1} className="itei-ws-row-bold is-center itei-ws-sz-5">
                     得分
                   </td>
-                  <td colSpan={1} className="itei-ws-row-bold is-center">
+                  <td colSpan={1} className="itei-ws-row-bold is-center itei-ws-sz-5">
                     评价人数
                   </td>
-                  <td colSpan={2} className="itei-ws-row-bold is-center">
+                  <td colSpan={2} className="itei-ws-row-bold is-center itei-ws-sz-5">
                     得分
                   </td>
-                  <td colSpan={1} className="itei-ws-row-bold is-center">
+                  <td colSpan={1} className="itei-ws-row-bold is-center itei-ws-sz-5">
                     评价月数
                   </td>
-                  <td colSpan={2} className="itei-ws-row-bold is-center">
+                  <td colSpan={2} className="itei-ws-row-bold is-center itei-ws-sz-5">
                     得分
                   </td>
                 </tr>
@@ -640,7 +648,7 @@ export function WordFinalizeSplitView(props: WordFinalizeSplitViewProps): JSX.El
 
                 {/* TR 31 */}
                 <tr>
-                  <td colSpan={1} className="is-middle">
+                  <td colSpan={1} className="is-middle itei-ws-sz-small">
                     备注
                   </td>
                   <td colSpan={9} className="itei-ws-remark-cell" />
@@ -649,18 +657,62 @@ export function WordFinalizeSplitView(props: WordFinalizeSplitViewProps): JSX.El
             </table>
           </article>
         </div>
+
+        {/* 右侧类 Word 批注栏：极简 Excel 月报原文切片 */}
+        <div className="itei-ws-comment-pane">
+          <MonthlyXlsxSliceInspector
+            clause={activeTarget?.clause ?? null}
+            segment={activeTarget?.segment ?? null}
+            sourceSpanIndex={sourceSpanIndex}
+            manifestEntriesByMonth={manifestEntriesByMonth}
+            allocatedCentiDaysBySpanId={allocatedCentiDaysBySpanId}
+            sourceUnavailableMessage={sourceUnavailableMessage}
+            onClose={() => clearClauseSelection(true)}
+          />
+        </div>
       </div>
 
-      {/* 只读模态 Excel 溯源弹窗 */}
-      <MonthlyXlsxSliceModal
-        open={modalTarget !== null}
-        clause={modalTarget?.clause ?? null}
-        segment={modalTarget?.segment ?? null}
-        sourceSpanIndex={sourceSpanIndex}
-        manifestEntriesByMonth={manifestEntriesByMonth}
-        allocatedCentiDaysBySpanId={allocatedCentiDaysBySpanId}
-        sourceUnavailableMessage={sourceUnavailableMessage}
-        onClose={closeClauseModal}
+      {/* 随页面下滑悬浮的打包导出大按钮（Word + PPT 压缩包） */}
+      {onExportSummaryZip ? (
+        <button
+          type="button"
+          className="itei-ws-fab-export"
+          disabled={isBusy || isExporting}
+          title="导出包含 Word 考核表 (.docx) 与述职 PPT (.pptx) 的压缩包"
+          onClick={() => setConfirmingExport(true)}
+        >
+          {isExporting ? (
+            <IconLoader2 size={20} stroke={2} aria-hidden="true" />
+          ) : (
+            <IconPackageExport size={20} stroke={2} aria-hidden="true" />
+          )}
+          <span>{isExporting ? '正在导出总结...' : '导出总结'}</span>
+        </button>
+      ) : null}
+
+      <ConfirmActionModal
+        isOpen={Boolean(confirmingExport && onExportSummaryZip)}
+        title="确认下载年度总结压缩包"
+        tone="primary"
+        paragraphs={[
+          '即将下载您的年度总结压缩包（.zip 文件）。',
+          '下载完成后，请到电脑浏览器的“下载”文件夹右键解压打开；正式提交前可在 Word 和 PPT 里按需补充个人自评或签字。现在开始下载吗？',
+        ]}
+        highlightBox={{
+          label: '解压后里面包含以下两份材料',
+          lines: [
+            '1. Word 年度考核表（.docx）',
+            '2. 年度述职汇报 PPT（.pptx）',
+          ],
+        }}
+        confirmLabel="开始下载"
+        cancelLabel="返回再看看"
+        isBusy={isBusy || isExporting}
+        onConfirm={() => {
+          setConfirmingExport(false);
+          onExportSummaryZip?.();
+        }}
+        onCancel={() => setConfirmingExport(false)}
       />
     </section>
   );

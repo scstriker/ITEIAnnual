@@ -379,9 +379,490 @@
 }
 
 /* ==========================================================================
-   2. ProjectReconcileMatrixView
+   2. ProjectReconcileMatrixView（2026 整理工作页 — 机关公文台账风格、顶栏固定）
    ========================================================================== */
 
+.itei-organize-viewport {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background-color: var(--surface);
+  color: var(--ink);
+}
+
+.itei-organize-root {
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100%;
+  max-width: var(--content-max);
+  margin: 0 auto;
+  padding: var(--space-4) var(--space-5);
+  display: flex;
+  flex-direction: column;
+}
+
+.itei-organize-panel {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: var(--border-hairline) solid var(--border);
+  border-top: var(--border-rule) solid var(--brand-sky);
+  border-radius: var(--radius-none);
+  background-color: var(--surface);
+}
+
+/* 顶部固定区（八栏工时条 + 标题与功能说明栏 + 合并操作栏，不随列表滚动） */
+.itei-organize-fixed-top {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--surface);
+}
+
+/* 最顶部：八栏原始工时平铺台账条（零 SaaS 卡片） */
+.itei-organize-hours-bar {
+  display: flex;
+  align-items: stretch;
+  border-bottom: var(--border-hairline) solid var(--border);
+  background-color: var(--surface-sunken);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.itei-organize-hours-title {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  padding: 6px var(--space-4);
+  border-right: var(--border-hairline) solid var(--border);
+  font-weight: 700;
+  color: var(--brand-navy);
+  white-space: nowrap;
+}
+
+.itei-organize-hours-grid {
+  flex: 1 1 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  padding: 4px var(--space-3);
+  gap: 2px 0;
+}
+
+.itei-organize-hour-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 2px 10px;
+  border-right: var(--border-hairline) solid var(--border);
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.itei-organize-hour-item:last-child {
+  border-right: none;
+}
+
+.itei-organize-hour-val {
+  font-weight: 700;
+  color: var(--brand-navy);
+}
+
+.itei-organize-hour-item.is-zero {
+  color: var(--ink-disabled);
+}
+
+.itei-organize-hour-item.is-zero .itei-organize-hour-val {
+  font-weight: 400;
+  color: var(--ink-disabled);
+}
+
+/* 标题 + 完整工作概况与功能介绍两段同栏 + 右侧主操作按钮 */
+.itei-organize-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-5);
+  padding: var(--space-3) var(--space-5);
+  border-bottom: var(--border-hairline) solid var(--border);
+  background-color: var(--surface);
+}
+
+.itei-organize-title-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.itei-organize-title {
+  margin: 0;
+  font-size: 17px;
+  line-height: 24px;
+  font-weight: 700;
+  color: var(--brand-navy);
+  letter-spacing: 0.02em;
+}
+
+.itei-organize-summary-sentence {
+  margin: 0;
+  font-size: 14px;
+  line-height: 22px;
+  font-weight: 600;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.itei-organize-page-intro {
+  margin: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--ink-muted);
+}
+
+.itei-organize-header-actions {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.itei-organize-proceed-btn {
+  height: 38px;
+  padding: 0 var(--space-5);
+  font-size: 14px;
+}
+
+@media (max-width: 760px) {
+  .itei-organize-toolbar {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--space-3);
+  }
+}
+
+.itei-organize-error-wrap {
+  padding: var(--space-2) var(--space-5) 0;
+}
+
+.itei-organize-field-label {
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.itei-organize-title-input:focus-visible {
+  outline: var(--border-rule) solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* 合并操作栏（固定不随滚动变化） */
+.itei-organize-merge-bar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-5);
+  border-bottom: var(--border-hairline) solid var(--border);
+  border-left: var(--border-accent) solid transparent;
+  background-color: var(--surface-sunken);
+}
+
+.itei-organize-merge-bar.is-selecting {
+  background-color: var(--info-bg);
+  border-left-color: var(--brand-sky);
+}
+
+.itei-organize-merge-bar.is-ready {
+  background-color: var(--info-bg);
+  border-left-color: var(--brand-navy);
+}
+
+.itei-organize-merge-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+  min-height: 34px;
+}
+
+.itei-organize-merge-status {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.itei-organize-merge-count {
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.itei-organize-merge-count strong {
+  color: var(--brand-navy);
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.itei-organize-merge-sub {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--ink-muted);
+}
+
+.itei-organize-merge-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  margin-left: auto;
+}
+
+.itei-organize-title-field {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.itei-organize-title-input {
+  width: 200px;
+  height: 32px;
+  padding: 0 var(--space-3);
+  border: var(--border-hairline) solid var(--border-strong);
+  border-radius: var(--radius-none);
+  background-color: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.itei-organize-title-input:disabled {
+  background-color: var(--surface-sunken);
+  color: var(--ink-disabled);
+  cursor: not-allowed;
+}
+
+.itei-organize-merge-btns {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.itei-organize-merge-submit {
+  min-height: 32px;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-none);
+  font-size: 13px;
+}
+
+/* 实时合并预览行（平铺公文样式，无标签卡片） */
+.itei-organize-preview-box {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  padding: 6px var(--space-3);
+  border-top: var(--border-hairline) solid var(--border);
+  background-color: var(--surface);
+}
+
+.itei-organize-preview-label {
+  flex-shrink: 0;
+  font-size: 12px;
+  line-height: 20px;
+  font-weight: 700;
+  color: var(--brand-navy);
+}
+
+.itei-organize-preview-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+/* 原始工作条目滚动表格区（表头吸顶、无竖线、零胶囊标签） */
+.itei-organize-table-wrap {
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100%;
+  overflow-y: auto;
+  overflow-x: auto;
+}
+
+.itei-organize-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
+  font-size: 14px;
+  line-height: 22px;
+}
+
+.itei-organize-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  padding: 9px var(--space-3);
+  background-color: var(--surface-sunken);
+  color: var(--brand-navy);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-align: left;
+  border-bottom: var(--border-rule) solid var(--brand-sky);
+  white-space: nowrap;
+}
+
+.itei-organize-table th.col-check,
+.itei-organize-table td.col-check {
+  width: 88px;
+  padding-left: var(--space-3);
+  padding-right: var(--space-2);
+  text-align: center;
+  vertical-align: middle;
+  border-left: 3px solid transparent;
+}
+
+.itei-organize-table th.col-source,
+.itei-organize-table td.col-source {
+  width: 96px;
+}
+
+.itei-organize-table th.col-category,
+.itei-organize-table td.col-category {
+  width: 152px;
+}
+
+.itei-organize-table th.col-content,
+.itei-organize-table td.col-content {
+  width: auto;
+  padding-right: var(--space-5);
+}
+
+.itei-organize-table tbody td {
+  padding: 9px var(--space-3);
+  border-bottom: var(--border-hairline) solid var(--border);
+  vertical-align: top;
+  color: var(--ink);
+}
+
+.itei-organize-table tbody tr.is-selectable {
+  cursor: pointer;
+}
+
+.itei-organize-table tbody tr.is-selectable:hover td {
+  background-color: var(--surface-sunken);
+}
+
+.itei-organize-table tbody tr.is-selected {
+  cursor: pointer;
+}
+
+.itei-organize-table tbody tr.is-selected td {
+  background-color: var(--info-bg);
+  border-bottom-color: var(--border-strong);
+}
+
+.itei-organize-table tbody tr.is-selected td.col-check {
+  border-left-color: var(--brand-navy);
+}
+
+.itei-organize-table tbody tr.is-merged td {
+  background-color: var(--surface-sunken);
+}
+
+.itei-organize-table tbody tr.is-merged td.col-check {
+  border-left-color: var(--brand-navy);
+}
+
+.itei-organize-checkbox {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--brand-navy);
+  cursor: pointer;
+  vertical-align: middle;
+}
+
+.itei-organize-split-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 8px;
+  border: var(--border-hairline) solid var(--border-strong);
+  border-radius: var(--radius-none);
+  background-color: var(--surface);
+  color: var(--brand-navy);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.itei-organize-split-btn:hover:not(:disabled) {
+  border-color: var(--brand-navy);
+  background-color: var(--info-bg);
+}
+
+.itei-organize-split-btn:disabled {
+  color: var(--ink-disabled);
+  border-color: var(--border);
+  cursor: not-allowed;
+}
+
+.itei-organize-months {
+  font-size: 13px;
+  line-height: 22px;
+  font-weight: 600;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.itei-organize-cat-text {
+  font-size: 13px;
+  line-height: 22px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.itei-organize-content-text,
+.itei-organize-content-merged {
+  display: block;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.itei-organize-merged-heading {
+  color: var(--brand-navy);
+  font-weight: 700;
+  margin-right: 2px;
+}
+
+.itei-organize-empty-cell {
+  padding: var(--space-6) var(--space-4);
+  text-align: center;
+  color: var(--ink-muted);
+  font-size: 14px;
+}
+
+/* 旧辅助类保留（防止历史引用断裂） */
 .itei-adv-matrix-view {
   display: flex;
   flex-direction: column;
